@@ -1,0 +1,396 @@
+# VaelShell (`vsh`) Language Specification — Draft v0.1
+
+VaelShell (`vsh`) is a C/TypeScript-flavored shell and scripting language built in **Blood**. It is string- and command-oriented like a shell, but strict, readable, and data-friendly like a modern scripting language.
+
+It builds on the portable execution lessons of `neotales/blood/lib/exec_script` and `neotales/rs-exec` (`.vrun`), using `neotales.exec`, `neotales.os.env`, and `neotales.dotenv` directly rather than wrapping a POSIX shell.
+
+---
+
+## 1. Design Goals & Milestones
+
+- **Command-first, data-native:** Invoking external tools, pipes, and redirections feels like a shell; variables, records, functions, and error handling feel like C/TypeScript.
+- **Gradual strictness:** Optional type hints, definite assignment, strict `if`/`else if`/`else`, and structured `error`/`result` handling.
+- **Portable without pretending to be Bash:** Builtins and external tools resolve predictably; POSIX fallback commands exist for Windows/minimal hosts without shadowing real tools on Unix.
+
+### Roadmap
+1. **Milestone 1 — Script Runner & Checker:** `.vsh` lexer, parser, static checker (`vsh check`), interpreter (`vsh run`, `vsh -c`), builtins, JSON/YAML/TOML, `neotales.exec`/`env`/`dotenv`.
+2. **Milestone 2 — Interactive REPL:** Interactive prompt, history, completion, job control, signals.
+3. **Milestone 3 — Package Manager & Help Docs:** Git / `github.com`-first package manager (`vsh.toml`, `vsh.lock`) and auto-generated `--help` from function attributes/doc comments.
+
+---
+
+## 2. Lexical Structure
+
+### Comments
+- Shebang on line 1: `#!/usr/bin/env vsh`
+- Line comments: `// ...` (and `# ...` at token boundaries for shell familiarity)
+- Block comments: `/* ... */`
+
+### Identifiers
+- Variable and type identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`
+- Function and command names also allow hyphens (`kebab-case`, e.g. `my-func`, `git-status`). In arithmetic expressions, subtraction requires whitespace (`a - b`) to stay unambiguous with hyphenated names.
+
+### Strings, Escaping & Interpolation
+All three quote styles (`'...'`, `"..."`, and `` `...` ``) may span multiple lines:
+- **Single-quoted strings (`'...'`)**: completely literal—**no** interpolation and **no** escape sequences (line breaks allowed).
+- **Double-quoted strings (`"..."`)**: support interpolation and escape sequences: `\n`, `\r`, `\t`, `\a`, `\b`, `\f`, `\v`, `\e` (ANSI ESC `0x1B`), `\0`, `\\`, `\"`, `\$`, `` \` ``, `\xHH` (hex byte), and `\uHHHH` / `\u{...}` (Unicode scalar).
+- **Backtick strings (`` `...` ``)**: act like double-quoted strings (multiline, interpolation, and escape sequences, without needing to escape `"`).
+
+#### Interpolation Forms (inside `"..."` and `` `...` ``)
+| Syntax | Meaning |
+| --- | --- |
+| `$var`, `$record.prop` | Variable or record field access (falls back to `env` if not local) |
+| `${VAR}`, `${VAR:-def}`, `${VAR:=def}`, `${VAR:+alt}`, `${VAR:?msg}` | **Bash-style environment variable expansion only** (also `-`, `=`, `+`, `?` variants) |
+| `$[record.prop]`, `$[record.'my prop']` | Bracketed record/property access (supports keys with spaces/special chars from JSON/YAML/TOML) |
+| `$[record.prop:'fmt']` | Bracketed access with type-aware formatting (e.g. `'%d'`, `'%04d'`, `'%.2f'`, `'{0:yyyy/MM/dd}'`) |
+| `$(expr)`, `$(cmd ...)`, `$({ let v = 4 + 7; v })` | General expression, command, function, or block substitution (also valid outside strings) |
+
+### Statements, Semicolons, Returns & `exit`
+- `;` terminates a statement on a single line (e.g. `{ let v = 4 + 7; v }`).
+- `return` is optional—the last expression in a function or `{ ... }` block is returned implicitly; `return expr` can be used for explicit/early returns.
+- `exit`, `exit code`, and `exit(code)` exit the script with the given status code.
+
+- **Backslash `\` in commands:**
+  - Trailing `\` + newline joins physical lines across long commands, pipelines (`|`), and chains (`&&`, `||`).
+  - Inside unquoted command arguments, `\` escapes the next character (`my\ file.txt`, `\$literal`, `\|`).
+
+```vsh
+git log --oneline \
+  | grep fix \
+  && echo "found fixes" \
+  || echo "none"
+```
+
+---
+
+## 3. Types & Type Checking
+
+### Type Checking Strategy (Static + Optional Runtime Validation)
+`vsh` is gradually typed:
+1. **Static / Load-Time Check (`vsh check`, and before running a script):**
+   - Validates syntax, definite assignment (`let v: string` assigned before use), `const` immutability, explicit type annotations, and known function signatures before any external command executes.
+2. **Runtime Type Validation (default ON, skippable):**
+   - Enforces type annotations at dynamic boundaries (`any` -> typed parameter, `json.parse`, `env.*`, command output).
+   - Can be disabled with `--no-runtime-types` (or `--fast`) for zero-overhead execution when a script is already verified by `vsh check`.
+
+### Primitive Types
+| Type | Description |
+| --- | --- |
+| `string` | UTF-8 string (primary shell/scripting type) |
+| `long` | Signed 64-bit integer (`i64`) |
+| `double` | 64-bit IEEE-754 float (`f64`) |
+| `bool` | `true` or `false` |
+| `binary` | Raw byte sequence |
+| `secret` / `secret[string]` | Redacted secret string backed by a contiguous zeroizable byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads value; `.clear()` zeroes bytes in place; `+=` appends in place without extra copies; pinned memory planned via FFI) |
+| `secret[byte]` | Redacted secret byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads bytes; `.clear()` zeroes bytes in place) |
+| `duration` | Time span (e.g. `250ms`, `5s`, `2m`) |
+| `datetime` | Timestamp / calendar date-time |
+
+### Composite & Special Types
+| Type | Description |
+| --- | --- |
+| `list[T]` (or `T[]`) | Ordered list; supports slicing `list[0:10]`, `list[:5]`, `list[2:]` |
+| `range` | Integer range: half-open `0..10`, inclusive `0..=10` |
+| `record` | Arbitrary JSON-like key/value object `{ key: value }` |
+| `map[K, V]` / `record[K, V]` | Typed key-value map (`record[V]` = string-keyed map of `V`) |
+| `result[T, error]` | Success (`ok(T)`) or failure (`fail(error)`) value |
+| `error` | Built-in record shape `{ message: string, code: long, trace: list[string] }` |
+| `any` | Dynamic / untyped value |
+| `void` | Return type of a function/block that returns no value (not assignable) |
+| `T?` | Nullable type; accepts `T` or `null` |
+| `undefined` | Returned/observed when a variable, field, or function does not exist |
+
+### `void` vs `null` vs `undefined`
+- **`void`**: No return value (type-level only).
+- **`null`**: Explicit absence of a value (valid only for `T?` and JSON `null`).
+- **`undefined`**: Missing binding, missing record property, or unknown function.
+
+### Files as `list[string]`
+A file read in text mode is naturally represented as an array of lines (`list[string]`), supporting indexing, slicing (`file[0:10]`), and iteration (`for line in file { ... }`). Raw byte access uses `binary`.
+
+### Records, `typedef`, Spread & Destructuring (No Inheritance)
+`vsh` has **no classes or inheritance**. Use arbitrary records, structural `typedef` shapes, spread, and destructuring:
+
+```vsh
+typedef User {
+  name: string
+  age: long?     // '?' marks nullable (defaults to null)
+}
+
+let r0 = { name: "ted" }
+let r1 = { age: 10 }
+let r2: User = {
+  ...r0,
+  ...r1,
+}
+
+let { name, age } = r2
+```
+
+### Path Traversal (`$.`)
+Records and lists support path traversal with dot + numeric index notation:
+
+```vsh
+let name = $.items.0.name
+let first = $payload.users.0.email
+```
+
+---
+
+## 4. Variables, Mutability & `env`
+
+| Form | Mutability | Rules |
+| --- | --- | --- |
+| `x := expr` | Mutable | Shorthand: infers type, declares mutable variable, assigns `expr` |
+| `var x = expr` / `var x: T = expr` | Mutable | Explicit mutable declaration |
+| `var x: T` | Mutable | Must be assigned before use, unless `T` is nullable (`T?` defaults to `null`) |
+| `let x = expr` / `let x: T = expr` | Immutable | Single assignment; cannot be reassigned |
+| `let x: T` | Immutable | Must be assigned once before use, unless `T?` |
+| `const X = expr` | Compile/parse-time constant | Must evaluate to a constant at parse/check time |
+
+### Variable References (`$`)
+Inside commands and double-quoted strings, variables use `$` (`$x`, `${x}`, `${env.HOME}`, `${r2.name}`) so barewords stay command names, flags, and paths.
+
+### Reserved Globals (`env`, `host`, `args`)
+- **`env`**: Process environment map (`env.MYVAR`, `$env.MYVAR`).
+- **`host`** (`const` global record, cannot be overwritten):
+  - `$host.OS`, `$host.ARCH`, `$host.OS_FAMILY`, `$host.EXE_SUFFIX`, `$host.PATH_SEP`
+  - `$host.NAME` — hostname / computer name
+  - `$host.version.SEMVER`, `$host.version.MAJOR`, `$host.version.MINOR`, `$host.version.PATCH`
+  - `$host.prompt` — prompt format string (configurable via `$host.prompt = "$>"`)
+- **`args`**: Top-level script CLI arguments (`$args`), and inside functions the raw arguments passed to that call.
+- **Auto-fallback:** Referencing `$MYVAR` (or `MYVAR`) resolves local `var`/`let`/`const` bindings first; if no local binding exists, it automatically falls back to the process environment (`env`), returning `string` or `undefined`. By convention, use `lowercase` for local variables and `UPPERCASE` for environment variables.
+- **Explicit `env` global:** `env` remains a reserved, non-overwritable global (`env.MYVAR`, `$env.MYVAR`) for explicit access or when a local variable shadows an environment variable.
+- **`export` (string-only):** `export MYVAR = "test"` or `export MYVAR := "test"` sets an environment variable. Only `string` values are allowed; exporting a non-string is a type error.
+- **`unset`:** `unset MYVAR` removes `MYVAR` from the environment.
+- **Per-command env overrides:** Quoted `"KEY=VALUE"` prefixes scope an override to a single child process:
+  ```vsh
+  export MYVAR = "test"
+  export OTHER := "hello"
+  echo "$MYVAR $env.OTHER"
+  unset MYVAR
+
+  "Myvalue=10" bash -c "echo $Myvalue"
+  ```
+
+---
+
+## 5. Functions & Command Resolution
+
+### Resolution Order
+When a command/call statement executes `name ...`:
+1. **Functions in scope** (user-defined `fn` and builtin functions).
+2. **External executable on `PATH`** (or explicit path), launched directly via `neotales.exec`.
+3. **Optional POSIX fallback builtins** (`echo`, `cat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `which`, `printf`, `sleep`) — **disabled by default on Unix, enabled by default on Windows**, and toggleable via CLI/runtime flag.
+4. **Error** (`code: 127`, command not found).
+
+### Function Declarations, Call Styles, Options & Attributes
+Functions support **two call styles** that bind to the exact same parameter list, type checks, and default values:
+- **Command style** (space-separated, at statement/pipeline level): positional args + `--option value` / `--option=value` + short/long `bool` flags (`-b`, `--beta`, `--no-beta`).
+- **Expression style** (`name(...)`, no space before `(`): comma-separated positional and/or named (`option: value`) arguments.
+
+Parameters support **default values** (`param: T = defaultExpr`) and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`), written either vertically or horizontally (no `[]` wrapper needed):
+
+```vsh
+fn my-func(
+  @index(0)
+  @alias("a")
+  alpha: string = "world",
+  @alias("b")
+  beta: bool = false
+) any {
+  if (beta) {
+    echo "beta enabled: $alpha"
+  }
+  alpha
+}
+
+// Horizontal style also works cleanly:
+fn greet(@index(0) @alias("n") name: string) string { "hi $name" }
+
+// Command style:
+my-func --alpha "hello" -b
+my-func -a "hello"
+
+// Expression style:
+let x = my-func("hello", true)
+let y = my-func(alpha: "hello")
+let z = my-func()               // uses defaults
+```
+
+### Raw Arguments (`$args`)
+Every function has access to the implicit `$args` list containing all raw arguments passed to the call. A function declared with an empty parameter list `fn my-func() { ... }` accepts arbitrary arguments without error, letting the function parse `$args` manually (or pass it to a future `parse-args` helper):
+
+```vsh
+fn my-raw-func() {
+  for arg in $args {
+    echo $arg
+  }
+}
+
+my-raw-func --foo bar -x
+```
+
+### Piping into Functions (`@in`)
+When a value is piped into a `vsh` function (`lhs | my-func ...`):
+1. **Explicit `@in` attribute** (at most one parameter per function, enforced by `vsh check`): piped input always binds to that parameter—even if it is not the first parameter, or if it is a whole `record` rather than destructured fields.
+2. **Default (no `@in`):**
+   - **Non-record value** (`string`, `list`, `long`, command stdout, etc.): binds to the **first unbound parameter**.
+   - **Record / object value** (`{ alpha: "hi", beta: true }`): binds fields to **matching parameter names**.
+3. Explicit arguments on the call always take precedence over piped values.
+
+```vsh
+fn filter(
+  @alias("p")
+  pattern: string,
+  @in
+  input: string = ""
+) list[string] {
+  ...
+}
+
+// Explicit [in] -> binds stdin to `input`, not `pattern`
+cat log.txt | filter -p "ERROR"
+
+// No [in], non-record -> binds to first parameter (alpha)
+echo "hello" | my-func -b
+
+// No [in], record -> binds matching parameter names (alpha, beta)
+{ alpha: "hello", beta: true } | my-func
+```
+
+---
+
+## 6. Control Flow, Scopes & Error Handling
+
+### `if` / `else if` / `else` (Strict)
+Only `if`, `else if`, and `else` are valid (`elif`/`elseif` are rejected):
+
+```vsh
+if (mode == "fast") {
+  echo "fast"
+} else if (mode == "safe") {
+  echo "safe"
+} else {
+  echo "other"
+}
+```
+
+### `switch` (Flexible)
+Carried over from `.vrun`: bare or parenthesized subject, comma-separated labels, `case label:` or `case label { ... }`, `default`, explicit `break` and `fallthrough`:
+
+```vsh
+switch ($kind) {
+  case "source", "script":
+    echo "code"
+    break
+  case "text" { echo "document" }
+  default { echo "other" }
+}
+```
+
+### Loops
+```vsh
+for x in $list {
+  echo $x
+}
+
+for i, x in $list[0:10] {
+  echo "$i: $x"
+}
+
+for n in 0..10 {
+  echo $n
+}
+
+while ($count < 5) {
+  count = count + 1
+}
+```
+Supports `break` and `continue`.
+
+### `match` Expressions & Ternary (`? :`)
+```vsh
+let label = match ($status) {
+  200 => "ok"
+  404, 410 => "missing"
+  _ => "error"
+}
+
+let ok = $count > 0 ? true : false
+```
+
+### Scoped Blocks & Closures (`{ |x| ... }`)
+- `{ ... }` introduces a lexical scope and returns its last expression.
+- Block closures `{ |o| ... }` capture outer bindings and work directly with pipeline builtins like `contains` and `where`:
+  ```vsh
+  $list | contains { |o| $o == "tes" ? true : false }
+  $nums | where { |n| $n > 10 }
+  ```
+
+### Collection Mutations & Builtins
+- **Compound & index assignment:** `$list += val`, `$list += ["one", "two"]`, `$list -= val`, `$str += "more"`, `$list[0] = "value"`, `$map["key"] = "value"`.
+- **Builtins (function, method, and pipeline forms):**
+  - Collections & strings: `length`, `first [N]`, `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` / `indexof` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clearall`, `match`.
+  - Predicates: `isfile`, `isdir`, `isempty`, `isnull`, `isundefined`.
+  - Secrets: `secret(...)`, `unprotect($secret)`.
+  - Shell & interactive: `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
+
+### `try` / `catch`, `result[T, error]`, `ok`, and `fail`
+- Non-zero command exit codes convert into an `error` record (`{ message, code, trace }`).
+- **`try` with `catch`** handles errors inline:
+  ```vsh
+  try {
+    git push origin dev
+  } catch (err) {
+    echo "failed ($err.code): $err.message"
+  }
+  ```
+- **Standalone `try` (without `catch`)** evaluates to `result[T, error]`:
+  ```vsh
+  res := try { test -f "README.md" }   // result[bool, error]
+  attempt := try { my-func --alpha "x" }
+  ```
+- **Global `ok(value)` and `fail(err)`** construct `result[T, error]` values directly.
+
+---
+
+## 7. Pipelines, Chaining & Redirection
+
+- **Pipelines:** `cmd1 | cmd2 | cmd3`
+- **Logical chaining:** `&&` (run next on exit 0), `||` (run next on non-zero), `!` (negate exit status)
+- **Builtins:** `test`, `[ ... ]`, `true`, `false`, `cd`, `pwd`, `pushd`, `popd`, `dotenv`, `exit`
+- **Redirections:** `>`, `>>`, `<`, `2>`, `2>>`, `&>`, `&>>`, `2>&1`, `1>&2`, `<<<` (here-string), `<<EOF` / `<<'EOF'` (here-doc)
+
+---
+
+## 8. Data Serialization Builtins
+
+First-class conversion between `vsh` values (`record`, `map`, `list`, primitives) and structured formats:
+- **JSON:** `json.parse(str)` / `json.stringify(val)`
+- **YAML:** `yaml.parse(str)` / `yaml.stringify(val)`
+- **TOML:** `toml.parse(str)` / `toml.stringify(val)`
+
+---
+
+## 9. Package Manager (Milestone 3)
+
+Git / `github.com`-first module resolution:
+- Direct imports or manifest dependencies (`vsh.toml` + `vsh.lock`), e.g. `github.com/owner/repo@v1.0.0`.
+- Cached locally and pinned by commit/tag in `vsh.lock`.
+
+---
+
+## 10. Implementation Architecture (Blood)
+
+- **Repo:** `/home/dev/work/vaelshell`
+- **Blood dependencies:** `neotales.exec`, `neotales.os.env`, `neotales.dotenv` (omitting `neotales.exec_script`).
+- **Planned modules:**
+  - `lexer` — tokens, string interpolation, `\` continuation/escapes, comments.
+  - `ast` — typed AST for statements, expressions, commands, pipelines, redirections, `typedef`, attributes.
+  - `parser` — recursive-descent parser with command/expression disambiguation.
+  - `checker` — static type hints, definite assignment, `const` evaluation, `env` protection.
+  - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `list`, `record`, `map`, `result`, `error`, `fn`, `null`, `undefined`).
+  - `eval` — interpreter, scope/closures, `try`/`catch`/`result`, path traversal `$.`, command & option-flag dispatch.
+  - `builtins` — core builtins, JSON/YAML/TOML, optional POSIX fallbacks (Windows-default).
+  - `cli` — `vsh` entrypoint (`vsh run`, `vsh -c`, `vsh check`, `--no-runtime-types`, `--posix-fallbacks`).

@@ -1,0 +1,30 @@
+namespace vaelshell
+
+/// Errors produced during lexing, parsing, static checking, or execution.
+pub enum VshError {
+    LexError { line: u64, col: u64, message: str },
+    ParseError { line: u64, col: u64, message: str },
+    CheckError { line: u64, col: u64, message: str },
+    RuntimeError { code: i64, message: str, trace: Vec<str> },
+    ExitSignal { code: i32 },
+}
+
+pub fn VshError.describe(err: VshError) -> str {
+    match err {
+        .LexError { line, col, message } => "lex error at ${line}:${col}: ${message}",
+        .ParseError { line, col, message } => "parse error at ${line}:${col}: ${message}",
+        .CheckError { line, col, message } => "check error at ${line}:${col}: ${message}",
+        .RuntimeError { code, message, .. } => "runtime error (${code}): ${message}",
+        .ExitSignal { code } => "exit ${code}",
+    }
+}
+
+pub fn VshError.exit_code(err: VshError) -> i64 {
+    match err {
+        .LexError { .. } => 2i64,
+        .ParseError { .. } => 2i64,
+        .CheckError { .. } => 2i64,
+        .RuntimeError { code, .. } => code,
+        .ExitSignal { code } => code.to_i64(),
+    }
+}

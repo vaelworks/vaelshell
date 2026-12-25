@@ -1,0 +1,2787 @@
+namespace vaelshell
+
+/// Runtime configuration for the VaelShell interpreter.
+pub struct RunOptions {
+    pub runtime_types: bool = true,
+    pub posix_fallbacks: bool = false,
+    pub cwd: str = "",
+    pub script_args: Vec<str> = [],
+}
+
+pub fn RunOptions.default() -> RunOptions {
+    let win_default = neotales.os.env.Platform.host() == .Windows
+    RunOptions {
+        runtime_types: true,
+        posix_fallbacks: win_default,
+        cwd: "",
+        script_args: [],
+    }
+}
+
+/// Output produced by executing a VaelShell script.
+pub struct RunOutput {
+    pub code: i32,
+    pub value: Value,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv struct Slot {
+    kind: DeclKind,
+    type_hint: Option<TypeHint>,
+    value: Value,
+    assigned: bool,
+}
+
+priv struct FnDef {
+    name: str,
+    params: Vec<FnParam>,
+    return_type: Option<TypeHint>,
+    body: Vec<Stmt>,
+}
+
+priv enum Flow {
+    Normal(Value),
+    Returning(Value),
+    Breaking,
+    Continuing,
+    FallingThrough,
+}
+
+pub struct Evaluator {
+    priv scopes: Vec<Map<str, Slot>>,
+    priv funcs: Map<str, FnDef>,
+    priv aliases: Map<str, str>,
+    priv history_items: Vec<str>,
+    priv typedefs: Map<str, Vec<(str, TypeHint)>>,
+    priv env_vars: Map<str, str>,
+    priv host_prompt: str,
+    priv host_name: str,
+    priv dir_stack: Vec<str>,
+    priv cwd: str,
+    priv last_code: i64,
+    priv root_val: Value,
+    priv stdout_buf: std.bytes.Bytes,
+    priv stderr_buf: std.bytes.Bytes,
+    priv runtime_types: bool,
+    priv posix_fallbacks: bool,
+}
+
+/// Parses, statically checks, and evaluates a VaelShell script.
+pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let stmts = parse_program(src)?
+    check_program(stmts)?
+    eval_stmts_root(stmts, opts)?
+}
+
+/// Parses and runs static checks (`vsh check`) without executing any code.
+pub fn check_source(src: str) fails { VshError } {
+    let stmts = parse_program(src)?
+    check_program(stmts)?
+}
+
+priv fn build_host_record(host_name: str, prompt: str) -> Value {
+    let plat = neotales.os.env.Platform.host()
+    let os_name = match plat {
+        .Windows => "windows",
+        .Unix => "linux",
+    }
+    let family = match plat {
+        .Windows => "windows",
+        .Unix => "unix",
+    }
+    let exe_suffix = match plat {
+        .Windows => ".exe",
+        .Unix => "",
+    }
+    let path_sep = match plat {
+        .Windows => "\\",
+        .Unix => "/",
+    }
+    let ver: Map<str, Value> = Map.new()
+    ver.insert("SEMVER", Value.Str("0.1.0"))
+    ver.insert("MAJOR", Value.Long(0i64))
+    ver.insert("MINOR", Value.Long(1i64))
+    ver.insert("PATCH", Value.Long(0i64))
+    let m: Map<str, Value> = Map.new()
+    m.insert("OS", Value.Str(os_name))
+    m.insert("ARCH", Value.Str("x86_64"))
+    m.insert("OS_FAMILY", Value.Str(family))
+    m.insert("EXE_SUFFIX", Value.Str(exe_suffix))
+    m.insert("PATH_SEP", Value.Str(path_sep))
+    m.insert("NAME", Value.Str(host_name.clone()))
+    m.insert("prompt", Value.Str(prompt.clone()))
+    m.insert("version", Value.Record(ver))
+    Value.Record(m)
+}
+
+pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let env_map: Map<str, str> = Map.new()
+    let pairs = neotales.os.env.vars_lossy()
+    for p in pairs {
+        env_map.insert(p.0.clone(), p.1.clone())
+    }
+    let initial_cwd = if !opts.cwd.is_empty() {
+        opts.cwd.clone()
+    } else {
+        env_map.lookup("PWD") ?? "."
+    }
+    let hname = env_map.lookup("HOSTNAME")
+        ?? env_map.lookup("COMPUTERNAME")
+        ?? (std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "localhost", std.Malformed { .. } => "localhost" }).trim()
+    let ev = Evaluator {
+        scopes: [Map.new()],
+        funcs: Map.new(),
+        aliases: Map.new(),
+        history_items: [],
+        typedefs: Map.new(),
+        env_vars: env_map,
+        host_prompt: "vsh> ",
+        host_name: hname.clone(),
+        dir_stack: [],
+        cwd: initial_cwd,
+        last_code: 0i64,
+        root_val: Value.Undefined,
+        stdout_buf: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+        runtime_types: opts.runtime_types,
+        posix_fallbacks: opts.posix_fallbacks,
+    }
+
+    // Bind reserved globals: const $host and top-level $args
+    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
+    let sargs: Vec<Value> = []
+    for a in opts.script_args {
+        sargs.push(Value.Str(a.clone()))
+    }
+    ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: Value.List(sargs), assigned: true })
+
+    let final_val = Value.Void
+    let exit_code = 0i32
+    let exec_res: Option<VshError> = try {
+        let fl = ev.exec_block_stmts(stmts, false)?
+        final_val = match fl {
+            .Normal(v) => v,
+            .Returning(v) => v,
+            _ => Value.Void,
+        }
+        Option.None
+    } catch {
+        VshError.ExitSignal { code } => {
+            exit_code = code
+            Option.None
+        },
+        VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+        VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+        VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+    }
+    if exec_res is .Some(err) {
+        fail err
+    }
+
+    let out_s = ev.stdout_buf.to_str() catch { std.Malformed { .. } => "" }
+    let err_s = ev.stderr_buf.to_str() catch { std.Malformed { .. } => "" }
+    if exit_code == 0i32 && ev.last_code != 0i64 {
+        exit_code = ev.last_code.to_i32()
+    }
+    RunOutput {
+        code: exit_code,
+        value: final_val,
+        stdout: out_s,
+        stderr: err_s,
+    }
+}
+
+priv fn Evaluator.push_scope(mut ev: Evaluator) {
+    ev.scopes.push(Map.new())
+}
+
+priv fn Evaluator.pop_scope(mut ev: Evaluator) {
+    if ev.scopes.len() > 1u64 {
+        let _: Map<str, Slot> = try { ev.scopes.pop()? } catch { NotFound { .. } => Map.new() }
+    }
+}
+
+priv fn Evaluator.define_slot(mut ev: Evaluator, name: str, slot: Slot) {
+    let top = ev.scopes.len() - 1u64
+    let m = ev.scopes[top].clone()
+    m.insert(name.clone(), slot.clone())
+    ev.scopes[top] = m
+}
+
+priv fn Evaluator.lookup_var(ev: Evaluator, name: str) -> Value {
+    let idx = ev.scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if ev.scopes[idx].lookup(name) is .Some(slot) {
+            if slot.assigned {
+                return slot.value
+            }
+            return Value.Undefined
+        }
+    }
+    if ev.env_vars.lookup(name) is .Some(ev_val) {
+        return Value.Str(ev_val)
+    }
+    Value.Undefined
+}
+
+priv fn Evaluator.validate_type(ev: Evaluator, val: Value, hint: Option<TypeHint>, label: str) fails { VshError } {
+    if !ev.runtime_types {
+        return
+    }
+    if hint is .Some(th) {
+        if !Value.matches_type(val, th.clone(), ev.typedefs) {
+            fail .RuntimeError {
+                code: 1i64,
+                message: "type mismatch for ${label}: expected ${TypeHint.display(th)}, got ${Value.type_name(val)}",
+                trace: [],
+            }
+        }
+    }
+}
+
+priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, val: Value) fails { VshError } {
+    let idx = ev.scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if ev.scopes[idx].lookup(name) is .Some(slot) {
+            if slot.kind == .Const {
+                fail .RuntimeError { code: 1i64, message: "cannot reassign const '${name}'", trace: [] }
+            }
+            if slot.kind == .Let && slot.assigned {
+                fail .RuntimeError { code: 1i64, message: "cannot reassign immutable let '${name}'", trace: [] }
+            }
+            ev.validate_type(val.clone(), slot.type_hint.clone(), name)?
+            let updated = Slot { kind: slot.kind, type_hint: slot.type_hint, value: val.clone(), assigned: true }
+            let m = ev.scopes[idx].clone()
+            m.insert(name.clone(), move updated)
+            ev.scopes[idx] = m
+            return
+        }
+    }
+    fail .RuntimeError { code: 1i64, message: "undeclared variable '${name}'", trace: [] }
+}
+
+priv fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    if new_scope {
+        ev.push_scope()
+    }
+    let last_val = Value.Void
+    for s in stmts {
+        let fl = ev.exec_stmt(s)?
+        match fl {
+            .Normal(v) => { last_val = v },
+            .Returning(v) => {
+                if new_scope { ev.pop_scope() }
+                return .Returning(v)
+            },
+            .Breaking => {
+                if new_scope { ev.pop_scope() }
+                return .Breaking
+            },
+            .Continuing => {
+                if new_scope { ev.pop_scope() }
+                return .Continuing
+            },
+            .FallingThrough => {
+                if new_scope { ev.pop_scope() }
+                return .FallingThrough
+            },
+        }
+    }
+    if new_scope {
+        ev.pop_scope()
+    }
+    .Normal(last_val)
+}
+
+priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    match stmt {
+        .VarDecl { kind, name, type_hint, init, .. } => {
+            if init is .Some(expr) {
+                let val = ev.eval_expr(expr, .None)?
+                ev.validate_type(val.clone(), type_hint.clone(), name)?
+                ev.define_slot(name.clone(), Slot { kind: kind.clone(), type_hint: type_hint.clone(), value: val, assigned: true })
+            } else {
+                let is_null = match type_hint {
+                    .Some(th) => TypeHint.is_nullable(th),
+                    .None => false,
+                }
+                let init_val = if is_null { Value.Null } else { Value.Undefined }
+                ev.define_slot(name.clone(), Slot { kind: kind.clone(), type_hint: type_hint.clone(), value: init_val, assigned: is_null })
+            }
+            .Normal(Value.Void)
+        },
+        .DestructureDecl { kind, fields, init, .. } => {
+            let val = ev.eval_expr(init, .None)?
+            match val {
+                .Record(m) => {
+                    for f in fields {
+                        let fv = m.lookup(f) ?? Value.Undefined
+                        ev.define_slot(f.clone(), Slot { kind: kind.clone(), type_hint: .None, value: fv, assigned: true })
+                    }
+                },
+                _ => fail .RuntimeError { code: 1i64, message: "destructuring requires a record value", trace: [] },
+            }
+            .Normal(Value.Void)
+        },
+        .Assign { target, op, value, .. } => {
+            let val = ev.eval_expr(value, .None)?
+            match target {
+                .Ident(name) => {
+                    match op {
+                        .Set => ev.assign_var(name, val)?,
+                        .AddAssign => {
+                            let cur = ev.lookup_var(name)
+                            let next = apply_add_assign(cur, val)?
+                            ev.assign_var(name, next)?
+                        },
+                        .SubAssign => {
+                            let cur = ev.lookup_var(name)
+                            let next = apply_sub_assign(cur, val)?
+                            ev.assign_var(name, next)?
+                        },
+                    }
+                },
+                .Index { name, index } => {
+                    let idx_v = ev.eval_expr(index, .None)?
+                    let cur = ev.lookup_var(name)
+                    let next = match (cur, idx_v) {
+                        (.List(xs), .Long(i)) => {
+                            if i < 0i64 || i.to_u64() >= xs.len() {
+                                fail .RuntimeError { code: 1i64, message: "list index ${i} out of bounds", trace: [] }
+                            }
+                            let copy = xs.clone()
+                            copy[i.to_u64()] = val
+                            Value.List(copy)
+                        },
+                        (.Record(m), .Str(k)) => {
+                            let copy = m.clone()
+                            copy.insert(k.clone(), val)
+                            Value.Record(copy)
+                        },
+                        _ => fail .RuntimeError { code: 1i64, message: "index assignment requires list[long] or record[string]", trace: [] },
+                    }
+                    ev.assign_var(name, next)?
+                },
+                .EnvField(key) => {
+                    match val {
+                        .Str(s) => { ev.env_vars.insert(key.clone(), s.clone()) },
+                        _ => fail .RuntimeError { code: 1i64, message: "environment variable '${key}' must be a string, got ${Value.type_name(val)}", trace: [] },
+                    }
+                },
+                .HostField(key) => {
+                    if key == "prompt" {
+                        ev.host_prompt = Value.to_text(val)
+                        let updated_host = build_host_record(ev.host_name, ev.host_prompt)
+                        let root_m = ev.scopes[0u64].clone()
+                        root_m.insert("host", Slot { kind: .Const, type_hint: .None, value: updated_host, assigned: true })
+                        ev.scopes[0u64] = root_m
+                    } else {
+                        fail .RuntimeError { code: 1i64, message: "host.${key} is read-only", trace: [] }
+                    }
+                },
+            }
+            .Normal(Value.Void)
+        },
+        .ExportStmt { name, value, .. } => {
+            let val = ev.eval_expr(value, .None)?
+            match val {
+                .Str(s) => { ev.env_vars.insert(name.clone(), s.clone()) },
+                _ => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
+            }
+            .Normal(Value.Void)
+        },
+        .UnsetStmt { name, .. } => {
+            let _ = ev.env_vars.remove(name)
+            .Normal(Value.Void)
+        },
+        .Typedef { name, fields, .. } => {
+            ev.typedefs.insert(name.clone(), fields.clone())
+            .Normal(Value.Void)
+        },
+        .FnDecl { name, params, return_type, body, .. } => {
+            let def = FnDef {
+                name: name.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+            }
+            ev.funcs.insert(name.clone(), move def)
+            .Normal(Value.Void)
+        },
+        .IfStmt { cond, then_body, else_ifs, else_body, .. } => {
+            let cv = ev.eval_expr(cond, .None)?
+            if Value.is_truthy(cv) {
+                return ev.exec_block_stmts(then_body, true)?
+            }
+            for pair in else_ifs {
+                let ecv = ev.eval_expr(pair.0, .None)?
+                if Value.is_truthy(ecv) {
+                    return ev.exec_block_stmts(pair.1, true)?
+                }
+            }
+            if else_body is .Some(eb) {
+                return ev.exec_block_stmts(eb, true)?
+            }
+            .Normal(Value.Void)
+        },
+        .SwitchStmt { subject, arms, default_body, .. } => {
+            let subj = ev.eval_expr(subject, .None)?
+            let matched = false
+            let falling = false
+            let last_v = Value.Void
+            for arm in arms {
+                let run_arm = falling
+                if !run_arm && !matched {
+                    for lbl in arm.labels {
+                        let lv = ev.eval_expr(lbl, .None)?
+                        if Value.equals(subj.clone(), lv) {
+                            run_arm = true
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if run_arm {
+                    falling = false
+                    let fl = ev.exec_block_stmts(arm.body, true)?
+                    match fl {
+                        .Normal(v) => { last_v = v; break },
+                        .Breaking => { break },
+                        .FallingThrough => { falling = true },
+                        .Returning(v) => return .Returning(v),
+                        .Continuing => return .Continuing,
+                    }
+                }
+            }
+            if (!matched || falling) && default_body is .Some(db) {
+                let fl = ev.exec_block_stmts(db, true)?
+                match fl {
+                    .Normal(v) => { last_v = v },
+                    .Breaking => (),
+                    .Returning(v) => return .Returning(v),
+                    .Continuing => return .Continuing,
+                    .FallingThrough => (),
+                }
+            }
+            .Normal(last_v)
+        },
+        .ForStmt { index_var, item_var, iter, body, .. } => {
+            let it_val = ev.eval_expr(iter, .None)?
+            let items: Vec<Value> = match it_val {
+                .List(xs) => xs,
+                .Str(s) => {
+                    let lines = s.lines()
+                    let out: Vec<Value> = []
+                    for ln in lines { out.push(Value.Str(ln.clone())) }
+                    out
+                },
+                _ => fail .RuntimeError { code: 1i64, message: "for-in expects a list, range, or string", trace: [] },
+            }
+            let idx = 0i64
+            let last_v = Value.Void
+            for item in items {
+                ev.push_scope()
+                if index_var is .Some(iv) {
+                    ev.define_slot(iv.clone(), Slot { kind: .Let, type_hint: .None, value: Value.Long(idx), assigned: true })
+                }
+                ev.define_slot(item_var.clone(), Slot { kind: .Let, type_hint: .None, value: item.clone(), assigned: true })
+                let fl = ev.exec_block_stmts(body, false)?
+                ev.pop_scope()
+                idx += 1i64
+                match fl {
+                    .Normal(v) => { last_v = v },
+                    .Breaking => { break },
+                    .Continuing => { continue },
+                    .Returning(v) => return .Returning(v),
+                    .FallingThrough => (),
+                }
+            }
+            .Normal(last_v)
+        },
+        .WhileStmt { cond, body, .. } => {
+            let last_v = Value.Void
+            let guard = 0u64
+            while true {
+                guard += 1u64
+                if guard > 100000u64 {
+                    fail .RuntimeError { code: 1i64, message: "loop iteration limit exceeded (100000)", trace: [] }
+                }
+                let cv = ev.eval_expr(cond.clone(), .None)?
+                if !Value.is_truthy(cv) {
+                    break
+                }
+                let fl = ev.exec_block_stmts(body, true)?
+                match fl {
+                    .Normal(v) => { last_v = v },
+                    .Breaking => { break },
+                    .Continuing => { continue },
+                    .Returning(v) => return .Returning(v),
+                    .FallingThrough => (),
+                }
+            }
+            .Normal(last_v)
+        },
+        .TryCatchStmt { try_body, catch_var, catch_body, .. } => {
+            let err_opt: Option<Value> = .None
+            let ok_flow: Flow = .Normal(Value.Void)
+            let caught = try {
+                ok_flow = ev.exec_block_stmts(try_body, true)?
+                if ev.last_code != 0i64 {
+                    err_opt = .Some(Value.ErrorVal {
+                        message: "command exited with status ${ev.last_code}",
+                        code: ev.last_code,
+                        trace: [],
+                    })
+                    ev.last_code = 0i64
+                }
+                false
+            } catch {
+                VshError.RuntimeError { code, message, trace } => {
+                    err_opt = .Some(Value.ErrorVal { message: message, code: code, trace: trace })
+                    true
+                },
+                VshError.ExitSignal { code } => fail .ExitSignal { code: code },
+                VshError.LexError { line, col, message } => fail .LexError { line: line, col: col, message: message },
+                VshError.ParseError { line, col, message } => fail .ParseError { line: line, col: col, message: message },
+                VshError.CheckError { line, col, message } => fail .CheckError { line: line, col: col, message: message },
+            }
+            if caught || err_opt.is_some() {
+                let err_val = err_opt ?? Value.ErrorVal { message: "error", code: 1i64, trace: [] }
+                ev.push_scope()
+                if catch_var is .Some(cv) {
+                    ev.define_slot(cv.clone(), Slot { kind: .Let, type_hint: .Some(.Named("error")), value: err_val, assigned: true })
+                }
+                let fl = ev.exec_block_stmts(catch_body, false)?
+                ev.pop_scope()
+                return fl
+            }
+            ok_flow
+        },
+        .ReturnStmt { value, .. } => {
+            let v = if value is .Some(e) { ev.eval_expr(e, .None)? } else { Value.Void }
+            .Returning(v)
+        },
+        .BreakStmt { .. } => .Breaking,
+        .ContinueStmt { .. } => .Continuing,
+        .FallthroughStmt { .. } => .FallingThrough,
+        .BlockStmt { body, .. } => ev.exec_block_stmts(body, true)?,
+        .ExprStmt { expr, .. } => {
+            let v = ev.eval_expr(expr, .None)?
+            .Normal(v)
+        },
+    }
+}
+
+priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    match expr {
+        .StrLit(s) => Value.Str(s.clone()),
+        .InterpStr(raw) => Value.Str(ev.interpolate_str(raw)?),
+        .LongLit(n) => Value.Long(n),
+        .DoubleLit(f) => Value.Double(f),
+        .BoolLit(b) => Value.Bool(b),
+        .DurationLit(ms) => Value.Duration(ms),
+        .NullLit => Value.Null,
+        .UndefinedLit => Value.Undefined,
+        .Ident(name) => ev.lookup_var(name),
+        .DollarIdent(name) => ev.lookup_var(name),
+        .EnvField(key) => {
+            if ev.env_vars.lookup(key) is .Some(v) { Value.Str(v) } else { Value.Undefined }
+        },
+        .RootPath(segs) => Value.traverse(ev.root_val.clone(), segs),
+        .FieldAccess { target, field } => {
+            let base = ev.eval_expr(target.get(), .None)?
+            Value.traverse(base, [field.clone()])
+        },
+        .IndexAccess { target, index } => {
+            let base = ev.eval_expr(target.get(), .None)?
+            let idx = ev.eval_expr(index.get(), .None)?
+            match (base, idx) {
+                (.List(xs), .Long(n)) => {
+                    if n >= 0i64 && n.to_u64() < xs.len() { xs[n.to_u64()].clone() } else { Value.Undefined }
+                },
+                (.Record(m), .Str(k)) => m.lookup(k) ?? Value.Undefined,
+                (.Str(s), .Long(n)) => {
+                    if n >= 0i64 && n.to_u64() < s.len() { Value.Str(s[n.to_u64()..(n.to_u64() + 1u64)].clone()) } else { Value.Undefined }
+                },
+                _ => Value.Undefined,
+            }
+        },
+        .SliceAccess { target, start, end } => {
+            let base = ev.eval_expr(target.get(), .None)?
+            match base {
+                .List(xs) => {
+                    let len = xs.len().to_i64()
+                    let s_idx = if start is .Some(se) {
+                        match ev.eval_expr(se.get(), .None)? { .Long(n) => n, _ => 0i64 }
+                    } else { 0i64 }
+                    let e_idx = if end is .Some(ee) {
+                        match ev.eval_expr(ee.get(), .None)? { .Long(n) => n, _ => len }
+                    } else { len }
+                    if s_idx < 0i64 { s_idx = 0i64 }
+                    if e_idx > len { e_idx = len }
+                    if e_idx < s_idx { e_idx = s_idx }
+                    let out: Vec<Value> = []
+                    let k = s_idx
+                    while k < e_idx {
+                        out.push(xs[k.to_u64()].clone())
+                        k += 1i64
+                    }
+                    Value.List(out)
+                },
+                _ => fail .RuntimeError { code: 1i64, message: "slicing requires a list", trace: [] },
+            }
+        },
+        .RangeExpr { start, end, inclusive } => {
+            let sv = ev.eval_expr(start.get(), .None)?
+            let ev_end = ev.eval_expr(end.get(), .None)?
+            match (sv, ev_end) {
+                (.Long(a), .Long(b)) => {
+                    let items: Vec<Value> = []
+                    let cur = a
+                    if inclusive {
+                        while cur <= b {
+                            items.push(Value.Long(cur))
+                            cur += 1i64
+                        }
+                    } else {
+                        while cur < b {
+                            items.push(Value.Long(cur))
+                            cur += 1i64
+                        }
+                    }
+                    Value.List(items)
+                },
+                _ => fail .RuntimeError { code: 1i64, message: "range bounds must be long integers", trace: [] },
+            }
+        },
+        .ListLit(items) => {
+            let out: Vec<Value> = []
+            for it in items {
+                out.push(ev.eval_expr(it, .None)?)
+            }
+            Value.List(out)
+        },
+        .RecordLit(entries) => {
+            let m: Map<str, Value> = Map.new()
+            for ent in entries {
+                match ent {
+                    .Field { key, value } => {
+                        let v = ev.eval_expr(value, .None)?
+                        m.insert(key.clone(), move v)
+                    },
+                    .Spread(se) => {
+                        let sv = ev.eval_expr(se, .None)?
+                        match sv {
+                            .Record(sm) => {
+                                let keys = sm.keys_view()
+                                for k in keys {
+                                    let val = sm.lookup(k) ?? Value.Undefined
+                                    m.insert(k.clone(), move val)
+                                }
+                            },
+                            _ => fail .RuntimeError { code: 1i64, message: "spread '...' requires a record", trace: [] },
+                        }
+                    },
+                }
+            }
+            Value.Record(m)
+        },
+        .Unary { op, operand } => {
+            let v = ev.eval_expr(operand.get(), .None)?
+            if op == "!" {
+                return Value.Bool(!Value.is_truthy(v))
+            }
+            if op == "-" {
+                return match v {
+                    .Long(n) => Value.Long(-n),
+                    .Double(f) => Value.Double(-f),
+                    _ => fail .RuntimeError { code: 1i64, message: "unary '-' requires a number", trace: [] },
+                }
+            }
+            v
+        },
+        .Binary { op, left, right } => {
+            if op == "&&" {
+                let lv = ev.eval_expr(left.get(), .None)?
+                if !Value.is_truthy(lv.clone()) { return Value.Bool(false) }
+                let rv = ev.eval_expr(right.get(), .None)?
+                return Value.Bool(Value.is_truthy(rv))
+            }
+            if op == "||" {
+                let lv = ev.eval_expr(left.get(), .None)?
+                if Value.is_truthy(lv.clone()) { return Value.Bool(true) }
+                let rv = ev.eval_expr(right.get(), .None)?
+                return Value.Bool(Value.is_truthy(rv))
+            }
+            let lv = ev.eval_expr(left.get(), .None)?
+            let rv = ev.eval_expr(right.get(), .None)?
+            eval_binary_op(op, lv, rv)?
+        },
+        .Call { name, args } => {
+            ev.eval_fn_call_expr(name, args, piped_in)?
+        },
+        .MethodCall { target, method, args } => {
+            // Builtin format namespaces: json.parse / json.stringify / yaml.* / toml.*
+            match target.get() {
+                .Ident(ns) => {
+                    if ns == "json" || ns == "yaml" || ns == "toml" {
+                        return ev.eval_format_call(ns, method, args)?
+                    }
+                },
+                _ => (),
+            }
+            let recv = ev.eval_expr(target.get(), .None)?
+            ev.eval_method_call(recv, method, args)?
+        },
+        .Command { env_overrides, name, args, redirects } => {
+            ev.eval_command(env_overrides, name, args, redirects, piped_in)?
+        },
+        .Pipeline(stages) => {
+            let cur_in = piped_in.clone()
+            let last = Value.Void
+            for i in 0..stages.len() {
+                let st = stages[i].clone()
+                let is_last = i + 1u64 == stages.len()
+                if !is_last {
+                    let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
+                    let res = ev.eval_expr(st, cur_in)?
+                    let stage_out = std.mem.replace(mut ev.stdout_buf, move saved_out)
+                    let stage_text = stage_out.to_str() catch { std.Malformed { .. } => "" }
+                    last = match res {
+                        .Void => Value.Str(stage_text),
+                        other => other.clone(),
+                    }
+                    cur_in = .Some(last.clone())
+                } else {
+                    let res = ev.eval_expr(st, cur_in)?
+                    last = res
+                }
+            }
+            last
+        },
+        .Chain { op, left, right } => {
+            let lv = ev.eval_expr(left.get(), piped_in)?
+            let ok = ev.last_code == 0i64 && Value.is_truthy_cmd(lv.clone())
+            if op == "&&" {
+                if ok {
+                    return ev.eval_expr(right.get(), .None)?
+                }
+                return lv
+            }
+            // op == "||"
+            if !ok {
+                ev.last_code = 0i64
+                return ev.eval_expr(right.get(), .None)?
+            }
+            lv
+        },
+        .TryResult(body) => {
+            let err_opt: Option<Value> = .None
+            let val = Value.Void
+            let caught = try {
+                let fl = ev.exec_block_stmts(body, true)?
+                val = match fl {
+                    .Normal(v) => v,
+                    .Returning(v) => v,
+                    _ => Value.Void,
+                }
+                if ev.last_code != 0i64 {
+                    err_opt = .Some(Value.ErrorVal {
+                        message: "command exited with status ${ev.last_code}",
+                        code: ev.last_code,
+                        trace: [],
+                    })
+                    ev.last_code = 0i64
+                }
+                false
+            } catch {
+                VshError.RuntimeError { code, message, trace } => {
+                    err_opt = .Some(Value.ErrorVal { message: message, code: code, trace: trace })
+                    true
+                },
+                VshError.ExitSignal { code } => fail .ExitSignal { code: code },
+                VshError.LexError { line, col, message } => fail .LexError { line: line, col: col, message: message },
+                VshError.ParseError { line, col, message } => fail .ParseError { line: line, col: col, message: message },
+                VshError.CheckError { line, col, message } => fail .CheckError { line: line, col: col, message: message },
+            }
+            if caught || err_opt.is_some() {
+                let e = err_opt ?? Value.ErrorVal { message: "error", code: 1i64, trace: [] }
+                return Value.ResultVal { is_ok: false, payload: Box.new(e) }
+            }
+            Value.ResultVal { is_ok: true, payload: Box.new(val) }
+        },
+        .BlockExpr(body) => {
+            let fl = ev.exec_block_stmts(body, true)?
+            match fl {
+                .Normal(v) => v,
+                .Returning(v) => v,
+                _ => Value.Void,
+            }
+        },
+        .ClosureExpr { params, body } => Value.ClosureVal { params: params.clone(), body: body.clone() },
+        .Ternary { cond, then_expr, else_expr } => {
+            let cv = ev.eval_expr(cond.get(), .None)?
+            if Value.is_truthy(cv) {
+                ev.eval_expr(then_expr.get(), .None)?
+            } else {
+                ev.eval_expr(else_expr.get(), .None)?
+            }
+        },
+        .MatchExpr { subject, arms } => {
+            let subj = ev.eval_expr(subject.get(), .None)?
+            for arm in arms {
+                if arm.is_wildcard {
+                    return ev.eval_expr(arm.body.clone(), .None)?
+                }
+                for pat in arm.patterns {
+                    let pv = ev.eval_expr(pat.clone(), .None)?
+                    if Value.equals(subj.clone(), pv) {
+                        return ev.eval_expr(arm.body.clone(), .None)?
+                    }
+                }
+            }
+            Value.Undefined
+        },
+    }
+}
+
+priv fn Value.is_truthy_cmd(v: Value) -> bool {
+    match v {
+        .Void => true,
+        .Bool(b) => b,
+        .ErrorVal { .. } => false,
+        .ResultVal { is_ok, .. } => is_ok,
+        _ => true,
+    }
+}
+
+priv fn eval_binary_op(op: str, lv: Value, rv: Value) -> Value fails { VshError } {
+    if op == "==" { return Value.Bool(Value.equals(lv, rv)) }
+    if op == "!=" { return Value.Bool(!Value.equals(lv, rv)) }
+    if op == "+" {
+        return match (lv, rv) {
+            (.Long(a), .Long(b)) => Value.Long(a + b),
+            (.Double(a), .Double(b)) => Value.Double(a + b),
+            (.Long(a), .Double(b)) => Value.Double(a.to_f64() + b),
+            (.Double(a), .Long(b)) => Value.Double(a + b.to_f64()),
+            (.Str(a), b) => Value.Str("${a}${Value.to_text(b)}"),
+            (a, .Str(b)) => Value.Str("${Value.to_text(a)}${b}"),
+            _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '+'", trace: [] },
+        }
+    }
+    if op == "-" {
+        return match (lv, rv) {
+            (.Long(a), .Long(b)) => Value.Long(a - b),
+            (.Double(a), .Double(b)) => Value.Double(a - b),
+            (.Long(a), .Double(b)) => Value.Double(a.to_f64() - b),
+            (.Double(a), .Long(b)) => Value.Double(a - b.to_f64()),
+            _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '-'", trace: [] },
+        }
+    }
+    if op == "*" {
+        return match (lv, rv) {
+            (.Long(a), .Long(b)) => Value.Long(a * b),
+            (.Double(a), .Double(b)) => Value.Double(a * b),
+            _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '*'", trace: [] },
+        }
+    }
+    if op == "/" {
+        return match (lv, rv) {
+            (.Long(a), .Long(b)) => {
+                if b == 0i64 { fail .RuntimeError { code: 1i64, message: "division by zero", trace: [] } }
+                Value.Long(a / b)
+            },
+            (.Double(a), .Double(b)) => Value.Double(a / b),
+            _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '/'", trace: [] },
+        }
+    }
+    if op == "%" {
+        return match (lv, rv) {
+            (.Long(a), .Long(b)) => {
+                if b == 0i64 { fail .RuntimeError { code: 1i64, message: "modulo by zero", trace: [] } }
+                Value.Long(a % b)
+            },
+            _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '%'", trace: [] },
+        }
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return match (lv, rv) {
+            (.Long(a), .Long(b)) => Value.Bool(cmp_i64(op, a, b)),
+            (.Double(a), .Double(b)) => Value.Bool(cmp_f64(op, a, b)),
+            (.Long(a), .Double(b)) => Value.Bool(cmp_f64(op, a.to_f64(), b)),
+            (.Double(a), .Long(b)) => Value.Bool(cmp_f64(op, a, b.to_f64())),
+            (.Str(a), .Str(b)) => Value.Bool(cmp_str(op, a, b)),
+            _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '${op}'", trace: [] },
+        }
+    }
+    fail .RuntimeError { code: 1i64, message: "unsupported operator '${op}'", trace: [] }
+}
+
+priv fn cmp_i64(op: str, a: i64, b: i64) -> bool {
+    if op == "<" { return a < b }
+    if op == "<=" { return a <= b }
+    if op == ">" { return a > b }
+    a >= b
+}
+
+priv fn cmp_f64(op: str, a: f64, b: f64) -> bool {
+    if op == "<" { return a < b }
+    if op == "<=" { return a <= b }
+    if op == ">" { return a > b }
+    a >= b
+}
+
+priv fn cmp_str(op: str, a: str, b: str) -> bool {
+    if op == "<" { return a < b }
+    if op == "<=" { return a <= b }
+    if op == ">" { return a > b }
+    a >= b
+}
+
+priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let out = std.bytes.Bytes.new()
+    let len = raw.len()
+    let i = 0u64
+    while i < len {
+        let b = raw.byte(i)
+        // Escaped literal '$' sentinel (0x01 followed by '$')
+        if b == 1u8 && i + 1u64 < len && raw.byte(i + 1u64) == 36u8 {
+            out.push_byte(36u8)
+            i += 2u64
+            continue
+        }
+        if b == 36u8 && i + 1u64 < len {
+            let nx = raw.byte(i + 1u64)
+            // 1. $(...) — expression, command, function, or block
+            if nx == 40u8 {
+                let start = i + 2u64
+                let j = start
+                let depth = 1u64
+                while j < len && depth > 0u64 {
+                    let c = raw.byte(j)
+                    if c == 40u8 { depth += 1u64 }
+                    else if c == 41u8 { depth -= 1u64 }
+                    if depth > 0u64 { j += 1u64 }
+                }
+                if j < len {
+                    let inner = raw[start..j].clone()
+                    let val = ev.eval_subexpr_str(inner)?
+                    out.push_str(val)
+                    i = j + 1u64
+                    continue
+                }
+            }
+            // 2. $[...] — record/property access with optional :'format'
+            if nx == 91u8 {
+                let start = i + 2u64
+                let j = start
+                let depth = 1u64
+                let in_sq = false
+                while j < len && depth > 0u64 {
+                    let c = raw.byte(j)
+                    if c == 39u8 { in_sq = !in_sq }
+                    if !in_sq {
+                        if c == 91u8 { depth += 1u64 }
+                        else if c == 93u8 { depth -= 1u64 }
+                    }
+                    if depth > 0u64 { j += 1u64 }
+                }
+                if j < len {
+                    let inner = raw[start..j].clone()
+                    let formatted = ev.eval_bracket_interp(inner)?
+                    out.push_str(formatted)
+                    i = j + 1u64
+                    continue
+                }
+            }
+            // 3. ${...} — Bash-style environment variable parameter expansion ONLY
+            if nx == 123u8 {
+                let start = i + 2u64
+                let j = start
+                let depth = 1u64
+                while j < len && depth > 0u64 {
+                    let c = raw.byte(j)
+                    if c == 123u8 { depth += 1u64 }
+                    else if c == 125u8 { depth -= 1u64 }
+                    if depth > 0u64 { j += 1u64 }
+                }
+                if j < len {
+                    let inner = raw[start..j].clone()
+                    let val = ev.eval_bash_env_interp(inner)?
+                    out.push_str(val)
+                    i = j + 1u64
+                    continue
+                }
+            }
+            // 4. $ident.prop.sub
+            if (nx >= 65u8 && nx <= 90u8) || (nx >= 97u8 && nx <= 122u8) || nx == 95u8 {
+                let start = i + 1u64
+                let j = start
+                while j < len {
+                    let c = raw.byte(j)
+                    let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 46u8
+                    if !ok { break }
+                    j += 1u64
+                }
+                let path = raw[start..j].clone()
+                let val = ev.resolve_interp_path(path)
+                out.push_str(Value.to_text(val))
+                i = j
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
+    let stmts = parse_program(inner)?
+    let fl = ev.exec_block_stmts(stmts, false)?
+    let captured = std.mem.replace(mut ev.stdout_buf, move saved_out)
+    let cap_text = captured.to_str() catch { std.Malformed { .. } => "" }
+    let val = match fl {
+        .Normal(v) => v,
+        .Returning(v) => v,
+        _ => Value.Void,
+    }
+    let text = match val {
+        .Void => cap_text,
+        other => {
+            if !cap_text.is_empty() && Value.to_text(other.clone()) == cap_text {
+                cap_text
+            } else {
+                Value.to_text(other)
+            }
+        },
+    }
+    // Trim trailing newline(s) from command substitution output
+    let end = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == 10u8 || text.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    // Parse NAME [op word] where op is one of :-, -, :=, =, :+, +, :?, ?
+    let len = inner.len()
+    let i = 0u64
+    while i < len {
+        let c = inner.byte(i)
+        let is_id = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !is_id { break }
+        i += 1u64
+    }
+    let name = inner[0u64..i].clone()
+    let existing = ev.env_vars.lookup(name)
+    if i >= len {
+        return existing ?? ""
+    }
+    let colon = false
+    if inner.byte(i) == 58u8 {
+        colon = true
+        i += 1u64
+    }
+    if i >= len {
+        return existing ?? ""
+    }
+    let op = inner.byte(i)
+    let word_raw = inner[(i + 1u64)..len].clone()
+    let is_unset = existing.is_none()
+    let is_empty = match existing.clone() {
+        .Some(v) => v.is_empty(),
+        .None => true,
+    }
+    let missing = if colon { is_empty } else { is_unset }
+
+    if op == 45u8 { // '-'
+        if missing { return ev.interpolate_str(word_raw)? }
+        return existing ?? ""
+    }
+    if op == 61u8 { // '='
+        if missing {
+            let val = ev.interpolate_str(word_raw)?
+            ev.env_vars.insert(name, val.clone())
+            return val
+        }
+        return existing ?? ""
+    }
+    if op == 43u8 { // '+'
+        if !missing { return ev.interpolate_str(word_raw)? }
+        return ""
+    }
+    if op == 63u8 { // '?'
+        if missing {
+            let msg = if word_raw.is_empty() { "${name}: environment variable not set" } else { ev.interpolate_str(word_raw)? }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return existing ?? ""
+    }
+    existing ?? ""
+}
+
+priv fn Evaluator.eval_bracket_interp(mut ev: Evaluator, inner: str) -> str fails { VshError } {
+    // Split optional :'format' suffix outside single quotes
+    let len = inner.len()
+    let split_at: Option<u64> = .None
+    let in_sq = false
+    let i = 0u64
+    while i < len {
+        let c = inner.byte(i)
+        if c == 39u8 { in_sq = !in_sq }
+        else if !in_sq && c == 58u8 {
+            split_at = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+
+    let path_part = if split_at is .Some(pos) { inner[0u64..pos].clone().trim() } else { inner.trim() }
+    let fmt_opt: Option<str> = if split_at is .Some(pos) {
+        let raw_fmt = inner[(pos + 1u64)..len].clone().trim()
+        if raw_fmt.len() >= 2u64 && raw_fmt.byte(0u64) == 39u8 && raw_fmt.byte(raw_fmt.len() - 1u64) == 39u8 {
+            .Some(raw_fmt[1u64..(raw_fmt.len() - 1u64)].clone())
+        } else {
+            .Some(raw_fmt)
+        }
+    } else {
+        .None
+    }
+
+    // Parse path_part: record.property, record.'my property' (dot required between segments)
+    let segs: Vec<str> = []
+    let plen = path_part.len()
+    let k = 0u64
+    let first_seg = true
+    while k < plen {
+        let c = path_part.byte(k)
+        if c == 32u8 {
+            k += 1u64
+            continue
+        }
+        if !first_seg {
+            if c != 46u8 {
+                fail .RuntimeError { code: 1i64, message: "expected '.' between segments in '$[${inner}]'", trace: [] }
+            }
+            k += 1u64
+            if k >= plen { break }
+            c = path_part.byte(k)
+        }
+        first_seg = false
+        if c == 39u8 {
+            k += 1u64
+            let s0 = k
+            while k < plen && path_part.byte(k) != 39u8 { k += 1u64 }
+            segs.push(path_part[s0..k].clone())
+            if k < plen { k += 1u64 }
+            continue
+        }
+        let s0 = k
+        while k < plen && path_part.byte(k) != 46u8 && path_part.byte(k) != 39u8 { k += 1u64 }
+        segs.push(path_part[s0..k].clone())
+    }
+
+    let val = if segs.is_empty() {
+        Value.Undefined
+    } else {
+        let head = segs[0].clone()
+        let base = if head == "env" && segs.len() >= 2u64 {
+            let ek = segs[1].clone()
+            if ev.env_vars.lookup(ek) is .Some(v) { Value.Str(v) } else { Value.Undefined }
+        } else {
+            ev.lookup_var(head)
+        }
+        if segs.len() > 1u64 && head != "env" {
+            let rest: Vec<str> = []
+            for idx in 1..segs.len() {
+                rest.push(segs[idx].clone())
+            }
+            Value.traverse(base, rest)
+        } else {
+            base
+        }
+    }
+
+    if fmt_opt is .Some(fmt) {
+        return format_vsh_value(val, fmt)
+    }
+    Value.to_text(val)
+}
+
+priv fn format_vsh_value(val: Value, fmt: str) -> str {
+    // Support printf-style (%d, %04d, %s) and simple {0:...} wrapper
+    let spec = fmt.clone()
+    if spec.starts_with("{0:") && spec.ends_with("}") && spec.len() > 4u64 {
+        spec = spec[3u64..(spec.len() - 1u64)].clone()
+    }
+    if spec.starts_with("%") && spec.ends_with("d") {
+        let num_str = match val {
+            .Long(n) => "${n}",
+            .Double(f) => "${f.to_i64()}",
+            _ => Value.to_text(val),
+        }
+        // Check zero-pad width like %04d
+        if spec.len() > 3u64 && spec.byte(1u64) == 48u8 {
+            let w_str = spec[2u64..(spec.len() - 1u64)].clone()
+            let width = std.num.parse_u64(w_str) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            let buf = std.bytes.Bytes.new()
+            let pad = if width > num_str.len() { width - num_str.len() } else { 0u64 }
+            for _ in 0..pad { buf.push_byte(48u8) }
+            buf.push_str(num_str)
+            return buf.to_str() catch { std.Malformed { .. } => num_str }
+        }
+        return num_str
+    }
+    if spec == "%s" {
+        return Value.to_text(val)
+    }
+    Value.to_text(val)
+}
+
+priv fn Evaluator.resolve_interp_path(ev: Evaluator, path: str) -> Value {
+    let parts = path.split(".")
+    if parts.is_empty() { return Value.Undefined }
+    let head = parts[0].clone()
+    if head == "env" && parts.len() >= 2u64 {
+        let key = parts[1].clone()
+        return if ev.env_vars.lookup(key) is .Some(v) { Value.Str(v) } else { Value.Str("") }
+    }
+    let cur = ev.lookup_var(head)
+    if parts.len() > 1u64 {
+        let rest: Vec<str> = []
+        for idx in 1..parts.len() {
+            rest.push(parts[idx].clone())
+        }
+        return Value.traverse(cur, rest)
+    }
+    cur
+}
+
+// --- Format & method builtins ---
+
+priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    if args.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "${ns}.${method} expects 1 argument", trace: [] }
+    }
+    let arg_val = match args[0].clone() {
+        .Positional(e) => ev.eval_expr(e, .None)?,
+        .Named { value, .. } => ev.eval_expr(value, .None)?,
+    }
+    if ns == "json" {
+        if method == "parse" { return parse_json_value(Value.to_text(arg_val))? }
+        if method == "stringify" { return Value.Str(stringify_json_value(arg_val)) }
+    }
+    if ns == "yaml" {
+        if method == "parse" { return parse_yaml_value(Value.to_text(arg_val))? }
+        if method == "stringify" { return Value.Str(stringify_yaml_value(arg_val)) }
+    }
+    if ns == "toml" {
+        if method == "parse" { return parse_toml_value(Value.to_text(arg_val))? }
+        if method == "stringify" { return Value.Str(stringify_toml_value(arg_val)) }
+    }
+    fail .RuntimeError { code: 1i64, message: "unknown method '${ns}.${method}'", trace: [] }
+}
+
+priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    if method == "len" || method == "length" {
+        return Value.Long(value_length(recv))
+    }
+    if method == "expose" {
+        return match recv {
+            .Secret { bytes, is_string } => {
+                if is_string { Value.Str(std.text.from_utf8_lossy(bytes)) } else { Value.Binary(bytes.clone()) }
+            },
+            other => other.clone(),
+        }
+    }
+    if method == "clear" || method == "clearall" {
+        return clear_value(recv)
+    }
+    if method == "join" {
+        let sep = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        return join_list_value(recv, sep)
+    }
+    if method == "is_ok" {
+        return match recv {
+            .ResultVal { is_ok, .. } => Value.Bool(is_ok),
+            _ => Value.Bool(false),
+        }
+    }
+    if method == "is_err" {
+        return match recv {
+            .ResultVal { is_ok, .. } => Value.Bool(!is_ok),
+            _ => Value.Bool(false),
+        }
+    }
+    if method == "unwrap" {
+        return match recv {
+            .ResultVal { is_ok, payload } => {
+                if is_ok {
+                    payload.get()
+                } else {
+                    fail .RuntimeError { code: 1i64, message: Value.to_text(payload.get()), trace: [] }
+                }
+            },
+            _ => recv,
+        }
+    }
+    if method == "trim" {
+        return Value.Str(Value.to_text(recv).trim())
+    }
+    if method == "split" {
+        let sep = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { " " }
+        let parts = Value.to_text(recv).split(sep)
+        let out: Vec<Value> = []
+        for p in parts { out.push(Value.Str(p.clone())) }
+        return Value.List(out)
+    }
+    fail .RuntimeError { code: 1i64, message: "unknown method '${method}' on ${Value.type_name(recv)}", trace: [] }
+}
+
+// --- Builtin & User Function Calls (Expression Style) ---
+
+priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    // Global builtins
+    if name == "exit" {
+        let code = if !args.is_empty() {
+            let v = match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+            match v {
+                .Long(n) => n,
+                _ => std.num.parse_i64(Value.to_text(v)) catch {
+                    std.Malformed { .. } => 1i64,
+                    std.Overflow { .. } => 1i64,
+                },
+            }
+        } else { 0i64 }
+        fail .ExitSignal { code: code.to_i32() }
+    }
+    if name == "ok" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Void }
+        return Value.ResultVal { is_ok: true, payload: Box.new(v) }
+    }
+    if name == "fail" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Str("error") }
+        let err_v = match v {
+            .ErrorVal { .. } => v,
+            _ => Value.ErrorVal { message: Value.to_text(v), code: 1i64, trace: [] },
+        }
+        return Value.ResultVal { is_ok: false, payload: Box.new(err_v) }
+    }
+    if name == "len" || name == "length" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else { Value.Undefined }
+        return Value.Long(value_length(v))
+    }
+    if name == "secret" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Str("") }
+        return match v {
+            .Binary(b) => Value.Secret { bytes: b, is_string: false },
+            other => Value.Secret { bytes: std.bytes.of_str(Value.to_text(other)), is_string: true },
+        }
+    }
+    if name == "unprotect" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else { Value.Undefined }
+        return match v {
+            .Secret { bytes, is_string } => {
+                if is_string { Value.Str(std.text.from_utf8_lossy(bytes)) } else { Value.Binary(bytes) }
+            },
+            other => other,
+        }
+    }
+    if name == "isfile" {
+        let p = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        return Value.Bool(check_is_file(ev.cwd, p))
+    }
+    if name == "isdir" {
+        let p = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        return Value.Bool(check_is_dir(ev.cwd, p))
+    }
+    if name == "isempty" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Undefined }
+        return Value.Bool(check_is_empty(v))
+    }
+    if name == "isnull" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Undefined }
+        return Value.Bool(match v { .Null => true, _ => false })
+    }
+    if name == "isundefined" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Undefined }
+        return Value.Bool(match v { .Undefined => true, _ => false })
+    }
+    if name == "alias" {
+        if args.len() >= 2u64 {
+            let k = match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+            let v = match args[1].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+            ev.aliases.insert(k, v)
+        }
+        return Value.Void
+    }
+    if name == "history" {
+        let out: Vec<Value> = []
+        for h in ev.history_items { out.push(Value.Str(h.clone())) }
+        return Value.List(out)
+    }
+    if name == "readline" {
+        if !args.is_empty() {
+            let p = match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(p))? } catch { std.sys.IoError { .. } => () }
+        }
+        return Value.Str(read_stdin_line())
+    }
+    if name == "prompt-string" {
+        let msg = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        if !msg.is_empty() {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => () }
+        }
+        return Value.Str(read_stdin_line())
+    }
+    if name == "prompt-secret" {
+        let msg = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        if !msg.is_empty() {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => () }
+        }
+        let line = read_stdin_line()
+        return Value.Secret { bytes: std.bytes.of_str(line), is_string: true }
+    }
+    if name == "prompt-choice" {
+        let msg = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        let choices: Vec<str> = []
+        if args.len() >= 2u64 {
+            let cv = match args[1].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+            match cv {
+                .List(xs) => {
+                    for x in xs { choices.push(Value.to_text(x.clone())) }
+                },
+                _ => (),
+            }
+        }
+        if !msg.is_empty() {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n"))? } catch { std.sys.IoError { .. } => () }
+        }
+        let ans = read_stdin_line().trim()
+        let num_opt: Option<u64> = try { Option.Some(std.num.parse_u64(ans)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+        if num_opt is .Some(n) {
+            if n >= 1u64 && n <= choices.len() {
+                return Value.Str(choices[n - 1u64].clone())
+            }
+        }
+        return Value.Str(ans)
+    }
+    if name == "clear" || name == "clearall" {
+        if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(.Ident(vname)) => {
+                    let cleared = clear_value(ev.lookup_var(vname))
+                    ev.assign_var(vname, cleared.clone())?
+                    return cleared
+                },
+                .Positional(.DollarIdent(vname)) => {
+                    let cleared = clear_value(ev.lookup_var(vname))
+                    ev.assign_var(vname, cleared.clone())?
+                    return cleared
+                },
+                .Positional(e) => return clear_value(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => return clear_value(ev.eval_expr(value, .None)?),
+            }
+        }
+        return Value.Void
+    }
+    if name == "type_of" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Undefined }
+        return Value.Str(Value.type_name(v))
+    }
+    if name == "read_file" {
+        let p = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else {
+            fail .RuntimeError { code: 1i64, message: "read_file requires a path", trace: [] }
+        }
+        let resolved = resolve_path(ev.cwd, p)
+        let txt = std.sys.Fs.read_text(resolved) catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read file '${resolved}'", trace: [] },
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "file '${resolved}' is not valid UTF-8", trace: [] },
+        }
+        let lines = txt.lines()
+        let list: Vec<Value> = []
+        for ln in lines { list.push(Value.Str(ln.clone())) }
+        return Value.List(list)
+    }
+    if name == "write_file" {
+        if args.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "write_file requires (path, content)", trace: [] }
+        }
+        let p = match args[0].clone() {
+            .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+            .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+        }
+        let content_v = match args[1].clone() {
+            .Positional(e) => ev.eval_expr(e, .None)?,
+            .Named { value, .. } => ev.eval_expr(value, .None)?,
+        }
+        let text = match content_v {
+            .List(xs) => {
+                let parts: Vec<str> = []
+                for x in xs { parts.push(Value.to_text(x.clone())) }
+                "${std.text.join(parts, "\n")}\n"
+            },
+            _ => Value.to_text(content_v),
+        }
+        let resolved = resolve_path(ev.cwd, p)
+        std.sys.write_text(resolved, text) catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write file '${resolved}'", trace: [] },
+        }
+        return Value.Void
+    }
+    if name == "set_root" {
+        if !args.is_empty() {
+            let v = match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+            ev.root_val = v
+        }
+        return Value.Void
+    }
+    if name == "print" || name == "println" {
+        let parts: Vec<str> = []
+        for a in args {
+            let v = match a {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+            parts.push(Value.to_text(v))
+        }
+        let joined = std.text.join(parts, " ")
+        ev.stdout_buf.push_str(joined)
+        if name == "println" { ev.stdout_buf.push_str("\n") }
+        return Value.Str(joined)
+    }
+
+    // User-defined function
+    if ev.funcs.lookup(name) is .Some(fdef) {
+        let positional: Vec<Value> = []
+        let named: Map<str, Value> = Map.new()
+        let raw_args: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    positional.push(v.clone())
+                    raw_args.push(v)
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    named.insert(k.clone(), v.clone())
+                    raw_args.push(v)
+                },
+            }
+        }
+        return ev.invoke_user_fn(fdef, positional, named, raw_args, piped_in)?
+    }
+
+    fail .RuntimeError { code: 127i64, message: "undefined function '${name}'", trace: [] }
+}
+
+priv fn Evaluator.invoke_user_fn(
+    mut ev: Evaluator,
+    fdef: FnDef,
+    positional: Vec<Value>,
+    named: Map<str, Value>,
+    raw_args: Vec<Value>,
+    piped_in: Option<Value>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    ev.push_scope()
+    ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: Value.List(raw_args.clone()), assigned: true })
+
+    // Find explicit [in] parameter if any
+    let in_param_idx: Option<u64> = .None
+    for i in 0..fdef.params.len() {
+        for a in fdef.params[i].attrs {
+            if a == .In {
+                in_param_idx = .Some(i)
+            }
+        }
+    }
+
+    // Resolve piped record fields vs first-unbound-param
+    let bound: Map<str, Value> = Map.new()
+
+    // 1. Apply piped input first (lowest precedence; explicit args override)
+    if piped_in is .Some(pin) {
+        if in_param_idx is .Some(idx) {
+            bound.insert(fdef.params[idx].name.clone(), pin.clone())
+        } else {
+            match pin {
+                .Record(rm) => {
+                    for p in fdef.params {
+                        if rm.lookup(p.name) is .Some(rv) {
+                            bound.insert(p.name.clone(), rv)
+                        }
+                    }
+                },
+                _ => {
+                    if !fdef.params.is_empty() {
+                        bound.insert(fdef.params[0u64].name.clone(), pin.clone())
+                    }
+                },
+            }
+        }
+    }
+
+    // 2. Apply positional args (respecting explicit @index(N) first, then remaining unbound params)
+    let used_pos: Vec<bool> = []
+    for _ in 0..positional.len() { used_pos.push(false) }
+    for p in fdef.params {
+        for a in p.attrs {
+            match a {
+                .Index(idx) => {
+                    if idx < positional.len() {
+                        bound.insert(p.name.clone(), positional[idx].clone())
+                        used_pos[idx] = true
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let pos_idx = 0u64
+    for i in 0..fdef.params.len() {
+        while pos_idx < positional.len() && used_pos[pos_idx] {
+            pos_idx += 1u64
+        }
+        if pos_idx >= positional.len() { break }
+        let pname = fdef.params[i].name.clone()
+        if bound.contains(pname) {
+            continue
+        }
+        bound.insert(pname, positional[pos_idx].clone())
+        used_pos[pos_idx] = true
+        pos_idx += 1u64
+    }
+
+    // 3. Apply named / option args (highest precedence)
+    let nkeys = named.keys_view()
+    for k in nkeys {
+        if named.lookup(k) is .Some(v) {
+            bound.insert(k.clone(), v)
+        }
+    }
+
+    // 4. Bind all parameters into scope (evaluating defaults when omitted)
+    for p in fdef.params {
+        let val = if bound.lookup(p.name) is .Some(v) {
+            v
+        } else if p.default_expr is .Some(de) {
+            ev.eval_expr(de, .None)?
+        } else {
+            // Omitted bool flag defaults to false; nullable defaults to null
+            let is_bool = match p.type_hint {
+                .Some(.Named(tn)) => tn == "bool",
+                _ => false,
+            }
+            let is_null = match p.type_hint {
+                .Some(th) => TypeHint.is_nullable(th),
+                .None => false,
+            }
+            if is_bool {
+                Value.Bool(false)
+            } else if is_null {
+                Value.Null
+            } else {
+                fail .RuntimeError { code: 1i64, message: "missing required parameter '${p.name}' in call to '${fdef.name}'", trace: [] }
+            }
+        }
+        ev.validate_type(val.clone(), p.type_hint.clone(), p.name)?
+        ev.define_slot(p.name.clone(), Slot { kind: .Var, type_hint: p.type_hint.clone(), value: val, assigned: true })
+    }
+
+    let fl = ev.exec_block_stmts(fdef.body, false)?
+    ev.pop_scope()
+    let ret = match fl {
+        .Normal(v) => v,
+        .Returning(v) => v,
+        _ => Value.Void,
+    }
+    ev.validate_type(ret.clone(), fdef.return_type.clone(), "return value of ${fdef.name}")?
+    ret
+}
+
+// --- Command Execution (Resolution Order: fn in scope -> builtins -> PATH -> optional POSIX fallbacks -> 127) ---
+
+priv fn Evaluator.eval_command(
+    mut ev: Evaluator,
+    env_overrides: Vec<(str, str)>,
+    name: str,
+    args: Vec<CmdArg>,
+    redirects: Vec<Redirect>,
+    piped_in: Option<Value>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    ev.last_code = 0i64
+    ev.history_items.push(name.clone())
+
+    // 0. Alias expansion (if command name is an alias)
+    let eff_name = name.clone()
+    let eff_args = args.clone()
+    if ev.aliases.lookup(name) is .Some(target_cmd) {
+        let parts = target_cmd.split(" ")
+        if !parts.is_empty() {
+            eff_name = parts[0].clone()
+            let prefix: Vec<CmdArg> = []
+            for pi in 1..parts.len() {
+                if !parts[pi].is_empty() {
+                    prefix.push(.Positional(Expr.StrLit(parts[pi].clone())))
+                }
+            }
+            for ea in args { prefix.push(ea.clone()) }
+            eff_args = prefix
+        }
+    }
+
+    // 1. User-defined function in scope!
+    if ev.funcs.lookup(eff_name) is .Some(fdef) {
+        return ev.dispatch_cmd_to_user_fn(fdef, eff_args, piped_in)?
+    }
+
+    // 1.5. Rich value/pipeline builtins (preserve Value / ClosureVal args!)
+    if ev.try_value_pipeline_builtin(eff_name, eff_args, piped_in.clone())? is .Some(pval) {
+        return ev.apply_output_redirects(pval, redirects)?
+    }
+
+    // Flatten command args into strings for builtins & external commands
+    let flat_args: Vec<str> = []
+    for a in eff_args {
+        match a {
+            .Positional(e) => flat_args.push(Value.to_text(ev.eval_expr(e, .None)?)),
+            .LongOpt { name: oname, value } => {
+                if value is .Some(ve) {
+                    let vs = Value.to_text(ev.eval_expr(ve, .None)?)
+                    flat_args.push("--${oname}=${vs}")
+                } else {
+                    flat_args.push("--${oname}")
+                }
+            },
+            .ShortFlag { flag, value } => {
+                flat_args.push("-${flag}")
+                if value is .Some(ve) {
+                    flat_args.push(Value.to_text(ev.eval_expr(ve, .None)?))
+                }
+            },
+        }
+    }
+
+    // 2. Core language builtins (always in scope)
+    if ev.try_core_builtin(eff_name, flat_args, piped_in.clone())? is .Some(bval) {
+        return ev.apply_output_redirects(bval, redirects)?
+    }
+
+    // 2.5. Bare identifier with no args/redirects/env that matches a local variable (e.g. implicit return `{ let v = 4 + 7; v }`)
+    if flat_args.is_empty() && redirects.is_empty() && env_overrides.is_empty() && piped_in.is_none() {
+        let local_val = ev.lookup_var(eff_name)
+        match local_val {
+            .Undefined => (),
+            other => return other,
+        }
+    }
+
+    // 3. External executable via neotales.exec.Command
+    let stdin_bytes: Option<Vec<u8>> = match piped_in {
+        .Some(v) => .Some(std.bytes.of_str(Value.to_text(v))),
+        .None => .None,
+    }
+    for r in redirects {
+        if r.kind == .StdinFile {
+            if r.target is .Some(te) {
+                let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
+                let data = std.sys.Fs.read(p) catch {
+                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read stdin file '${p}'", trace: [] },
+                }
+                stdin_bytes = .Some(data)
+            }
+        } else if r.kind == .HereString {
+            if r.target is .Some(te) {
+                let s = "${Value.to_text(ev.eval_expr(te, .None)?)}\n"
+                stdin_bytes = .Some(std.bytes.of_str(s))
+            }
+        }
+    }
+
+    let cmd = neotales.exec.Command.new(eff_name).args(flat_args.clone()).env_clear()
+    let ekeys = ev.env_vars.keys_view()
+    for k in ekeys {
+        if ev.env_vars.lookup(k) is .Some(v) {
+            cmd = cmd.env(k, v)
+        }
+    }
+    for ov in env_overrides {
+        cmd = cmd.env(ov.0, ov.1)
+    }
+    if !ev.cwd.is_empty() && ev.cwd != "." {
+        cmd = cmd.cwd(ev.cwd)
+    }
+    if stdin_bytes is .Some(sb) {
+        cmd = cmd.stdin_bytes(sb)
+    }
+
+    let ext_out: Option<neotales.exec.Output> = try {
+        Option.Some(cmd.output()?)
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => Option.None,
+        neotales.exec.ExecError.SpawnFailed { message, .. } => {
+            fail .RuntimeError { code: 126i64, message: message, trace: [] }
+        },
+        neotales.exec.ExecError.NonZeroExit { code, .. } => {
+            fail .RuntimeError { code: code.to_i64(), message: "command exited non-zero", trace: [] }
+        },
+        neotales.exec.ExecError.Timeout { .. } => {
+            fail .RuntimeError { code: 124i64, message: "command timed out", trace: [] }
+        },
+        neotales.exec.ExecError.IoError { message, .. } => {
+            fail .RuntimeError { code: 126i64, message: message, trace: [] }
+        },
+        neotales.exec.ExecError.InvalidCommand { reason, .. } => {
+            fail .RuntimeError { code: 126i64, message: reason, trace: [] }
+        },
+        neotales.exec.ExecError.EmptyPipeline => {
+            fail .RuntimeError { code: 126i64, message: "empty pipeline", trace: [] }
+        },
+        neotales.exec.ExecError.Utf8Error { .. } => {
+            fail .RuntimeError { code: 126i64, message: "invalid UTF-8 in command output", trace: [] }
+        },
+    }
+
+    if ext_out is .Some(out) {
+        ev.last_code = out.code.to_i64()
+        let out_text = out.text()
+        let err_text = out.error_text()
+        if !err_text.is_empty() {
+            ev.stderr_buf.push_str(err_text)
+        }
+        return ev.apply_output_redirects(Value.Str(out_text), redirects)?
+    }
+
+    // 4. Optional POSIX fallbacks (off by default on Unix, on by default on Windows)
+    if ev.posix_fallbacks {
+        if ev.try_posix_fallback(eff_name, flat_args, piped_in)? is .Some(fb) {
+            return ev.apply_output_redirects(fb, redirects)?
+        }
+    }
+
+    // 5. Not found -> exit code 127
+    ev.last_code = 127i64
+    fail .RuntimeError { code: 127i64, message: "command not found: '${eff_name}'", trace: [] }
+}
+
+priv fn Evaluator.dispatch_cmd_to_user_fn(
+    mut ev: Evaluator,
+    fdef: FnDef,
+    args: Vec<CmdArg>,
+    piped_in: Option<Value>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let positional: Vec<Value> = []
+    let named: Map<str, Value> = Map.new()
+    let raw_args: Vec<Value> = []
+
+    let i = 0u64
+    while i < args.len() {
+        match args[i].clone() {
+            .Positional(e) => {
+                let v = ev.eval_expr(e, .None)?
+                positional.push(v.clone())
+                raw_args.push(v)
+            },
+            .LongOpt { name: oname, value } => {
+                raw_args.push(Value.Str("--${oname}"))
+                if oname.starts_with("no-") {
+                    let base = oname[3u64..oname.len()].clone()
+                    named.insert(base, Value.Bool(false))
+                } else if value is .Some(ve) {
+                    let v = ev.eval_expr(ve, .None)?
+                    named.insert(oname.clone(), v.clone())
+                    raw_args.push(v)
+                } else if is_bool_param(fdef.params, oname) {
+                    named.insert(oname.clone(), Value.Bool(true))
+                } else if i + 1u64 < args.len() {
+                    if args[i + 1u64].clone() is .Positional(ne) {
+                        i += 1u64
+                        let v = ev.eval_expr(ne, .None)?
+                        named.insert(oname.clone(), v.clone())
+                        raw_args.push(v)
+                    } else {
+                        named.insert(oname.clone(), Value.Bool(true))
+                    }
+                } else {
+                    named.insert(oname.clone(), Value.Bool(true))
+                }
+            },
+            .ShortFlag { flag, value } => {
+                raw_args.push(Value.Str("-${flag}"))
+                let resolved_name = resolve_alias(fdef.params, flag) ?? flag.clone()
+                if value is .Some(ve) {
+                    let v = ev.eval_expr(ve, .None)?
+                    named.insert(resolved_name, v.clone())
+                    raw_args.push(v)
+                } else if is_bool_param(fdef.params, resolved_name) {
+                    named.insert(resolved_name, Value.Bool(true))
+                } else if i + 1u64 < args.len() {
+                    if args[i + 1u64].clone() is .Positional(ne) {
+                        i += 1u64
+                        let v = ev.eval_expr(ne, .None)?
+                        named.insert(resolved_name, v.clone())
+                        raw_args.push(v)
+                    } else {
+                        named.insert(resolved_name, Value.Bool(true))
+                    }
+                } else {
+                    named.insert(resolved_name, Value.Bool(true))
+                }
+            },
+        }
+        i += 1u64
+    }
+    ev.invoke_user_fn(fdef, positional, named, raw_args, piped_in)?
+}
+
+priv fn is_bool_param(params: Vec<FnParam>, name: str) -> bool {
+    for p in params {
+        if p.name == name {
+            return match p.type_hint {
+                .Some(.Named(t)) => t == "bool",
+                _ => false,
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve_alias(params: Vec<FnParam>, short_flag: str) -> Option<str> {
+    for p in params {
+        for a in p.attrs {
+            match a {
+                .Alias(al) => {
+                    if al == short_flag { return .Some(p.name.clone()) }
+                },
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let wrote_file = false
+    for r in redirects {
+        if r.kind == .StdoutTrunc || r.kind == .BothTrunc {
+            if r.target is .Some(te) {
+                let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
+                std.sys.write_text(p, Value.to_text(val.clone())) catch {
+                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write '${p}'", trace: [] },
+                }
+                wrote_file = true
+            }
+        } else if r.kind == .StdoutAppend || r.kind == .BothAppend {
+            if r.target is .Some(te) {
+                let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
+                let prev = std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => "",
+                    std.Malformed { .. } => "",
+                }
+                std.sys.write_text(p, "${prev}${Value.to_text(val.clone())}") catch {
+                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to append '${p}'", trace: [] },
+                }
+                wrote_file = true
+            }
+        }
+    }
+    if wrote_file {
+        return Value.Void
+    }
+    val.clone()
+}
+
+priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    if name == "true" {
+        ev.last_code = 0i64
+        return .Some(Value.Bool(true))
+    }
+    if name == "false" {
+        ev.last_code = 1i64
+        return .Some(Value.Bool(false))
+    }
+    if name == "exit" {
+        let code = if !args.is_empty() {
+            std.num.parse_i64(args[0]) catch {
+                std.Malformed { .. } => 1i64,
+                std.Overflow { .. } => 1i64,
+            }
+        } else { 0i64 }
+        fail .ExitSignal { code: code.to_i32() }
+    }
+    if name == "pwd" || name == "cwd" {
+        let out = "${ev.cwd}\n"
+        ev.stdout_buf.push_str(out)
+        return .Some(Value.Str(ev.cwd.clone()))
+    }
+    if name == "cd" {
+        let target = if !args.is_empty() { args[0].clone() } else { ev.env_vars.lookup("HOME") ?? "." }
+        let resolved = resolve_path(ev.cwd, target)
+        ev.cwd = resolved.clone()
+        ev.env_vars.insert("PWD", resolved)
+        return .Some(Value.Void)
+    }
+    if name == "pushd" {
+        if args.is_empty() {
+            ev.last_code = 1i64
+            return .Some(Value.Bool(false))
+        }
+        ev.dir_stack.push(ev.cwd.clone())
+        let resolved = resolve_path(ev.cwd, args[0].clone())
+        ev.cwd = resolved.clone()
+        ev.env_vars.insert("PWD", resolved)
+        return .Some(Value.Str(ev.cwd.clone()))
+    }
+    if name == "popd" {
+        if ev.dir_stack.is_empty() {
+            ev.last_code = 1i64
+            return .Some(Value.Bool(false))
+        }
+        let prev = ev.dir_stack.pop() catch { NotFound { .. } => "." }
+        ev.cwd = prev.clone()
+        ev.env_vars.insert("PWD", prev)
+        return .Some(Value.Str(ev.cwd.clone()))
+    }
+    if name == "dotenv" {
+        let file = if !args.is_empty() { args[0].clone() } else { ".env" }
+        let resolved = resolve_path(ev.cwd, file)
+        let txt = std.sys.Fs.read_text(resolved) catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "dotenv: cannot read '${resolved}'", trace: [] },
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "dotenv: invalid UTF-8 in '${resolved}'", trace: [] },
+        }
+        let doc = neotales.dotenv.Document.parse(txt)
+        let entries = doc.entries()
+        for ent in entries {
+            ev.env_vars.insert(ent.0.clone(), ent.1.clone())
+        }
+        return .Some(Value.Void)
+    }
+    if name == "test" || name == "[" {
+        let targs = args.clone()
+        if name == "[" && !targs.is_empty() && targs[targs.len() - 1u64] == "]" {
+            let _ = try { targs.pop()? } catch { NotFound { .. } => "" }
+        }
+        let ok = eval_test_builtin(ev.cwd, targs)
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+    if name == "print" || name == "println" {
+        let text = if !args.is_empty() {
+            std.text.join(args, " ")
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        ev.stdout_buf.push_str(text)
+        if name == "println" { ev.stdout_buf.push_str("\n") }
+        return .Some(Value.Str(text))
+    }
+    .None
+}
+
+priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs } fails { VshError } {
+    if name == "echo" {
+        let joined = std.text.join(args, " ")
+        let out = "${joined}\n"
+        ev.stdout_buf.push_str(out)
+        return .Some(Value.Str(out))
+    }
+    if name == "cat" {
+        if args.is_empty() {
+            let s = match piped_in {
+                .Some(v) => Value.to_text(v),
+                .None => "",
+            }
+            ev.stdout_buf.push_str(s)
+            return .Some(Value.Str(s))
+        }
+        let buf = std.bytes.Bytes.new()
+        for a in args {
+            let p = resolve_path(ev.cwd, a.clone())
+            let txt = std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "cat: cannot read '${p}'", trace: [] },
+                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "cat: invalid UTF-8 in '${p}'", trace: [] },
+            }
+            buf.push_str(txt)
+        }
+        let s = buf.to_str() catch { std.Malformed { .. } => "" }
+        ev.stdout_buf.push_str(s)
+        return .Some(Value.Str(s))
+    }
+    if name == "mkdir" {
+        for a in args {
+            if a == "-p" { continue }
+            let p = resolve_path(ev.cwd, a.clone())
+            std.sys.Fs.make_dir_all(p) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "mkdir: failed for '${p}'", trace: [] },
+            }
+        }
+        return .Some(Value.Void)
+    }
+    if name == "touch" {
+        for a in args {
+            let p = resolve_path(ev.cwd, a.clone())
+            let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if !ex {
+                std.sys.write_text(p, "") catch {
+                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "touch: failed for '${p}'", trace: [] },
+                }
+            }
+        }
+        return .Some(Value.Void)
+    }
+    .None
+}
+
+priv fn eval_test_builtin(cwd: str, args: Vec<str>) -> bool needs { std.sys.Fs } {
+    if args.is_empty() { return false }
+    if args.len() == 1u64 { return !args[0].is_empty() }
+    if args.len() == 2u64 {
+        let op = args[0]
+        let v = args[1]
+        if op == "-z" { return v.is_empty() }
+        if op == "-n" { return !v.is_empty() }
+        if op == "-e" || op == "-f" || op == "-d" {
+            return std.sys.Fs.exists(resolve_path(cwd, v.clone())) catch { std.sys.IoError { .. } => false }
+        }
+        if op == "!" { return v.is_empty() }
+    }
+    if args.len() == 3u64 {
+        let a = args[0]
+        let op = args[1]
+        let b = args[2]
+        if op == "=" || op == "==" { return a == b }
+        if op == "!=" { return a != b }
+    }
+    false
+}
+
+priv fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() || cwd == "." {
+        return path.clone()
+    }
+    std.path.join(cwd, path)
+}
+
+// --- Collection, String, Closure & Secret Helpers ---
+
+priv fn value_length(v: Value) -> i64 {
+    match v {
+        .Str(s) => s.len().to_i64(),
+        .List(xs) => xs.len().to_i64(),
+        .Record(m) => m.len().to_i64(),
+        .Binary(b) => b.len().to_i64(),
+        .Secret { bytes, .. } => bytes.len().to_i64(),
+        _ => 0i64,
+    }
+}
+
+priv fn clear_value(v: Value) -> Value {
+    match v {
+        .List(_) => Value.List([]),
+        .Record(_) => Value.Record(Map.new()),
+        .Secret { bytes, is_string } => {
+            let zeroed = bytes.clone()
+            for i in 0..zeroed.len() {
+                zeroed[i] = 0u8
+            }
+            zeroed.clear()
+            Value.Secret { bytes: zeroed, is_string: is_string }
+        },
+        .Str(_) => Value.Str(""),
+        other => other.clone(),
+    }
+}
+
+priv fn join_list_value(v: Value, sep: str) -> Value {
+    match v {
+        .List(xs) => {
+            let parts: Vec<str> = []
+            for x in xs { parts.push(Value.to_text(x.clone())) }
+            Value.Str(std.text.join(parts, sep))
+        },
+        other => Value.Str(Value.to_text(other)),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn apply_add_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
+    match (cur, rhs) {
+        (.List(xs), .List(ys)) => {
+            let out = xs.clone()
+            for y in ys { out.push(y.clone()) }
+            Value.List(out)
+        },
+        (.List(xs), other) => {
+            let out = xs.clone()
+            out.push(other.clone())
+            Value.List(out)
+        },
+        (.Str(s), other) => Value.Str("${s}${Value.to_text(other)}"),
+        (.Secret { bytes, is_string }, .Secret { bytes: rhs_b, .. }) => {
+            let out = bytes.clone()
+            for b in rhs_b { out.push(b) }
+            Value.Secret { bytes: out, is_string: is_string }
+        },
+        (.Secret { bytes, is_string }, other) => {
+            let out = bytes.clone()
+            let extra = std.bytes.of_str(Value.to_text(other))
+            for b in extra { out.push(b) }
+            Value.Secret { bytes: out, is_string: is_string }
+        },
+        (.Long(a), .Long(b)) => Value.Long(a + b),
+        (.Double(a), .Double(b)) => Value.Double(a + b),
+        (.Long(a), .Double(b)) => Value.Double(a.to_f64() + b),
+        (.Double(a), .Long(b)) => Value.Double(a + b.to_f64()),
+        _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '+='", trace: [] },
+    }
+}
+
+priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
+    match (cur, rhs) {
+        (.List(xs), .List(ys)) => {
+            let out: Vec<Value> = []
+            for x in xs {
+                let remove = false
+                for y in ys {
+                    if Value.equals(x.clone(), y.clone()) { remove = true; break }
+                }
+                if !remove { out.push(x.clone()) }
+            }
+            Value.List(out)
+        },
+        (.List(xs), other) => {
+            let out: Vec<Value> = []
+            for x in xs {
+                if !Value.equals(x.clone(), other.clone()) {
+                    out.push(x.clone())
+                }
+            }
+            Value.List(out)
+        },
+        (.Long(a), .Long(b)) => Value.Long(a - b),
+        (.Double(a), .Double(b)) => Value.Double(a - b),
+        _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '-='", trace: [] },
+    }
+}
+
+priv fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    ev.push_scope()
+    for i in 0..params.len() {
+        let v = if i < call_vals.len() { call_vals[i].clone() } else { Value.Undefined }
+        ev.define_slot(params[i].clone(), Slot { kind: .Let, type_hint: .None, value: v, assigned: true })
+    }
+    let fl = ev.exec_block_stmts(body, false)?
+    ev.pop_scope()
+    match fl {
+        .Normal(v) => v,
+        .Returning(v) => v,
+        _ => Value.Void,
+    }
+}
+
+priv fn Evaluator.try_value_pipeline_builtin(
+    mut ev: Evaluator,
+    name: str,
+    args: Vec<CmdArg>,
+    piped_in: Option<Value>,
+) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let is_pipe_builtin = name == "length"
+        || name == "first"
+        || name == "contains"
+        || name == "where"
+        || name == "index-of"
+        || name == "indexof"
+        || name == "split"
+        || name == "join"
+        || name == "clear"
+        || name == "clearall"
+        || name == "unprotect"
+        || name == "isfile"
+        || name == "isdir"
+        || name == "isempty"
+        || name == "isnull"
+        || name == "isundefined"
+        || name == "alias"
+        || name == "history"
+    if !is_pipe_builtin {
+        return .None
+    }
+
+    let insensitive = false
+    let vals: Vec<Value> = []
+    let var_names: Vec<Option<str>> = []
+    for a in args {
+        match a {
+            .LongOpt { name: oname, .. } => {
+                if oname == "insensitive" { insensitive = true }
+            },
+            .ShortFlag { flag, .. } => {
+                if flag == "i" { insensitive = true }
+            },
+            .Positional(e) => {
+                let vn: Option<str> = match e.clone() {
+                    .Ident(n) => .Some(n),
+                    .DollarIdent(n) => .Some(n),
+                    _ => .None,
+                }
+                var_names.push(vn)
+                vals.push(ev.eval_expr(e, .None)?)
+            },
+        }
+    }
+
+    if name == "length" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        return .Some(Value.Long(value_length(target)))
+    }
+
+    if name == "first" {
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+        let count_opt: Option<i64> = if piped_in.is_some() && !vals.is_empty() {
+            match vals[0].clone() { .Long(n) => .Some(n), _ => .None }
+        } else if vals.len() >= 2u64 {
+            match vals[1].clone() { .Long(n) => .Some(n), _ => .None }
+        } else { .None }
+        return match target {
+            .List(xs) => {
+                if count_opt is .Some(n) {
+                    let out: Vec<Value> = []
+                    let lim = if n < 0i64 { 0u64 } else if n.to_u64() > xs.len() { xs.len() } else { n.to_u64() }
+                    for i in 0..lim { out.push(xs[i].clone()) }
+                    .Some(Value.List(out))
+                } else if !xs.is_empty() {
+                    .Some(xs[0].clone())
+                } else {
+                    .Some(Value.Undefined)
+                }
+            },
+            other => .Some(other),
+        }
+    }
+
+    if name == "unprotect" {
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        return match target {
+            .Secret { bytes, is_string } => {
+                if is_string { .Some(Value.Str(std.text.from_utf8_lossy(bytes))) } else { .Some(Value.Binary(bytes)) }
+            },
+            other => .Some(other),
+        }
+    }
+
+    if name == "isfile" {
+        let p = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let ok = check_is_file(ev.cwd, p)
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "isdir" {
+        let p = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let ok = check_is_dir(ev.cwd, p)
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "isempty" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        let ok = check_is_empty(target)
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "isnull" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        let ok = match target { .Null => true, _ => false }
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "isundefined" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        let ok = match target { .Undefined => true, _ => false }
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "alias" {
+        if vals.len() >= 2u64 {
+            ev.aliases.insert(Value.to_text(vals[0].clone()), Value.to_text(vals[1].clone()))
+        }
+        return .Some(Value.Void)
+    }
+
+    if name == "history" {
+        let out: Vec<Value> = []
+        for h in ev.history_items { out.push(Value.Str(h.clone())) }
+        return .Some(Value.List(out))
+    }
+
+    if name == "clear" || name == "clearall" {
+        if !var_names.is_empty() {
+            if var_names[0].clone() is .Some(vn) {
+                let cleared = clear_value(ev.lookup_var(vn))
+                ev.assign_var(vn, cleared.clone())?
+                return .Some(cleared)
+            }
+        }
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Void }
+        return .Some(clear_value(target))
+    }
+
+    if name == "split" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Str("") }
+        let sep = if piped_in.is_some() && !vals.is_empty() {
+            Value.to_text(vals[0].clone())
+        } else if vals.len() >= 2u64 {
+            Value.to_text(vals[1].clone())
+        } else { " " }
+        let parts = Value.to_text(target).split(sep)
+        let out: Vec<Value> = []
+        for p in parts { out.push(Value.Str(p.clone())) }
+        return .Some(Value.List(out))
+    }
+
+    if name == "join" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+        let arg_opt: Option<Value> = if piped_in.is_some() && !vals.is_empty() {
+            .Some(vals[0].clone())
+        } else if vals.len() >= 2u64 {
+            .Some(vals[1].clone())
+        } else { .None }
+        if arg_opt is .Some(.ClosureVal { params, body }) {
+            match target {
+                .List(xs) => {
+                    if xs.is_empty() { return .Some(Value.Str("")) }
+                    if params.len() >= 2u64 {
+                        let acc = xs[0].clone()
+                        for i in 1..xs.len() {
+                            acc = ev.invoke_closure(params.clone(), body.clone(), [acc, xs[i].clone()])?
+                        }
+                        return .Some(Value.Str(Value.to_text(acc)))
+                    }
+                    let parts: Vec<str> = []
+                    for x in xs {
+                        let mapped = ev.invoke_closure(params.clone(), body.clone(), [x.clone()])?
+                        parts.push(Value.to_text(mapped))
+                    }
+                    return .Some(Value.Str(std.text.join(parts, "")))
+                },
+                other => return .Some(Value.Str(Value.to_text(other))),
+            }
+        }
+        let sep = match arg_opt {
+            .Some(v) => Value.to_text(v),
+            .None => "",
+        }
+        return .Some(join_list_value(target, sep))
+    }
+
+    if name == "where" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+        let pred = if piped_in.is_some() && !vals.is_empty() {
+            vals[0].clone()
+        } else if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "where requires a predicate closure { |o| ... }", trace: [] }
+        }
+        match (target, pred) {
+            (.List(xs), .ClosureVal { params, body }) => {
+                let out: Vec<Value> = []
+                for x in xs {
+                    let res = ev.invoke_closure(params.clone(), body.clone(), [x.clone()])?
+                    if Value.is_truthy(res) {
+                        out.push(x.clone())
+                    }
+                }
+                return .Some(Value.List(out))
+            },
+            _ => fail .RuntimeError { code: 1i64, message: "where expects a list and a closure { |o| ... }", trace: [] },
+        }
+    }
+
+    if name == "contains" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        let needle = if piped_in.is_some() && !vals.is_empty() {
+            vals[0].clone()
+        } else if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else { Value.Undefined }
+
+        // Closure predicate on list
+        match (target.clone(), needle.clone()) {
+            (.List(xs), .ClosureVal { params, body }) => {
+                for x in xs {
+                    let res = ev.invoke_closure(params.clone(), body.clone(), [x.clone()])?
+                    if Value.is_truthy(res) {
+                        return .Some(Value.Bool(true))
+                    }
+                }
+                return .Some(Value.Bool(false))
+            },
+            _ => (),
+        }
+
+        let found = match target {
+            .Str(s) => {
+                let ns = Value.to_text(needle)
+                if insensitive { ascii_lower(s).contains(ascii_lower(ns)) } else { s.contains(ns) }
+            },
+            .List(xs) => {
+                let hit = false
+                for x in xs {
+                    if insensitive {
+                        if ascii_lower(Value.to_text(x.clone())) == ascii_lower(Value.to_text(needle.clone())) {
+                            hit = true
+                            break
+                        }
+                    } else if Value.equals(x.clone(), needle.clone()) {
+                        hit = true
+                        break
+                    }
+                }
+                hit
+            },
+            .Record(m) => {
+                let nk = Value.to_text(needle)
+                if !insensitive {
+                    m.contains(nk)
+                } else {
+                    let hit = false
+                    let l_nk = ascii_lower(nk)
+                    let keys = m.keys_view()
+                    for k in keys {
+                        if ascii_lower(k) == l_nk { hit = true; break }
+                    }
+                    hit
+                }
+            },
+            _ => false,
+        }
+        ev.last_code = if found { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(found))
+    }
+
+    if name == "index-of" || name == "indexof" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        let needle = if piped_in.is_some() && !vals.is_empty() {
+            vals[0].clone()
+        } else if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else { Value.Undefined }
+
+        // Block closure predicate on list
+        match (target.clone(), needle.clone()) {
+            (.List(xs), .ClosureVal { params, body }) => {
+                for i in 0..xs.len() {
+                    let res = ev.invoke_closure(params.clone(), body.clone(), [xs[i].clone()])?
+                    if Value.is_truthy(res) {
+                        return .Some(Value.Long(i.to_i64()))
+                    }
+                }
+                return .Some(Value.Long(-1i64))
+            },
+            _ => (),
+        }
+
+        let idx_res = match target {
+            .Str(s) => {
+                let hay = if insensitive { ascii_lower(s) } else { s }
+                let ndl = if insensitive { ascii_lower(Value.to_text(needle)) } else { Value.to_text(needle) }
+                let pos_opt: Option<u64> = try { Option.Some(hay.find(ndl)?) } catch { NotFound { .. } => Option.None }
+                if pos_opt is .Some(p) { p.to_i64() } else { -1i64 }
+            },
+            .List(xs) => {
+                let found_idx = -1i64
+                for i in 0..xs.len() {
+                    if insensitive {
+                        if ascii_lower(Value.to_text(xs[i].clone())) == ascii_lower(Value.to_text(needle.clone())) {
+                            found_idx = i.to_i64()
+                            break
+                        }
+                    } else if Value.equals(xs[i].clone(), needle.clone()) {
+                        found_idx = i.to_i64()
+                        break
+                    }
+                }
+                found_idx
+            },
+            _ => -1i64,
+        }
+        return .Some(Value.Long(idx_res))
+    }
+
+    .None
+}
+
+priv fn check_is_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let resolved = resolve_path(cwd, path)
+    let ok = try {
+        let _ = std.sys.Fs.list(resolved)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn check_is_file(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let resolved = resolve_path(cwd, path)
+    let ex = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
+    ex && !check_is_dir(cwd, path)
+}
+
+priv fn check_is_empty(v: Value) -> bool {
+    match v {
+        .Str(s) => s.is_empty(),
+        .List(xs) => xs.is_empty(),
+        .Record(m) => m.len() == 0u64,
+        .Binary(b) => b.is_empty(),
+        .Secret { bytes, .. } => bytes.is_empty(),
+        .Null => true,
+        .Undefined => true,
+        .Void => true,
+        _ => false,
+    }
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+    let raw = buf.to_str() catch { std.Malformed { .. } => "" }
+    let lines = raw.lines()
+    if !lines.is_empty() { lines[0].clone() } else { "" }
+}

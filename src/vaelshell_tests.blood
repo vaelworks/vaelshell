@@ -1,0 +1,306 @@
+namespace vaelshell
+
+priv fn test_opts() -> RunOptions {
+    RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" }
+}
+
+test "cli help returns 0" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let code = run_cli(["--help"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("VaelShell (vsh)")
+    }
+}
+
+test "variables mutability and definite assignment" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+x := "hello"
+x = "world"
+let v: string
+v = "assigned"
+let n: string?
+println "$x $v $n"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "world assigned null\n"
+    }
+}
+
+test "checker rejects use before assign and elif" {
+    let bad_assign = try {
+        check_source("let v: string\nprintln $$v")?
+        false
+    } catch {
+        VshError.CheckError { .. } => true,
+        _ => false,
+    }
+    assert bad_assign
+
+    let bad_elif = try {
+        check_source("if (true) { println 1 } elif (false) { println 2 }")?
+        false
+    } catch {
+        VshError.ParseError { .. } => true,
+        _ => false,
+    }
+    assert bad_elif
+}
+
+test "records spread destructure typedef and path traversal" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+typedef User {
+  name: string
+  age: long?
+}
+let r0 = { name: "ted" }
+let r1 = { age: 10 }
+let r2: User = {
+  ...r0,
+  ...r1
+}
+let { name, age } = r2
+set_root({ items: [{ name: "first" }, { name: "second" }] })
+let item0 = $.items.0.name
+println "$name:$age:$item0"
+"#, test_opts())?
+        assert out.stdout == "ted:10:first\n"
+    }
+}
+
+test "functions dual call styles aliases defaults args and [in] piping" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+fn my-func(
+  @alias("a")
+  alpha: string = "def",
+  @alias("b")
+  beta: bool = false
+) string {
+  if (beta) {
+    return "B:$alpha"
+  }
+  return "A:$alpha"
+}
+
+fn tag(
+  @alias("p")
+  prefix: string,
+  @in
+  body: string = ""
+) string {
+  return "$prefix:$body"
+}
+
+fn raw-count() long {
+  return len($args)
+}
+
+let c1 = my-func --alpha "one" -b
+let c2 = my-func("two")
+let c3 = my-func()
+let c4 = { alpha: "piped", beta: true } | my-func
+let c5 = print "payload" | tag -p "MSG"
+let c6 = raw-count a b c
+println "$c1|$c2|$c3|$c4|$c5|$c6"
+"#, test_opts())?
+        assert out.stdout == "B:one|A:two|A:def|B:piped|MSG:payload|3\n"
+    }
+}
+
+test "try result ok fail and catch" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+res := try { false }
+good := ok("yes")
+bad := fail("boom")
+var caught := ""
+try {
+  false
+} catch (err) {
+  caught = "code=$(err.code)"
+}
+println "$(res.is_err())|$(good.is_ok())|$(bad.is_err())|$caught"
+"#, test_opts())?
+        assert out.stdout == "true|true|true|code=1\n"
+    }
+}
+
+test "for loops slices ranges and flexible switch" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+let xs = [10, 20, 30, 40, 50]
+var sum := 0
+for i, x in xs[1:4] {
+  sum = sum + x + i
+}
+var rsum := 0
+for n in 1..=3 {
+  rsum = rsum + n
+}
+var kind := "script"
+var label := ""
+switch ($kind) {
+  case "source", "script":
+    label = "code"
+    break
+  default {
+    label = "other"
+  }
+}
+println "$sum|$rsum|$label"
+"#, test_opts())?
+        assert out.stdout == "93|6|code\n"
+    }
+}
+
+test "json yaml toml roundtrip and file as array of strings" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work")?
+        let out = eval_source(r#"
+let obj = json.parse('{"name":"vsh","ver":1}')
+let y = yaml.stringify(obj)
+let yobj = yaml.parse(y)
+let t = toml.stringify(obj)
+let tobj = toml.parse(t)
+write_file("lines.txt", ["alpha", "beta", "gamma"])
+let flines = read_file("lines.txt")
+println "$(yobj.name)|$(tobj.ver)|$(len(flines))|$(flines[1])"
+"#, test_opts())?
+        assert out.stdout == "vsh|1|3|beta\n"
+    }
+}
+
+test "backslash line continuation and chaining && ||" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source("true \\\n  && println \"ok\" \\\n  || println \"no\"\nfalse || println \"recovered\"\n", test_opts())?
+        assert out.stdout == "ok\nrecovered\n"
+    }
+}
+
+test "export unset auto env fallback and string-only enforcement" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+export MYVAR="test"
+export OTHER := "hello"
+let a = $MYVAR
+let b = $env.OTHER
+let MYVAR = "local-shadow"
+let c = $MYVAR
+let d = $env.MYVAR
+unset OTHER
+let e = $OTHER
+println "$a|$b|$c|$d|$e"
+"#, test_opts())?
+        assert out.stdout == "test|hello|local-shadow|test|undefined\n"
+
+        let rejected = try {
+            let _ = eval_source("export PORT = 8080\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}
+
+test "strings escapes backticks bash env interp bracket format and subexprs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+let lit = 'line1
+$NO_INTERP \n'
+let esc = "\x41\u0042\e"
+let rec = json.parse('{"name":"ted","my prop":"spaced","count":7}')
+let bt = `hi $rec.name $[rec.'my prop'] $[rec.count:'%04d']`
+let env_def = "${MISSING_ENV:-fallback}|${SET_ENV:=nowset}|${SET_ENV:+present}"
+let sub = "$($rec.name)|$(print "test")|$({ let v = 4 + 7; v })"
+fn implicit-ret(n: long) long {
+  n * 2
+}
+println "$bt|$env_def|$sub|$(implicit-ret(6))|$(len(esc))"
+"#, test_opts())?
+        assert out.stdout == "hi ted spaced 0007|fallback|nowset|present|ted|test|11|12|3\n"
+
+        let exited = eval_source("exit(7)\nprintln \"never\"\n", test_opts())?
+        assert exited.code == 7i32
+        assert exited.stdout == ""
+    }
+}
+
+test "match ternary closures compound assign index assign builtins and secret" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+var list := ["alpha"]
+$list += "beta"
+$list += ["gamma", "tes"]
+$list -= "beta"
+$list[0] = "ALPHA"
+
+var txt := "hi"
+$txt += " there"
+
+var mp := { key: "val" }
+$mp["other"] = "two"
+
+let has_tes = $list | contains { |o| $o == "tes" ? true : false }
+let has_ci = $list | contains -i "alpha"
+let idx = $list | index-of -i "gamma"
+let filtered = [1, 5, 12, 20] | where { |n| $n > 10 }
+let joined = $filtered | join ","
+let parts = "a,b,c" | split ","
+let sz = $parts | length
+
+let m = match (404) {
+  200 => "ok"
+  404, 410 => "missing"
+  _ => "err"
+}
+
+var tok: secret = secret("super-secret-token")
+let redacted = "$tok"
+let exposed = $(unprotect $tok)
+clearall $tok
+let cleared_len = tok.length()
+
+println "$txt|$(mp["other"])|$has_tes|$has_ci|$idx|$joined|$sz|$m|$redacted|$exposed|$cleared_len"
+"#, test_opts())?
+        assert out.stdout == "hi there|two|true|true|1|12,20|3|missing|*******|super-secret-token|0\n"
+    }
+}
+
+test "host global attributes index-of/join blocks first predicates alias prompts and script args" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.write_text("/work/hello.txt", "hi")?
+        std.sys.Stdio.Capture.feed_text("alice\n")
+        let opts = RunOptions {
+            runtime_types: true,
+            posix_fallbacks: true,
+            cwd: "/work",
+            script_args: ["arg0", "arg1"],
+        }
+        let out = eval_source(r#"
+$host.prompt = "$>"
+fn pick(@index(1) second: string, @index(0) first_p: string) string {
+  "$first_p+$second"
+}
+let p_res = pick "A" "B"
+let idx_b = [10, 20, 30] | index-of { |n| $n == 20 }
+let j_b = ["a", "b", "c"] | join { |acc, x| "$acc-$x" }
+let top2 = [1, 2, 3, 4] | first 2 | join ","
+let f1 = isfile("hello.txt")
+let d1 = isdir("sub")
+let e1 = isempty("")
+let n1 = isnull(null)
+let u1 = isundefined(undefined)
+alias("say", "println")
+let user_in = prompt-string("")
+let h_len = history() | length
+println "$host.version.SEMVER|$host.version.MAJOR|$host.prompt|$(args[0])|$p_res|$idx_b|$j_b|$top2|$f1|$d1|$e1|$n1|$u1|$user_in"
+"#, opts)?
+        assert out.stdout == "0.1.0|0|$>|arg0|A+B|1|a-b-c|1,2|true|true|true|true|true|alice\n"
+    }
+}

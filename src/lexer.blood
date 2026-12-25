@@ -1,0 +1,654 @@
+namespace vaelshell
+
+/// Token kinds for VaelShell (`vsh`).
+@derive(Eq)
+pub enum TokenKind {
+    // Literals & identifiers
+    Ident,
+    IntLit,
+    FloatLit,
+    DurationLit,
+    StrDouble,
+    StrSingle,
+    // Keywords
+    KwVar,
+    KwLet,
+    KwConst,
+    KwFn,
+    KwTypedef,
+    KwIf,
+    KwElse,
+    KwSwitch,
+    KwCase,
+    KwDefault,
+    KwFallthrough,
+    KwFor,
+    KwIn,
+    KwWhile,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwTry,
+    KwCatch,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    KwUndefined,
+    KwEnv,
+    KwExport,
+    KwUnset,
+    KwMatch,
+    // Operators & punctuation
+    ColonEq,
+    PlusEq,
+    MinusEq,
+    FatArrow,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    AmpAmp,
+    PipePipe,
+    Pipe,
+    Bang,
+    Dot,
+    DotDot,
+    DotDotEq,
+    DotDotDot,
+    Colon,
+    Comma,
+    Semi,
+    Question,
+    Dollar,
+    At,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    // Redirections
+    RedirOut,
+    RedirAppend,
+    RedirIn,
+    RedirErrOut,
+    RedirErrAppend,
+    RedirBothOut,
+    RedirBothAppend,
+    RedirErrToOut,
+    RedirOutToErr,
+    RedirHereStr,
+    // Structure
+    Newline,
+    Eof,
+}
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: str,
+    pub line: u64,
+    pub col: u64,
+    pub preceded_by_space: bool,
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn keyword_kind(s: str) -> TokenKind {
+    if s == "var" { return .KwVar }
+    if s == "let" { return .KwLet }
+    if s == "const" { return .KwConst }
+    if s == "fn" { return .KwFn }
+    if s == "typedef" { return .KwTypedef }
+    if s == "if" { return .KwIf }
+    if s == "else" { return .KwElse }
+    if s == "switch" { return .KwSwitch }
+    if s == "case" { return .KwCase }
+    if s == "default" { return .KwDefault }
+    if s == "fallthrough" { return .KwFallthrough }
+    if s == "for" { return .KwFor }
+    if s == "in" { return .KwIn }
+    if s == "while" { return .KwWhile }
+    if s == "break" { return .KwBreak }
+    if s == "continue" { return .KwContinue }
+    if s == "return" { return .KwReturn }
+    if s == "try" { return .KwTry }
+    if s == "catch" { return .KwCatch }
+    if s == "true" { return .KwTrue }
+    if s == "false" { return .KwFalse }
+    if s == "null" { return .KwNull }
+    if s == "undefined" { return .KwUndefined }
+    if s == "env" { return .KwEnv }
+    if s == "export" { return .KwExport }
+    if s == "unset" { return .KwUnset }
+    if s == "match" { return .KwMatch }
+    .Ident
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1i64
+}
+
+priv fn push_utf8_scalar(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn lex_escaped_string(
+    src: str,
+    len: u64,
+    delim: u8,
+    mut i: u64,
+    mut line: u64,
+    mut col: u64,
+    start_line: u64,
+    start_col: u64,
+) -> str fails { VshError } {
+    i += 1u64
+    col += 1u64
+    let buf = std.bytes.Bytes.new()
+    let closed = false
+    let sub_depth = 0u64
+    while i < len {
+        let c = src.byte(i)
+        if c == delim && sub_depth == 0u64 {
+            i += 1u64
+            col += 1u64
+            closed = true
+            break
+        }
+        // Track $( ... ) nesting so nested quotes inside $(echo "test") do not close the outer string
+        if c == 36u8 && i + 1u64 < len && src.byte(i + 1u64) == 40u8 {
+            sub_depth += 1u64
+            buf.push_byte(36u8)
+            buf.push_byte(40u8)
+            i += 2u64
+            col += 2u64
+            continue
+        }
+        if sub_depth > 0u64 {
+            if c == 40u8 { sub_depth += 1u64 }
+            else if c == 41u8 { sub_depth -= 1u64 }
+            if c == 10u8 { line += 1u64; col = 1u64 } else { col += 1u64 }
+            buf.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == 92u8 && i + 1u64 < len {
+            let nx = src.byte(i + 1u64)
+            if nx == 10u8 {
+                i += 2u64
+                line += 1u64
+                col = 1u64
+                continue
+            }
+            if nx == 110u8 { buf.push_byte(10u8); i += 2u64; col += 2u64; continue } // \n
+            if nx == 116u8 { buf.push_byte(9u8); i += 2u64; col += 2u64; continue }  // \t
+            if nx == 114u8 { buf.push_byte(13u8); i += 2u64; col += 2u64; continue } // \r
+            if nx == 97u8 { buf.push_byte(7u8); i += 2u64; col += 2u64; continue }   // \a
+            if nx == 98u8 { buf.push_byte(8u8); i += 2u64; col += 2u64; continue }   // \b
+            if nx == 102u8 { buf.push_byte(12u8); i += 2u64; col += 2u64; continue } // \f
+            if nx == 118u8 { buf.push_byte(11u8); i += 2u64; col += 2u64; continue } // \v
+            if nx == 101u8 { buf.push_byte(27u8); i += 2u64; col += 2u64; continue } // \e (ANSI ESC)
+            if nx == 48u8 { buf.push_byte(0u8); i += 2u64; col += 2u64; continue }   // \0
+            if nx == 34u8 { buf.push_byte(34u8); i += 2u64; col += 2u64; continue }  // \"
+            if nx == 96u8 { buf.push_byte(96u8); i += 2u64; col += 2u64; continue }  // \`
+            if nx == 92u8 { buf.push_byte(92u8); i += 2u64; col += 2u64; continue }  // \\
+            if nx == 36u8 {
+                // Preserve \$ as escaped sentinel (0x01 + '$') so interpolation skips it
+                buf.push_byte(1u8)
+                buf.push_byte(36u8)
+                i += 2u64
+                col += 2u64
+                continue
+            }
+            if nx == 120u8 {
+                // \xH or \xHH
+                let j = i + 2u64
+                let val = 0i64
+                let digits = 0u64
+                while j < len && digits < 2u64 {
+                    let hv = hex_val(src.byte(j))
+                    if hv < 0i64 { break }
+                    val = val * 16i64 + hv
+                    j += 1u64
+                    digits += 1u64
+                }
+                if digits == 0u64 {
+                    fail .LexError { line: line, col: col, message: "invalid \\x hex escape" }
+                }
+                buf.push_byte(val.to_u8())
+                col += (j - i)
+                i = j
+                continue
+            }
+            if nx == 117u8 {
+                // \u{H...} or \uHHHH
+                let j = i + 2u64
+                let cp = 0u32
+                if j < len && src.byte(j) == 123u8 {
+                    j += 1u64
+                    let digits = 0u64
+                    while j < len && src.byte(j) != 125u8 {
+                        let hv = hex_val(src.byte(j))
+                        if hv < 0i64 {
+                            fail .LexError { line: line, col: col, message: "invalid \\u{...} unicode escape" }
+                        }
+                        cp = (cp << 4u32) | hv.to_u32()
+                        j += 1u64
+                        digits += 1u64
+                    }
+                    if digits == 0u64 || j >= len || src.byte(j) != 125u8 {
+                        fail .LexError { line: line, col: col, message: "unterminated \\u{...} unicode escape" }
+                    }
+                    j += 1u64
+                } else {
+                    let digits = 0u64
+                    while j < len && digits < 4u64 {
+                        let hv = hex_val(src.byte(j))
+                        if hv < 0i64 { break }
+                        cp = (cp << 4u32) | hv.to_u32()
+                        j += 1u64
+                        digits += 1u64
+                    }
+                    if digits != 4u64 {
+                        fail .LexError { line: line, col: col, message: "\\u escape requires 4 hex digits or \\u{...}" }
+                    }
+                }
+                push_utf8_scalar(mut buf, cp)
+                col += (j - i)
+                i = j
+                continue
+            }
+            buf.push_byte(nx)
+            i += 2u64
+            col += 2u64
+            continue
+        }
+        if c == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+        buf.push_byte(c)
+        i += 1u64
+    }
+    if !closed {
+        let kind_name = if delim == 96u8 { "backtick" } else { "double-quoted" }
+        fail .LexError { line: start_line, col: start_col, message: "unterminated ${kind_name} string" }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Tokenizes VaelShell source text into a stream of tokens ending in `Eof`.
+pub fn tokenize(src: str) -> Vec<Token> fails { VshError } {
+    let tokens: Vec<Token> = []
+    let len = src.len()
+    let i = 0u64
+    let line = 1u64
+    let col = 1u64
+    let had_space = true
+
+    // Skip optional shebang on line 1
+    if len >= 2u64 && src.byte(0u64) == 35u8 && src.byte(1u64) == 33u8 {
+        while i < len && src.byte(i) != 10u8 {
+            i += 1u64
+        }
+    }
+
+    while i < len {
+        let b = src.byte(i)
+
+        // Spaces / tabs / CR
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            had_space = true
+            i += 1u64
+            col += 1u64
+            continue
+        }
+
+        // Backslash line continuation
+        if b == 92u8 {
+            if i + 1u64 < len && src.byte(i + 1u64) == 10u8 {
+                i += 2u64
+                line += 1u64
+                col = 1u64
+                had_space = true
+                continue
+            }
+            if i + 2u64 < len && src.byte(i + 1u64) == 13u8 && src.byte(i + 2u64) == 10u8 {
+                i += 3u64
+                line += 1u64
+                col = 1u64
+                had_space = true
+                continue
+            }
+        }
+
+        // Newline
+        if b == 10u8 {
+            tokens.push(Token { kind: .Newline, text: "\n", line: line, col: col, preceded_by_space: had_space })
+            i += 1u64
+            line += 1u64
+            col = 1u64
+            had_space = true
+            continue
+        }
+
+        // Comments: // or #
+        if (b == 47u8 && i + 1u64 < len && src.byte(i + 1u64) == 47u8) || b == 35u8 {
+            while i < len && src.byte(i) != 10u8 {
+                i += 1u64
+                col += 1u64
+            }
+            continue
+        }
+
+        // Block comment: /* ... */
+        if b == 47u8 && i + 1u64 < len && src.byte(i + 1u64) == 42u8 {
+            let start_line = line
+            let start_col = col
+            i += 2u64
+            col += 2u64
+            let closed = false
+            while i + 1u64 < len {
+                if src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    col += 2u64
+                    closed = true
+                    break
+                }
+                if src.byte(i) == 10u8 {
+                    line += 1u64
+                    col = 1u64
+                } else {
+                    col += 1u64
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail .LexError { line: start_line, col: start_col, message: "unterminated block comment" }
+            }
+            had_space = true
+            continue
+        }
+
+        let start_col = col
+        let start_line = line
+        let sp = had_space
+        had_space = false
+
+        // Double-quoted or backtick string (both support multiline, escapes, and interpolation)
+        if b == 34u8 || b == 96u8 {
+            let text = lex_escaped_string(src, len, b, mut i, mut line, mut col, start_line, start_col)?
+            tokens.push(Token { kind: .StrDouble, text: text, line: start_line, col: start_col, preceded_by_space: sp })
+            continue
+        }
+
+        // Single-quoted literal string
+        if b == 39u8 {
+            i += 1u64
+            col += 1u64
+            let start = i
+            let closed = false
+            while i < len {
+                let c = src.byte(i)
+                if c == 39u8 {
+                    closed = true
+                    break
+                }
+                if c == 10u8 {
+                    line += 1u64
+                    col = 1u64
+                } else {
+                    col += 1u64
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail .LexError { line: start_line, col: start_col, message: "unterminated single-quoted string" }
+            }
+            let text = src[start..i].clone()
+            i += 1u64
+            col += 1u64
+            tokens.push(Token { kind: .StrSingle, text: text, line: start_line, col: start_col, preceded_by_space: sp })
+            continue
+        }
+
+        // Numbers & duration literals (e.g. 250ms, 5s, 2m, 1h)
+        // Also check 2>, 2>>, 2>&1, 1>&2 redirections!
+        if b == 50u8 && i + 1u64 < len && src.byte(i + 1u64) == 62u8 {
+            if i + 3u64 < len && src.byte(i + 2u64) == 38u8 && src.byte(i + 3u64) == 49u8 {
+                tokens.push(Token { kind: .RedirErrToOut, text: "2>&1", line: start_line, col: start_col, preceded_by_space: sp })
+                i += 4u64
+                col += 4u64
+                continue
+            }
+            if i + 2u64 < len && src.byte(i + 2u64) == 62u8 {
+                tokens.push(Token { kind: .RedirErrAppend, text: "2>>", line: start_line, col: start_col, preceded_by_space: sp })
+                i += 3u64
+                col += 3u64
+                continue
+            }
+            tokens.push(Token { kind: .RedirErrOut, text: "2>", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64
+            col += 2u64
+            continue
+        }
+        if b == 49u8 && i + 3u64 < len && src.byte(i + 1u64) == 62u8 && src.byte(i + 2u64) == 38u8 && src.byte(i + 3u64) == 50u8 {
+            tokens.push(Token { kind: .RedirOutToErr, text: "1>&2", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 4u64
+            col += 4u64
+            continue
+        }
+
+        if is_digit(b) {
+            let start = i
+            let is_float = false
+            while i < len && is_digit(src.byte(i)) {
+                i += 1u64
+                col += 1u64
+            }
+            if i + 1u64 < len && src.byte(i) == 46u8 && is_digit(src.byte(i + 1u64)) {
+                is_float = true
+                i += 1u64
+                col += 1u64
+                while i < len && is_digit(src.byte(i)) {
+                    i += 1u64
+                    col += 1u64
+                }
+            }
+            // Check duration suffix: ms, s, m, h
+            if !is_float && i < len {
+                if i + 1u64 < len && src.byte(i) == 109u8 && src.byte(i + 1u64) == 115u8 && (i + 2u64 >= len || !is_alnum(src.byte(i + 2u64))) {
+                    i += 2u64
+                    col += 2u64
+                    tokens.push(Token { kind: .DurationLit, text: src[start..i].clone(), line: start_line, col: start_col, preceded_by_space: sp })
+                    continue
+                }
+                let u = src.byte(i)
+                if (u == 115u8 || u == 109u8 || u == 104u8) && (i + 1u64 >= len || !is_alnum(src.byte(i + 1u64))) {
+                    i += 1u64
+                    col += 1u64
+                    tokens.push(Token { kind: .DurationLit, text: src[start..i].clone(), line: start_line, col: start_col, preceded_by_space: sp })
+                    continue
+                }
+            }
+            let kind = if is_float { TokenKind.FloatLit } else { TokenKind.IntLit }
+            tokens.push(Token { kind: kind, text: src[start..i].clone(), line: start_line, col: start_col, preceded_by_space: sp })
+            continue
+        }
+
+        // Identifiers (including kebab-case when '-' is followed by alpha/digit, no spaces)
+        if is_alpha(b) {
+            let start = i
+            while i < len {
+                let c = src.byte(i)
+                if is_alnum(c) {
+                    i += 1u64
+                    col += 1u64
+                } else if c == 45u8 && i + 1u64 < len && is_alnum(src.byte(i + 1u64)) {
+                    i += 1u64
+                    col += 1u64
+                } else {
+                    break
+                }
+            }
+            let text = src[start..i].clone()
+            let kind = keyword_kind(text)
+            tokens.push(Token { kind: kind, text: text, line: start_line, col: start_col, preceded_by_space: sp })
+            continue
+        }
+
+        // Backslash-escaped unquoted word token in command args (e.g. my\ file or \$x)
+        if b == 92u8 && i + 1u64 < len {
+            let next_b = src.byte(i + 1u64)
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(next_b)
+            let text = buf.to_str() catch { std.Malformed { .. } => "" }
+            tokens.push(Token { kind: .StrSingle, text: text, line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64
+            col += 2u64
+            continue
+        }
+
+        // Multi-char operators
+        if b == 58u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .ColonEq, text: ":=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 43u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .PlusEq, text: "+=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 45u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .MinusEq, text: "-=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 61u8 && i + 1u64 < len && src.byte(i + 1u64) == 62u8 {
+            tokens.push(Token { kind: .FatArrow, text: "=>", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 61u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .EqEq, text: "==", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 33u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .BangEq, text: "!=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 60u8 && i + 2u64 < len && src.byte(i + 1u64) == 60u8 && src.byte(i + 2u64) == 60u8 {
+            tokens.push(Token { kind: .RedirHereStr, text: "<<<", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 3u64; col += 3u64; continue
+        }
+        if b == 60u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .LtEq, text: "<=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 62u8 && i + 1u64 < len && src.byte(i + 1u64) == 61u8 {
+            tokens.push(Token { kind: .GtEq, text: ">=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 62u8 && i + 1u64 < len && src.byte(i + 1u64) == 62u8 {
+            tokens.push(Token { kind: .RedirAppend, text: ">>", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 38u8 && i + 2u64 < len && src.byte(i + 1u64) == 62u8 && src.byte(i + 2u64) == 62u8 {
+            tokens.push(Token { kind: .RedirBothAppend, text: "&>>", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 3u64; col += 3u64; continue
+        }
+        if b == 38u8 && i + 1u64 < len && src.byte(i + 1u64) == 62u8 {
+            tokens.push(Token { kind: .RedirBothOut, text: "&>", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 38u8 && i + 1u64 < len && src.byte(i + 1u64) == 38u8 {
+            tokens.push(Token { kind: .AmpAmp, text: "&&", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 124u8 && i + 1u64 < len && src.byte(i + 1u64) == 124u8 {
+            tokens.push(Token { kind: .PipePipe, text: "||", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+        if b == 46u8 && i + 2u64 < len && src.byte(i + 1u64) == 46u8 && src.byte(i + 2u64) == 46u8 {
+            tokens.push(Token { kind: .DotDotDot, text: "...", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 3u64; col += 3u64; continue
+        }
+        if b == 46u8 && i + 2u64 < len && src.byte(i + 1u64) == 46u8 && src.byte(i + 2u64) == 61u8 {
+            tokens.push(Token { kind: .DotDotEq, text: "..=", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 3u64; col += 3u64; continue
+        }
+        if b == 46u8 && i + 1u64 < len && src.byte(i + 1u64) == 46u8 {
+            tokens.push(Token { kind: .DotDot, text: "..", line: start_line, col: start_col, preceded_by_space: sp })
+            i += 2u64; col += 2u64; continue
+        }
+
+        // Single-char tokens
+        let single = src[i..(i + 1u64)].clone()
+        let skind = match b {
+            61u8 => TokenKind.Eq,
+            60u8 => TokenKind.Lt,
+            62u8 => TokenKind.Gt,
+            43u8 => TokenKind.Plus,
+            45u8 => TokenKind.Minus,
+            42u8 => TokenKind.Star,
+            47u8 => TokenKind.Slash,
+            37u8 => TokenKind.Percent,
+            124u8 => TokenKind.Pipe,
+            33u8 => TokenKind.Bang,
+            46u8 => TokenKind.Dot,
+            58u8 => TokenKind.Colon,
+            44u8 => TokenKind.Comma,
+            59u8 => TokenKind.Semi,
+            63u8 => TokenKind.Question,
+            36u8 => TokenKind.Dollar,
+            64u8 => TokenKind.At,
+            40u8 => TokenKind.LParen,
+            41u8 => TokenKind.RParen,
+            123u8 => TokenKind.LBrace,
+            125u8 => TokenKind.RBrace,
+            91u8 => TokenKind.LBracket,
+            93u8 => TokenKind.RBracket,
+            _ => fail .LexError { line: start_line, col: start_col, message: "unexpected character '${single}'" },
+        }
+        tokens.push(Token { kind: skind, text: single, line: start_line, col: start_col, preceded_by_space: sp })
+        i += 1u64
+        col += 1u64
+    }
+
+    tokens.push(Token { kind: .Eof, text: "", line: line, col: col, preceded_by_space: true })
+    tokens
+}

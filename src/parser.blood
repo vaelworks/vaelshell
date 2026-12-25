@@ -1,0 +1,1235 @@
+namespace vaelshell
+
+pub struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+}
+
+pub fn parse_program(src: str) -> Vec<Stmt> fails { VshError } {
+    let tokens = tokenize(src)?
+    let p = Parser { tokens: tokens, pos: 0u64 }
+    p.parse_stmts(false)?
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1u64].clone()
+    }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1u64].clone()
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let tok = p.peek()
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+priv fn Parser.skip_newlines(mut p: Parser) {
+    while p.peek().kind == .Newline || p.peek().kind == .Semi {
+        let _ = p.advance()
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokenKind, msg: str) -> Token fails { VshError } {
+    let tok = p.peek()
+    if tok.kind == kind {
+        return p.advance()
+    }
+    fail .ParseError { line: tok.line, col: tok.col, message: "${msg} (got '${tok.text}')" }
+}
+
+priv fn Parser.parse_stmts(mut p: Parser, stop_at_rbrace: bool) -> Vec<Stmt> fails { VshError } {
+    let stmts: Vec<Stmt> = []
+    p.skip_newlines()
+    while p.peek().kind != .Eof {
+        if stop_at_rbrace && p.peek().kind == .RBrace {
+            break
+        }
+        let stmt = p.parse_stmt()?
+        stmts.push(stmt)
+        p.skip_newlines()
+    }
+    stmts
+}
+
+priv fn Parser.parse_block(mut p: Parser) -> Vec<Stmt> fails { VshError } {
+    let _ = p.expect(.LBrace, "expected '{'")?
+    let body = p.parse_stmts(true)?
+    let _ = p.expect(.RBrace, "expected '}'")?
+    body
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { VshError } {
+    let tok = p.peek()
+
+    // Reject elif / elseif explicitly (strict if / else if / else)
+    if tok.kind == .Ident && (tok.text == "elif" || tok.text == "elseif") {
+        fail .ParseError { line: tok.line, col: tok.col, message: "use 'else if' instead of '${tok.text}'" }
+    }
+
+    match tok.kind {
+        .KwVar => p.parse_var_decl(.Var)?,
+        .KwLet => p.parse_var_decl(.Let)?,
+        .KwConst => p.parse_var_decl(.Const)?,
+        .KwExport => p.parse_export()?,
+        .KwUnset => p.parse_unset()?,
+        .KwTypedef => p.parse_typedef()?,
+        .KwFn => p.parse_fn_decl()?,
+        .KwIf => p.parse_if()?,
+        .KwSwitch => p.parse_switch()?,
+        .KwFor => p.parse_for()?,
+        .KwWhile => p.parse_while()?,
+        .KwTry => p.parse_try_stmt()?,
+        .KwReturn => {
+            let t = p.advance()
+            if p.peek().kind == .Newline || p.peek().kind == .Semi || p.peek().kind == .RBrace || p.peek().kind == .Eof {
+                Stmt.ReturnStmt { value: .None, line: t.line, col: t.col }
+            } else {
+                let expr = p.parse_expr()?
+                Stmt.ReturnStmt { value: .Some(expr), line: t.line, col: t.col }
+            }
+        },
+        .KwBreak => {
+            let t = p.advance()
+            Stmt.BreakStmt { line: t.line, col: t.col }
+        },
+        .KwContinue => {
+            let t = p.advance()
+            Stmt.ContinueStmt { line: t.line, col: t.col }
+        },
+        .KwFallthrough => {
+            let t = p.advance()
+            Stmt.FallthroughStmt { line: t.line, col: t.col }
+        },
+        .LBrace => {
+            let t = tok
+            let body = p.parse_block()?
+            Stmt.BlockStmt { body: body, line: t.line, col: t.col }
+        },
+        .KwEnv => {
+            // env.KEY = expr OR env = ... (error)
+            let nx = p.peek_at(1u64)
+            if nx.kind == .Eq || nx.kind == .ColonEq {
+                fail .ParseError { line: tok.line, col: tok.col, message: "'env' is a reserved global and cannot be overwritten" }
+            }
+            if nx.kind == .Dot && p.peek_at(2u64).kind == .Ident && p.peek_at(3u64).kind == .Eq {
+                let _ = p.advance() // env
+                let _ = p.advance() // .
+                let field = p.advance()
+                let _ = p.advance() // =
+                let val = p.parse_expr()?
+                return Stmt.Assign { target: .EnvField(field.text), op: .Set, value: val, line: tok.line, col: tok.col }
+            }
+            let expr = p.parse_statement_expr()?
+            Stmt.ExprStmt { expr: expr, line: tok.line, col: tok.col }
+        },
+        .Dollar => {
+            // Allow $x = ..., $x += ..., $x -= ..., $x ++ ..., $x -- ..., $x[idx] = ...
+            if p.peek_at(1u64).kind == .Ident {
+                let saved = p.pos
+                let _ = p.advance() // $
+                let maybe = p.try_parse_ident_assign()?
+                if maybe is .Some(st) {
+                    return st
+                }
+                p.pos = saved
+            }
+            let expr = p.parse_statement_expr()?
+            Stmt.ExprStmt { expr: expr, line: tok.line, col: tok.col }
+        },
+        .Ident => {
+            let nx = p.peek_at(1u64)
+            // Shorthand mutable decl: x := expr
+            if nx.kind == .ColonEq {
+                let name = p.advance()
+                let _ = p.advance() // :=
+                let init = p.parse_statement_expr()?
+                return Stmt.VarDecl {
+                    kind: .Var,
+                    name: name.text,
+                    type_hint: .None,
+                    init: .Some(init),
+                    line: name.line,
+                    col: name.col,
+                }
+            }
+            let maybe = p.try_parse_ident_assign()?
+            if maybe is .Some(st) {
+                return st
+            }
+            let expr = p.parse_statement_expr()?
+            Stmt.ExprStmt { expr: expr, line: tok.line, col: tok.col }
+        },
+        _ => {
+            let expr = p.parse_statement_expr()?
+            Stmt.ExprStmt { expr: expr, line: tok.line, col: tok.col }
+        },
+    }
+}
+
+priv fn Parser.try_parse_ident_assign(mut p: Parser) -> Option<Stmt> fails { VshError } {
+    let saved = p.pos
+    let name = p.advance()
+    let nx = p.peek()
+    if name.text == "host" && nx.kind == .Dot && p.peek_at(1u64).kind == .Ident && p.peek_at(2u64).kind == .Eq {
+        let _ = p.advance() // .
+        let field = p.advance()
+        let _ = p.advance() // =
+        let val = p.parse_statement_expr()?
+        return .Some(Stmt.Assign { target: .HostField(field.text), op: .Set, value: val, line: name.line, col: name.col })
+    }
+    if nx.kind == .Eq || nx.kind == .PlusEq || nx.kind == .MinusEq {
+        let op = match nx.kind {
+            .Eq => AssignOp.Set,
+            .PlusEq => AssignOp.AddAssign,
+            _ => AssignOp.SubAssign,
+        }
+        let _ = p.advance()
+        let val = p.parse_statement_expr()?
+        return .Some(Stmt.Assign { target: .Ident(name.text), op: op, value: val, line: name.line, col: name.col })
+    }
+    if nx.kind == .LBracket && !nx.preceded_by_space {
+        let _ = p.advance() // [
+        let idx = p.parse_expr()?
+        if p.peek().kind == .RBracket {
+            let _ = p.advance() // ]
+            if p.peek().kind == .Eq {
+                let _ = p.advance() // =
+                let val = p.parse_statement_expr()?
+                return .Some(Stmt.Assign { target: .Index { name: name.text, index: idx }, op: .Set, value: val, line: name.line, col: name.col })
+            }
+        }
+    }
+    p.pos = saved
+    .None
+}
+
+priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    if p.peek().kind == .KwEnv {
+        fail .ParseError { line: p.peek().line, col: p.peek().col, message: "'env' is a reserved global and cannot be exported" }
+    }
+    let name = p.expect(.Ident, "expected environment variable name after 'export'")?
+    if p.peek().kind == .Eq || p.peek().kind == .ColonEq {
+        let _ = p.advance()
+    } else {
+        fail .ParseError { line: p.peek().line, col: p.peek().col, message: "expected '=' or ':=' in export statement" }
+    }
+    let val = p.parse_statement_expr()?
+    Stmt.ExportStmt { name: name.text, value: val, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_unset(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    if p.peek().kind == .KwEnv {
+        fail .ParseError { line: p.peek().line, col: p.peek().col, message: "'env' is a reserved global and cannot be unset" }
+    }
+    let name = p.expect(.Ident, "expected environment variable name after 'unset'")?
+    Stmt.UnsetStmt { name: name.text, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_var_decl(mut p: Parser, kind: DeclKind) -> Stmt fails { VshError } {
+    let kw = p.advance()
+
+    // Destructuring: let { name, age } = r2
+    if p.peek().kind == .LBrace {
+        let _ = p.advance()
+        let fields: Vec<str> = []
+        while p.peek().kind != .RBrace && p.peek().kind != .Eof {
+            p.skip_newlines()
+            if p.peek().kind == .RBrace { break }
+            let f = p.expect(.Ident, "expected field name in destructuring")?
+            fields.push(f.text)
+            if p.peek().kind == .Comma {
+                let _ = p.advance()
+            } else {
+                p.skip_newlines()
+                break
+            }
+        }
+        let _ = p.expect(.RBrace, "expected '}' in destructuring")?
+        let _ = p.expect(.Eq, "expected '=' in destructuring declaration")?
+        let init = p.parse_expr()?
+        return Stmt.DestructureDecl { kind: kind.clone(), fields: fields, init: init, line: kw.line, col: kw.col }
+    }
+
+    if p.peek().kind == .KwEnv {
+        fail .ParseError { line: p.peek().line, col: p.peek().col, message: "'env' is a reserved global and cannot be declared" }
+    }
+    let name = p.expect(.Ident, "expected variable name")?
+    let type_hint: Option<TypeHint> = .None
+    if p.peek().kind == .Colon {
+        let _ = p.advance()
+        type_hint = .Some(p.parse_type_hint()?)
+    }
+    let init: Option<Expr> = .None
+    if p.peek().kind == .Eq || p.peek().kind == .ColonEq {
+        let _ = p.advance()
+        init = .Some(p.parse_statement_expr()?)
+    }
+    Stmt.VarDecl {
+        kind: kind.clone(),
+        name: name.text,
+        type_hint: type_hint,
+        init: init,
+        line: kw.line,
+        col: kw.col,
+    }
+}
+
+priv fn Parser.parse_type_hint(mut p: Parser) -> TypeHint fails { VshError } {
+    let tok = p.advance()
+    let name = tok.text
+    let base: TypeHint = if (name == "list" || name == "array") && p.peek().kind == .LBracket {
+        let _ = p.advance()
+        let inner = p.parse_type_hint()?
+        let _ = p.expect(.RBracket, "expected ']'")?
+        TypeHint.List(Box.new(inner))
+    } else if (name == "record" || name == "map") && p.peek().kind == .LBracket {
+        let _ = p.advance()
+        let first = p.parse_type_hint()?
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+            let second = p.parse_type_hint()?
+            let _ = p.expect(.RBracket, "expected ']'")?
+            TypeHint.RecordMap { key: Box.new(first), val: Box.new(second) }
+        } else {
+            let _ = p.expect(.RBracket, "expected ']'")?
+            TypeHint.RecordMap { key: Box.new(TypeHint.Named("string")), val: Box.new(first) }
+        }
+    } else if name == "result" && p.peek().kind == .LBracket {
+        let _ = p.advance()
+        let ok_t = p.parse_type_hint()?
+        let _ = p.expect(.Comma, "expected ',' in result[T, E]")?
+        let err_t = p.parse_type_hint()?
+        let _ = p.expect(.RBracket, "expected ']'")?
+        TypeHint.ResultType { ok: Box.new(ok_t), err: Box.new(err_t) }
+    } else if name == "secret" && p.peek().kind == .LBracket {
+        let _ = p.advance()
+        let inner = p.advance().text
+        let _ = p.expect(.RBracket, "expected ']' closing secret[...]")?
+        TypeHint.Named("secret[${inner}]")
+    } else {
+        TypeHint.Named(name)
+    }
+
+    // Optional T[] suffix
+    if p.peek().kind == .LBracket && p.peek_at(1u64).kind == .RBracket {
+        let _ = p.advance()
+        let _ = p.advance()
+        base = TypeHint.List(Box.new(base))
+    }
+    // Optional ? nullable suffix
+    if p.peek().kind == .Question {
+        let _ = p.advance()
+        base = TypeHint.Nullable(Box.new(base))
+    }
+    base
+}
+
+priv fn Parser.parse_typedef(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let name = p.expect(.Ident, "expected typedef name")?
+    let _ = p.expect(.LBrace, "expected '{' in typedef")?
+    let fields: Vec<(str, TypeHint)> = []
+    p.skip_newlines()
+    while p.peek().kind != .RBrace && p.peek().kind != .Eof {
+        let fname = p.expect(.Ident, "expected field name in typedef")?
+        let _ = p.expect(.Colon, "expected ':' after typedef field name")?
+        let ftype = p.parse_type_hint()?
+        fields.push((fname.text, ftype))
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        }
+        p.skip_newlines()
+    }
+    let _ = p.expect(.RBrace, "expected '}' closing typedef")?
+    Stmt.Typedef { name: name.text, fields: fields, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let name = p.expect(.Ident, "expected function name")?
+    let _ = p.expect(.LParen, "expected '(' after function name")?
+    let params: Vec<FnParam> = []
+    p.skip_newlines()
+    while p.peek().kind != .RParen && p.peek().kind != .Eof {
+        let attrs: Vec<ParamAttr> = []
+        while p.peek().kind == .At {
+            let _ = p.advance()
+            let atok = p.advance()
+            if atok.text == "in" || atok.kind == .KwIn {
+                attrs.push(.In)
+                if p.peek().kind == .LParen && p.peek_at(1u64).kind == .RParen {
+                    let _ = p.advance()
+                    let _ = p.advance()
+                }
+            } else if atok.text == "alias" {
+                let _ = p.expect(.LParen, "expected '(' after @alias")?
+                let aval = p.advance()
+                let _ = p.expect(.RParen, "expected ')' after @alias")?
+                attrs.push(.Alias(aval.text))
+            } else if atok.text == "index" {
+                let _ = p.expect(.LParen, "expected '(' after @index")?
+                let itok = p.expect(.IntLit, "expected integer index in @index(...)")?
+                let _ = p.expect(.RParen, "expected ')' after @index")?
+                let idx_n = std.num.parse_u64(itok.text) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                attrs.push(.Index(idx_n))
+            } else if atok.text == "desc" {
+                let _ = p.expect(.LParen, "expected '(' after @desc")?
+                let dval = p.advance()
+                let _ = p.expect(.RParen, "expected ')' after @desc")?
+                attrs.push(.Desc(dval.text))
+            } else {
+                fail .ParseError { line: atok.line, col: atok.col, message: "unknown parameter attribute '@${atok.text}'" }
+            }
+            p.skip_newlines()
+        }
+        let pname = p.expect(.Ident, "expected parameter name")?
+        let ptype: Option<TypeHint> = .None
+        if p.peek().kind == .Colon {
+            let _ = p.advance()
+            ptype = .Some(p.parse_type_hint()?)
+        }
+        let pdef: Option<Expr> = .None
+        if p.peek().kind == .Eq {
+            let _ = p.advance()
+            pdef = .Some(p.parse_expr()?)
+        }
+        params.push(FnParam { name: pname.text, type_hint: ptype, default_expr: pdef, attrs: attrs })
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        }
+        p.skip_newlines()
+    }
+    let _ = p.expect(.RParen, "expected ')' after parameters")?
+    let ret: Option<TypeHint> = .None
+    if p.peek().kind != .LBrace {
+        ret = .Some(p.parse_type_hint()?)
+    }
+    let body = p.parse_block()?
+    Stmt.FnDecl {
+        name: name.text,
+        params: params,
+        return_type: ret,
+        body: body,
+        line: kw.line,
+        col: kw.col,
+    }
+}
+
+priv fn Parser.parse_if(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let cond = p.parse_cond_expr()?
+    let then_body = p.parse_block()?
+    let else_ifs: Vec<(Expr, Vec<Stmt>)> = []
+    let else_body: Option<Vec<Stmt>> = .None
+
+    while true {
+        if p.peek().kind == .Ident && (p.peek().text == "elif" || p.peek().text == "elseif") {
+            let bad = p.peek()
+            fail .ParseError { line: bad.line, col: bad.col, message: "use 'else if' instead of '${bad.text}'" }
+        }
+        if p.peek().kind != .KwElse {
+            break
+        }
+        let _ = p.advance() // else
+        if p.peek().kind == .KwIf {
+            let _ = p.advance() // if
+            let econd = p.parse_cond_expr()?
+            let ebody = p.parse_block()?
+            else_ifs.push((econd, ebody))
+        } else {
+            else_body = .Some(p.parse_block()?)
+            break
+        }
+    }
+    Stmt.IfStmt {
+        cond: cond,
+        then_body: then_body,
+        else_ifs: else_ifs,
+        else_body: else_body,
+        line: kw.line,
+        col: kw.col,
+    }
+}
+
+priv fn Parser.parse_cond_expr(mut p: Parser) -> Expr fails { VshError } {
+    if p.peek().kind == .LParen {
+        let _ = p.advance()
+        let e = p.parse_expr()?
+        let _ = p.expect(.RParen, "expected ')' after condition")?
+        return e
+    }
+    p.parse_expr()?
+}
+
+priv fn Parser.parse_switch(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let subject = p.parse_cond_expr()?
+    let _ = p.expect(.LBrace, "expected '{' in switch")?
+    let arms: Vec<SwitchArm> = []
+    let default_body: Option<Vec<Stmt>> = .None
+    let seen_default = false
+    p.skip_newlines()
+
+    while p.peek().kind != .RBrace && p.peek().kind != .Eof {
+        if p.peek().kind == .KwCase {
+            if seen_default {
+                fail .ParseError { line: p.peek().line, col: p.peek().col, message: "'case' cannot follow 'default' in switch" }
+            }
+            let _ = p.advance()
+            let labels: Vec<Expr> = []
+            labels.push(p.parse_expr()?)
+            while p.peek().kind == .Comma {
+                let _ = p.advance()
+                labels.push(p.parse_expr()?)
+            }
+            let body: Vec<Stmt> = if p.peek().kind == .LBrace {
+                p.parse_block()?
+            } else {
+                let _ = p.expect(.Colon, "expected ':' or '{' after case label")?
+                p.parse_switch_arm_stmts()?
+            }
+            arms.push(SwitchArm { labels: labels, body: body })
+        } else if p.peek().kind == .KwDefault {
+            if seen_default {
+                fail .ParseError { line: p.peek().line, col: p.peek().col, message: "duplicate 'default' arm in switch" }
+            }
+            seen_default = true
+            let _ = p.advance()
+            let body: Vec<Stmt> = if p.peek().kind == .LBrace {
+                p.parse_block()?
+            } else {
+                let _ = p.expect(.Colon, "expected ':' or '{' after default")?
+                p.parse_switch_arm_stmts()?
+            }
+            default_body = .Some(body)
+        } else {
+            let t = p.peek()
+            fail .ParseError { line: t.line, col: t.col, message: "expected 'case' or 'default' in switch" }
+        }
+        p.skip_newlines()
+    }
+    let _ = p.expect(.RBrace, "expected '}' closing switch")?
+    Stmt.SwitchStmt { subject: subject, arms: arms, default_body: default_body, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_switch_arm_stmts(mut p: Parser) -> Vec<Stmt> fails { VshError } {
+    let stmts: Vec<Stmt> = []
+    p.skip_newlines()
+    while p.peek().kind != .KwCase && p.peek().kind != .KwDefault && p.peek().kind != .RBrace && p.peek().kind != .Eof {
+        stmts.push(p.parse_stmt()?)
+        p.skip_newlines()
+    }
+    stmts
+}
+
+priv fn Parser.parse_for(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let first = p.expect(.Ident, "expected loop variable")?
+    let index_var: Option<str> = .None
+    let item_var = first.text.clone()
+    if p.peek().kind == .Comma {
+        let _ = p.advance()
+        let second = p.expect(.Ident, "expected item variable after ','")?
+        index_var = .Some(first.text)
+        item_var = second.text
+    }
+    let _ = p.expect(.KwIn, "expected 'in' in for loop")?
+    let iter = p.parse_expr()?
+    let body = p.parse_block()?
+    Stmt.ForStmt {
+        index_var: index_var,
+        item_var: item_var.clone(),
+        iter: iter,
+        body: body,
+        line: kw.line,
+        col: kw.col,
+    }
+}
+
+priv fn Parser.parse_while(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let cond = p.parse_cond_expr()?
+    let body = p.parse_block()?
+    Stmt.WhileStmt { cond: cond, body: body, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_try_stmt(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let try_body = p.parse_block()?
+    if p.peek().kind == .KwCatch {
+        let _ = p.advance()
+        let catch_var: Option<str> = .None
+        if p.peek().kind == .LParen {
+            let _ = p.advance()
+            let v = p.expect(.Ident, "expected error variable name in catch")?
+            let _ = p.expect(.RParen, "expected ')' after catch variable")?
+            catch_var = .Some(v.text)
+        } else if p.peek().kind == .Ident {
+            let v = p.advance()
+            catch_var = .Some(v.text)
+        }
+        let catch_body = p.parse_block()?
+        return Stmt.TryCatchStmt {
+            try_body: try_body,
+            catch_var: catch_var,
+            catch_body: catch_body,
+            line: kw.line,
+            col: kw.col,
+        }
+    }
+    // Standalone try { ... } evaluates to result[T, error]
+    Stmt.ExprStmt { expr: Expr.TryResult(try_body), line: kw.line, col: kw.col }
+}
+
+/// Parses a statement-level expression, supporting commands, pipelines (`|`), and `&&` / `||` chains.
+priv fn Parser.parse_statement_expr(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_pipeline()?
+    while p.peek().kind == .AmpAmp || p.peek().kind == .PipePipe {
+        let op = p.advance().text
+        let right = p.parse_pipeline()?
+        left = Expr.Chain { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_pipeline(mut p: Parser) -> Expr fails { VshError } {
+    let first = p.parse_command_or_expr()?
+    if p.peek().kind != .Pipe {
+        return first
+    }
+    let stages: Vec<Expr> = [first]
+    while p.peek().kind == .Pipe {
+        let _ = p.advance()
+        stages.push(p.parse_command_or_expr()?)
+    }
+    Expr.Pipeline(stages)
+}
+
+/// Decides whether the current position starts a shell command (with optional `"K=V"` env prefix)
+/// or an ordinary expression.
+priv fn Parser.parse_command_or_expr(mut p: Parser) -> Expr fails { VshError } {
+    // Check for per-command env prefix: "Key=Val" cmd ...
+    if p.peek().kind == .StrDouble && p.peek().text.contains("=") && p.peek_at(1u64).kind == .Ident {
+        return p.parse_command()?
+    }
+
+    // Treat bare `true` / `false` at command/statement level as commands so `false` sets exit code 1
+    // and `true && cmd || cmd` chains properly
+    if p.peek().kind == .KwTrue || p.peek().kind == .KwFalse {
+        let nx = p.peek_at(1u64)
+        if is_cmd_terminator(nx.kind) {
+            return p.parse_command()?
+        }
+    }
+
+    // Check for command invocation starting with an identifier (not followed by '(' without space,
+    // and not followed by binary/expression operators like '.', '[', '+', '-', '*', '/', '==', etc.)
+    if p.peek().kind == .Ident {
+        let nx = p.peek_at(1u64)
+        let is_expr_cont = (nx.kind == .LParen && !nx.preceded_by_space)
+            || nx.kind == .Dot
+            || nx.kind == .LBracket
+            || nx.kind == .Plus
+            || nx.kind == .Minus && nx.preceded_by_space && p.peek_at(2u64).preceded_by_space
+            || nx.kind == .Star
+            || nx.kind == .Slash
+            || nx.kind == .Percent
+            || nx.kind == .EqEq
+            || nx.kind == .BangEq
+            || nx.kind == .Lt
+            || nx.kind == .LtEq
+            || nx.kind == .Gt
+            || nx.kind == .GtEq
+            || nx.kind == .DotDot
+            || nx.kind == .DotDotEq
+        if !is_expr_cont {
+            return p.parse_command()?
+        }
+    }
+    p.parse_expr()?
+}
+
+priv fn is_cmd_terminator(kind: TokenKind) -> bool {
+    kind == .Newline || kind == .Semi || kind == .Pipe || kind == .AmpAmp || kind == .PipePipe || kind == .RBrace || kind == .RParen || kind == .Eof
+}
+
+priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
+    let env_overrides: Vec<(str, str)> = []
+    while p.peek().kind == .StrDouble && p.peek().text.contains("=") && p.peek_at(1u64).kind != .Eof && !is_cmd_terminator(p.peek_at(1u64).kind) {
+        let raw = p.advance().text
+        let eq_pos = raw.find("=") catch { NotFound { .. } => 0u64 }
+        let k = raw[0u64..eq_pos].clone()
+        let v = raw[(eq_pos + 1u64)..raw.len()].clone()
+        env_overrides.push((k, v))
+    }
+
+    let cmd_tok = p.advance()
+    let args: Vec<CmdArg> = []
+    let redirects: Vec<Redirect> = []
+
+    while !is_cmd_terminator(p.peek().kind) {
+        let t = p.peek()
+        // Redirections
+        if t.kind == .Gt || t.kind == .RedirAppend || t.kind == .Lt || t.kind == .RedirErrOut || t.kind == .RedirErrAppend || t.kind == .RedirBothOut || t.kind == .RedirBothAppend || t.kind == .RedirHereStr {
+            let rtok = p.advance()
+            let rkind = match rtok.kind {
+                .Gt => RedirKind.StdoutTrunc,
+                .RedirAppend => RedirKind.StdoutAppend,
+                .Lt => RedirKind.StdinFile,
+                .RedirErrOut => RedirKind.StderrTrunc,
+                .RedirErrAppend => RedirKind.StderrAppend,
+                .RedirBothOut => RedirKind.BothTrunc,
+                .RedirBothAppend => RedirKind.BothAppend,
+                _ => RedirKind.HereString,
+            }
+            let target = p.parse_cmd_word()?
+            redirects.push(Redirect { kind: rkind, target: .Some(target) })
+            continue
+        }
+        if t.kind == .RedirErrToOut {
+            let _ = p.advance()
+            redirects.push(Redirect { kind: .StderrToStdout, target: .None })
+            continue
+        }
+        if t.kind == .RedirOutToErr {
+            let _ = p.advance()
+            redirects.push(Redirect { kind: .StdoutToStderr, target: .None })
+            continue
+        }
+
+        // Long option: --name [val] or --name=val
+        if t.kind == .Minus && p.peek_at(1u64).kind == .Minus && !p.peek_at(1u64).preceded_by_space {
+            let _ = p.advance() // -
+            let _ = p.advance() // -
+            if p.peek().kind == .Ident && !p.peek().preceded_by_space {
+                let opt_name = p.advance().text
+                if p.peek().kind == .Eq && !p.peek().preceded_by_space {
+                    let _ = p.advance()
+                    let val = p.parse_cmd_word()?
+                    args.push(.LongOpt { name: opt_name, value: .Some(val) })
+                } else {
+                    args.push(.LongOpt { name: opt_name, value: .None })
+                }
+                continue
+            }
+            args.push(.Positional(Expr.StrLit("--")))
+            continue
+        }
+
+        // Short flag: -b or -f
+        if t.kind == .Minus && p.peek_at(1u64).kind == .Ident && !p.peek_at(1u64).preceded_by_space {
+            let _ = p.advance() // -
+            let flag = p.advance().text
+            args.push(.ShortFlag { flag: flag, value: .None })
+            continue
+        }
+
+        let word = p.parse_cmd_word()?
+        args.push(.Positional(word))
+    }
+
+    Expr.Command {
+        env_overrides: env_overrides,
+        name: cmd_tok.text,
+        args: args,
+        redirects: redirects,
+    }
+}
+
+priv fn Parser.parse_cmd_word(mut p: Parser) -> Expr fails { VshError } {
+    let t = p.peek()
+    if t.kind == .Dollar {
+        return p.parse_dollar_expr()?
+    }
+    if t.kind == .LBrace && p.looks_like_closure() {
+        return p.parse_closure_expr()?
+    }
+    if t.kind == .StrDouble {
+        let tok = p.advance()
+        return Expr.InterpStr(tok.text)
+    }
+    if t.kind == .StrSingle {
+        let tok = p.advance()
+        return Expr.StrLit(tok.text)
+    }
+    if t.kind == .IntLit {
+        let tok = p.advance()
+        let n = std.num.parse_i64(tok.text) catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+        return Expr.LongLit(n)
+    }
+    if t.kind == .FloatLit {
+        let tok = p.advance()
+        let f = std.num.parse_f64(tok.text) catch { std.Malformed { .. } => 0.0 }
+        return Expr.DoubleLit(f)
+    }
+    if t.kind == .KwTrue {
+        let _ = p.advance()
+        return Expr.BoolLit(true)
+    }
+    if t.kind == .KwFalse {
+        let _ = p.advance()
+        return Expr.BoolLit(false)
+    }
+    // Unquoted bareword (consume adjacent path/flag tokens that have no leading space)
+    let buf = std.bytes.Bytes.new()
+    let first = p.advance()
+    buf.push_str(first.text)
+    while !is_cmd_terminator(p.peek().kind) && !p.peek().preceded_by_space {
+        let nk = p.peek().kind
+        if nk == .Gt || nk == .RedirAppend || nk == .Lt || nk == .RedirErrOut || nk == .RedirErrAppend || nk == .RedirBothOut || nk == .RedirBothAppend || nk == .RedirErrToOut || nk == .RedirOutToErr || nk == .RedirHereStr {
+            break
+        }
+        let part = p.advance()
+        buf.push_str(part.text)
+    }
+    let word = buf.to_str() catch { std.Malformed { .. } => "" }
+    Expr.StrLit(word)
+}
+
+// --- Expression parsing (precedence climbing) ---
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { VshError } {
+    p.parse_ternary()?
+}
+
+priv fn Parser.parse_ternary(mut p: Parser) -> Expr fails { VshError } {
+    let cond = p.parse_or()?
+    if p.peek().kind == .Question {
+        let _ = p.advance()
+        let then_e = p.parse_expr()?
+        let _ = p.expect(.Colon, "expected ':' in ternary expression")?
+        let else_e = p.parse_expr()?
+        return Expr.Ternary { cond: Box.new(cond), then_expr: Box.new(then_e), else_expr: Box.new(else_e) }
+    }
+    cond
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_and()?
+    while p.peek().kind == .PipePipe {
+        let _ = p.advance()
+        let right = p.parse_and()?
+        left = Expr.Binary { op: "||", left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_equality()?
+    while p.peek().kind == .AmpAmp {
+        let _ = p.advance()
+        let right = p.parse_equality()?
+        left = Expr.Binary { op: "&&", left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_equality(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_comparison()?
+    while p.peek().kind == .EqEq || p.peek().kind == .BangEq {
+        let op = p.advance().text
+        let right = p.parse_comparison()?
+        left = Expr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_comparison(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_range()?
+    while p.peek().kind == .Lt || p.peek().kind == .LtEq || p.peek().kind == .Gt || p.peek().kind == .GtEq {
+        let op = p.advance().text
+        let right = p.parse_range()?
+        left = Expr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_range(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_add()?
+    if p.peek().kind == .DotDot || p.peek().kind == .DotDotEq {
+        let inc = p.advance().kind == .DotDotEq
+        let right = p.parse_add()?
+        return Expr.RangeExpr { start: Box.new(left), end: Box.new(right), inclusive: inc }
+    }
+    left
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_mul()?
+    while p.peek().kind == .Plus || p.peek().kind == .Minus {
+        let op = p.advance().text
+        let right = p.parse_mul()?
+        left = Expr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> Expr fails { VshError } {
+    let left = p.parse_unary()?
+    while p.peek().kind == .Star || p.peek().kind == .Slash || p.peek().kind == .Percent {
+        let op = p.advance().text
+        let right = p.parse_unary()?
+        left = Expr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> Expr fails { VshError } {
+    if p.peek().kind == .Bang || p.peek().kind == .Minus {
+        let op = p.advance().text
+        let operand = p.parse_unary()?
+        return Expr.Unary { op: op, operand: Box.new(operand) }
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> Expr fails { VshError } {
+    let expr = p.parse_primary()?
+    while true {
+        if p.peek().kind == .Dot {
+            let _ = p.advance()
+            let ftok = p.advance()
+            if p.peek().kind == .LParen && !p.peek().preceded_by_space {
+                let args = p.parse_call_args()?
+                expr = Expr.MethodCall { target: Box.new(expr), method: ftok.text, args: args }
+            } else {
+                expr = Expr.FieldAccess { target: Box.new(expr), field: ftok.text }
+            }
+            continue
+        }
+        if p.peek().kind == .LBracket && !p.peek().preceded_by_space {
+            let _ = p.advance()
+            // Check slice [start:end], [:end], [start:]
+            if p.peek().kind == .Colon {
+                let _ = p.advance()
+                let end_e: Option<Box<Expr>> = if p.peek().kind == .RBracket {
+                    .None
+                } else {
+                    .Some(Box.new(p.parse_expr()?))
+                }
+                let _ = p.expect(.RBracket, "expected ']' closing slice")?
+                expr = Expr.SliceAccess { target: Box.new(expr), start: .None, end: end_e }
+                continue
+            }
+            let first = p.parse_expr()?
+            if p.peek().kind == .Colon {
+                let _ = p.advance()
+                let end_e: Option<Box<Expr>> = if p.peek().kind == .RBracket {
+                    .None
+                } else {
+                    .Some(Box.new(p.parse_expr()?))
+                }
+                let _ = p.expect(.RBracket, "expected ']' closing slice")?
+                expr = Expr.SliceAccess { target: Box.new(expr), start: .Some(Box.new(first)), end: end_e }
+                continue
+            }
+            let _ = p.expect(.RBracket, "expected ']' closing index")?
+            expr = Expr.IndexAccess { target: Box.new(expr), index: Box.new(first) }
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { VshError } {
+    let _ = p.expect(.LParen, "expected '('")?
+    let args: Vec<CallArg> = []
+    p.skip_newlines()
+    while p.peek().kind != .RParen && p.peek().kind != .Eof {
+        if p.peek().kind == .Ident && p.peek_at(1u64).kind == .Colon {
+            let k = p.advance().text
+            let _ = p.advance() // :
+            let v = p.parse_expr()?
+            args.push(.Named { name: k, value: v })
+        } else {
+            args.push(.Positional(p.parse_expr()?))
+        }
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        }
+        p.skip_newlines()
+    }
+    let _ = p.expect(.RParen, "expected ')'")?
+    args
+}
+
+priv fn Parser.parse_dollar_expr(mut p: Parser) -> Expr fails { VshError } {
+    let _ = p.expect(.Dollar, "expected '$'")?
+    // Root path traversal: $.items.0.name
+    if p.peek().kind == .Dot {
+        let segs: Vec<str> = []
+        while p.peek().kind == .Dot {
+            let _ = p.advance()
+            let seg = p.advance()
+            segs.push(seg.text)
+        }
+        return Expr.RootPath(segs)
+    }
+    // $(expr | command | block)
+    if p.peek().kind == .LParen {
+        let _ = p.advance()
+        let inner = p.parse_statement_expr()?
+        let _ = p.expect(.RParen, "expected ')' closing '$(...)'")?
+        return inner
+    }
+    // $[record.property] / $[record.'my prop']
+    if p.peek().kind == .LBracket {
+        let _ = p.advance()
+        let base_tok = p.expect(.Ident, "expected identifier in '$[...]'")?
+        let expr: Expr = Expr.DollarIdent(base_tok.text)
+        while p.peek().kind == .Dot {
+            let _ = p.advance()
+            let seg = p.advance()
+            expr = Expr.FieldAccess { target: Box.new(expr), field: seg.text }
+        }
+        let _ = p.expect(.RBracket, "expected ']' closing '$[...]'")?
+        return expr
+    }
+    // ${expr}
+    if p.peek().kind == .LBrace {
+        let _ = p.advance()
+        let inner = p.parse_expr()?
+        let _ = p.expect(.RBrace, r"expected '}' closing '${...}'")?
+        return inner
+    }
+    // $env.VAR
+    if p.peek().kind == .KwEnv {
+        let _ = p.advance()
+        let _ = p.expect(.Dot, r"expected '.' after '$env'")?
+        let f = p.expect(.Ident, "expected env variable name")?
+        return Expr.EnvField(f.text)
+    }
+    let name = p.expect(.Ident, "expected variable name after '$'")?
+    let expr: Expr = Expr.DollarIdent(name.text)
+    while p.peek().kind == .Dot {
+        let _ = p.advance()
+        let seg = p.advance()
+        expr = Expr.FieldAccess { target: Box.new(expr), field: seg.text }
+    }
+    expr
+}
+
+priv fn parse_duration_ms(text: str) -> i64 {
+    let len = text.len()
+    if text.ends_with("ms") {
+        let n = std.num.parse_i64(text[0u64..(len - 2u64)].clone()) catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+        return n
+    }
+    let n = std.num.parse_i64(text[0u64..(len - 1u64)].clone()) catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+    if text.ends_with("s") { return n * 1000i64 }
+    if text.ends_with("m") { return n * 60000i64 }
+    if text.ends_with("h") { return n * 3600000i64 }
+    n
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { VshError } {
+    let tok = p.peek()
+    match tok.kind {
+        .StrDouble => {
+            let t = p.advance()
+            Expr.InterpStr(t.text)
+        },
+        .StrSingle => {
+            let t = p.advance()
+            Expr.StrLit(t.text)
+        },
+        .IntLit => {
+            let t = p.advance()
+            let n = std.num.parse_i64(t.text) catch {
+                std.Malformed { .. } => fail .ParseError { line: t.line, col: t.col, message: "invalid integer '${t.text}'" },
+                std.Overflow { .. } => fail .ParseError { line: t.line, col: t.col, message: "integer overflow '${t.text}'" },
+            }
+            Expr.LongLit(n)
+        },
+        .FloatLit => {
+            let t = p.advance()
+            let f = std.num.parse_f64(t.text) catch {
+                std.Malformed { .. } => fail .ParseError { line: t.line, col: t.col, message: "invalid float '${t.text}'" },
+            }
+            Expr.DoubleLit(f)
+        },
+        .DurationLit => {
+            let t = p.advance()
+            Expr.DurationLit(parse_duration_ms(t.text))
+        },
+        .KwTrue => { let _ = p.advance(); Expr.BoolLit(true) },
+        .KwFalse => { let _ = p.advance(); Expr.BoolLit(false) },
+        .KwNull => { let _ = p.advance(); Expr.NullLit },
+        .KwUndefined => { let _ = p.advance(); Expr.UndefinedLit },
+        .KwEnv => {
+            let _ = p.advance()
+            let _ = p.expect(.Dot, "expected '.' after 'env'")?
+            let field = p.expect(.Ident, "expected environment variable name")?
+            Expr.EnvField(field.text)
+        },
+        .Dollar => p.parse_dollar_expr()?,
+        .KwTry => {
+            let _ = p.advance()
+            let body = p.parse_block()?
+            Expr.TryResult(body)
+        },
+        .KwMatch => p.parse_match_expr()?,
+        .LParen => {
+            let _ = p.advance()
+            let inner = p.parse_expr()?
+            let _ = p.expect(.RParen, "expected ')'")?
+            inner
+        },
+        .LBracket => {
+            let _ = p.advance()
+            let items: Vec<Expr> = []
+            p.skip_newlines()
+            while p.peek().kind != .RBracket && p.peek().kind != .Eof {
+                items.push(p.parse_expr()?)
+                if p.peek().kind == .Comma {
+                    let _ = p.advance()
+                }
+                p.skip_newlines()
+            }
+            let _ = p.expect(.RBracket, "expected ']'")?
+            Expr.ListLit(items)
+        },
+        .LBrace => {
+            if p.looks_like_closure() {
+                p.parse_closure_expr()?
+            } else if p.looks_like_record_lit() {
+                p.parse_record_lit()?
+            } else {
+                let body = p.parse_block()?
+                Expr.BlockExpr(body)
+            }
+        },
+        .Ident => {
+            let name = p.advance()
+            if p.peek().kind == .LParen && !p.peek().preceded_by_space {
+                let args = p.parse_call_args()?
+                return Expr.Call { name: name.text, args: args }
+            }
+            Expr.Ident(name.text)
+        },
+        _ => fail .ParseError { line: tok.line, col: tok.col, message: "unexpected token '${tok.text}'" },
+    }
+}
+
+priv fn Parser.looks_like_closure(p: Parser) -> bool {
+    let idx = 1u64
+    while p.peek_at(idx).kind == .Newline {
+        idx += 1u64
+    }
+    p.peek_at(idx).kind == .Pipe
+}
+
+priv fn Parser.parse_closure_expr(mut p: Parser) -> Expr fails { VshError } {
+    let _ = p.expect(.LBrace, "expected '{'")?
+    p.skip_newlines()
+    let _ = p.expect(.Pipe, "expected '|' starting closure parameters")?
+    let params: Vec<str> = []
+    while p.peek().kind != .Pipe && p.peek().kind != .Eof {
+        let pt = p.expect(.Ident, "expected closure parameter name")?
+        params.push(pt.text)
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        }
+    }
+    let _ = p.expect(.Pipe, "expected '|' ending closure parameters")?
+    let body = p.parse_stmts(true)?
+    let _ = p.expect(.RBrace, "expected '}' closing closure")?
+    Expr.ClosureExpr { params: params, body: body }
+}
+
+priv fn Parser.parse_match_expr(mut p: Parser) -> Expr fails { VshError } {
+    let _ = p.expect(.KwMatch, "expected 'match'")?
+    let subject = p.parse_cond_expr()?
+    let _ = p.expect(.LBrace, "expected '{' in match expression")?
+    let arms: Vec<MatchArm> = []
+    p.skip_newlines()
+    while p.peek().kind != .RBrace && p.peek().kind != .Eof {
+        let is_wild = false
+        let pats: Vec<Expr> = []
+        if p.peek().kind == .Ident && p.peek().text == "_" {
+            let _ = p.advance()
+            is_wild = true
+        } else {
+            pats.push(p.parse_expr()?)
+            while p.peek().kind == .Comma {
+                let _ = p.advance()
+                pats.push(p.parse_expr()?)
+            }
+        }
+        let _ = p.expect(.FatArrow, "expected '=>' in match arm")?
+        let body = p.parse_statement_expr()?
+        arms.push(MatchArm { patterns: pats, is_wildcard: is_wild, body: body })
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        }
+        p.skip_newlines()
+    }
+    let _ = p.expect(.RBrace, "expected '}' closing match expression")?
+    Expr.MatchExpr { subject: Box.new(subject), arms: arms }
+}
+
+priv fn Parser.looks_like_record_lit(p: Parser) -> bool {
+    let idx = 1u64
+    while p.peek_at(idx).kind == .Newline {
+        idx += 1u64
+    }
+    let k = p.peek_at(idx).kind
+    if k == .RBrace { return true }
+    if k == .DotDotDot { return true }
+    if (k == .Ident || k == .StrDouble || k == .StrSingle) && p.peek_at(idx + 1u64).kind == .Colon {
+        return true
+    }
+    false
+}
+
+priv fn Parser.parse_record_lit(mut p: Parser) -> Expr fails { VshError } {
+    let _ = p.expect(.LBrace, "expected '{'")?
+    let entries: Vec<RecordEntry> = []
+    p.skip_newlines()
+    while p.peek().kind != .RBrace && p.peek().kind != .Eof {
+        if p.peek().kind == .DotDotDot {
+            let _ = p.advance()
+            let expr = p.parse_expr()?
+            entries.push(.Spread(expr))
+        } else {
+            let ktok = p.advance()
+            let _ = p.expect(.Colon, "expected ':' after record key")?
+            let val = p.parse_expr()?
+            entries.push(.Field { key: ktok.text, value: val })
+        }
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        }
+        p.skip_newlines()
+    }
+    let _ = p.expect(.RBrace, "expected '}' closing record")?
+    Expr.RecordLit(entries)
+}

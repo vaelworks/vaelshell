@@ -1,0 +1,219 @@
+namespace vaelshell
+
+/// Variable declaration kind (`var`, `let`, `const`).
+@derive(Eq)
+pub enum DeclKind {
+    Var,
+    Let,
+    Const,
+}
+
+/// Parameter attribute such as `@alias("a")`, `@index(0)`, or `@in`.
+@derive(Eq)
+pub enum ParamAttr {
+    Alias(str),
+    Index(u64),
+    In,
+    Desc(str),
+}
+
+pub struct FnParam {
+    pub name: str,
+    pub type_hint: Option<TypeHint>,
+    pub default_expr: Option<Expr>,
+    pub attrs: Vec<ParamAttr>,
+}
+
+pub enum RecordEntry {
+    Field { key: str, value: Expr },
+    Spread(Expr),
+}
+
+pub enum CallArg {
+    Positional(Expr),
+    Named { name: str, value: Expr },
+}
+
+pub enum CmdArg {
+    Positional(Expr),
+    LongOpt { name: str, value: Option<Expr> },
+    ShortFlag { flag: str, value: Option<Expr> },
+}
+
+@derive(Eq)
+pub enum RedirKind {
+    StdoutTrunc,
+    StdoutAppend,
+    StdinFile,
+    StderrTrunc,
+    StderrAppend,
+    BothTrunc,
+    BothAppend,
+    StderrToStdout,
+    StdoutToStderr,
+    HereString,
+}
+
+pub struct Redirect {
+    pub kind: RedirKind,
+    pub target: Option<Expr>,
+}
+
+pub struct SwitchArm {
+    pub labels: Vec<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+pub struct MatchArm {
+    pub patterns: Vec<Expr>,
+    pub is_wildcard: bool,
+    pub body: Expr,
+}
+
+pub enum AssignTarget {
+    Ident(str),
+    EnvField(str),
+    HostField(str),
+    Index { name: str, index: Expr },
+}
+
+@derive(Eq)
+pub enum AssignOp {
+    Set,
+    AddAssign,
+    SubAssign,
+}
+
+pub enum Stmt {
+    VarDecl {
+        kind: DeclKind,
+        name: str,
+        type_hint: Option<TypeHint>,
+        init: Option<Expr>,
+        line: u64,
+        col: u64,
+    },
+    DestructureDecl {
+        kind: DeclKind,
+        fields: Vec<str>,
+        init: Expr,
+        line: u64,
+        col: u64,
+    },
+    Assign {
+        target: AssignTarget,
+        op: AssignOp,
+        value: Expr,
+        line: u64,
+        col: u64,
+    },
+    ExportStmt {
+        name: str,
+        value: Expr,
+        line: u64,
+        col: u64,
+    },
+    UnsetStmt {
+        name: str,
+        line: u64,
+        col: u64,
+    },
+    Typedef {
+        name: str,
+        fields: Vec<(str, TypeHint)>,
+        line: u64,
+        col: u64,
+    },
+    FnDecl {
+        name: str,
+        params: Vec<FnParam>,
+        return_type: Option<TypeHint>,
+        body: Vec<Stmt>,
+        line: u64,
+        col: u64,
+    },
+    IfStmt {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_ifs: Vec<(Expr, Vec<Stmt>)>,
+        else_body: Option<Vec<Stmt>>,
+        line: u64,
+        col: u64,
+    },
+    SwitchStmt {
+        subject: Expr,
+        arms: Vec<SwitchArm>,
+        default_body: Option<Vec<Stmt>>,
+        line: u64,
+        col: u64,
+    },
+    ForStmt {
+        index_var: Option<str>,
+        item_var: str,
+        iter: Expr,
+        body: Vec<Stmt>,
+        line: u64,
+        col: u64,
+    },
+    WhileStmt {
+        cond: Expr,
+        body: Vec<Stmt>,
+        line: u64,
+        col: u64,
+    },
+    TryCatchStmt {
+        try_body: Vec<Stmt>,
+        catch_var: Option<str>,
+        catch_body: Vec<Stmt>,
+        line: u64,
+        col: u64,
+    },
+    ReturnStmt {
+        value: Option<Expr>,
+        line: u64,
+        col: u64,
+    },
+    BreakStmt { line: u64, col: u64 },
+    ContinueStmt { line: u64, col: u64 },
+    FallthroughStmt { line: u64, col: u64 },
+    BlockStmt { body: Vec<Stmt>, line: u64, col: u64 },
+    ExprStmt { expr: Expr, line: u64, col: u64 },
+}
+
+pub enum Expr {
+    StrLit(str),
+    InterpStr(str),
+    LongLit(i64),
+    DoubleLit(f64),
+    BoolLit(bool),
+    DurationLit(i64),
+    NullLit,
+    UndefinedLit,
+    Ident(str),
+    DollarIdent(str),
+    EnvField(str),
+    RootPath(Vec<str>),
+    FieldAccess { target: Box<Expr>, field: str },
+    IndexAccess { target: Box<Expr>, index: Box<Expr> },
+    SliceAccess { target: Box<Expr>, start: Option<Box<Expr>>, end: Option<Box<Expr>> },
+    RangeExpr { start: Box<Expr>, end: Box<Expr>, inclusive: bool },
+    ListLit(Vec<Expr>),
+    RecordLit(Vec<RecordEntry>),
+    Unary { op: str, operand: Box<Expr> },
+    Binary { op: str, left: Box<Expr>, right: Box<Expr> },
+    Call { name: str, args: Vec<CallArg> },
+    MethodCall { target: Box<Expr>, method: str, args: Vec<CallArg> },
+    Command {
+        env_overrides: Vec<(str, str)>,
+        name: str,
+        args: Vec<CmdArg>,
+        redirects: Vec<Redirect>,
+    },
+    Pipeline(Vec<Expr>),
+    Chain { op: str, left: Box<Expr>, right: Box<Expr> },
+    TryResult(Vec<Stmt>),
+    BlockExpr(Vec<Stmt>),
+    ClosureExpr { params: Vec<str>, body: Vec<Stmt> },
+    Ternary { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
+    MatchExpr { subject: Box<Expr>, arms: Vec<MatchArm> },
+}

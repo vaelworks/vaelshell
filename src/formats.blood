@@ -1,0 +1,319 @@
+namespace vaelshell
+
+// --- JSON conversion ---
+
+pub fn parse_json_value(text: str) -> Value fails { VshError } {
+    let jv = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail .RuntimeError { code: 1i64, message: "invalid JSON input", trace: [] },
+    }
+    json_to_vsh(jv)
+}
+
+priv fn json_to_vsh(jv: std.json.Value) -> Value {
+    if jv.is_null() { return Value.Null }
+    if jv.as_bool() is .Some(b) { return Value.Bool(b) }
+    if jv.as_i64() is .Some(n) { return Value.Long(n) }
+    if jv.as_f64() is .Some(f) { return Value.Double(f) }
+    if jv.as_str() is .Some(s) { return Value.Str(s) }
+    if jv.is_array() {
+        let items: Vec<Value> = []
+        let n = jv.len()
+        for i in 0..n {
+            if jv.at_view(i) is .Some(elem) {
+                items.push(json_to_vsh(elem.clone()))
+            }
+        }
+        return Value.List(items)
+    }
+    if jv.is_object() {
+        let raw = jv.encode()
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+        let m: Map<str, Value> = Map.new()
+        let ok = true
+        while ok {
+            let next_opt: Option<std.json.Field> = try { cur.next_field()? } catch { std.json.Bad { .. } => Option.None }
+            if next_opt is .Some(field) {
+                let k = std.text.from_utf8_slice(field.key_raw) catch { std.Malformed { .. } => "" }
+                let fraw = try { field.value.raw()? } catch { std.json.Bad { .. } => [] }
+                let fv = try { std.json.Value.parse_bytes(fraw)? } catch { std.json.Bad { .. } => std.json.Value.from_i64(0i64) }
+                m.insert(move k, json_to_vsh(fv))
+            } else {
+                ok = false
+            }
+        }
+        return Value.Record(m)
+    }
+    Value.Null
+}
+
+pub fn stringify_json_value(v: Value) -> str {
+    let w = std.json.Writer.new()
+    write_json_value(mut w, v)
+    w.finish()
+}
+
+priv fn write_json_value(mut w: std.json.Writer, v: Value) {
+    match v {
+        .Null => w.null(),
+        .Undefined => w.null(),
+        .Void => w.null(),
+        .Bool(b) => w.bool(b),
+        .Long(n) => w.i64(n),
+        .Double(f) => w.f64(f),
+        .Str(s) => w.str(s),
+        .Duration(ms) => w.str("${ms}ms"),
+        .DateTime(s) => w.str(s),
+        .Binary(b) => w.str(std.text.from_utf8_lossy(b)),
+        .Secret { .. } => w.str("*******"),
+        .ClosureVal { .. } => w.str("<closure>"),
+        .List(xs) => {
+            w.begin_array()
+            for x in xs {
+                write_json_value(mut w, x.clone())
+            }
+            w.end_array()
+        },
+        .Record(m) => {
+            w.begin_object()
+            let keys = m.keys_view()
+            for k in keys {
+                w.key(k)
+                let val = m.lookup(k) ?? Value.Null
+                write_json_value(mut w, val)
+            }
+            w.end_object()
+        },
+        .ErrorVal { message, code, trace } => {
+            w.begin_object()
+            w.field_str("message", message)
+            w.field_i64("code", code)
+            w.key("trace")
+            w.begin_array()
+            for t in trace {
+                w.str(t)
+            }
+            w.end_array()
+            w.end_object()
+        },
+        .ResultVal { is_ok, payload } => {
+            w.begin_object()
+            w.field_bool("ok", is_ok)
+            w.key(if is_ok { "value" } else { "error" })
+            write_json_value(mut w, payload.get())
+            w.end_object()
+        },
+    }
+}
+
+// --- TOML conversion ---
+
+pub fn parse_toml_value(text: str) -> Value fails { VshError } {
+    let tv = toml.parse(text) catch {
+        toml.Error { .. } => fail .RuntimeError { code: 1i64, message: "invalid TOML input", trace: [] },
+    }
+    toml_to_vsh(tv)
+}
+
+priv fn toml_to_vsh(tv: toml.Value) -> Value {
+    match tv {
+        .Str { v } => Value.Str(v.clone()),
+        .Int { v } => Value.Long(v),
+        .Float { v } => Value.Double(v),
+        .Bool { v } => Value.Bool(v),
+        .DateTime { raw, .. } => Value.DateTime(raw.clone()),
+        .Array { items } => {
+            let xs: Vec<Value> = []
+            for it in items {
+                xs.push(toml_to_vsh(it.clone()))
+            }
+            Value.List(xs)
+        },
+        .Table { entries } => {
+            let m: Map<str, Value> = Map.new()
+            for ent in entries {
+                m.insert(ent.key.clone(), toml_to_vsh(ent.value.clone()))
+            }
+            Value.Record(m)
+        },
+    }
+}
+
+pub fn stringify_toml_value(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    match v {
+        .Record(m) => {
+            let keys = m.keys_view()
+            for k in keys {
+                let val = m.lookup(k) ?? Value.Null
+                out.push_str("${k} = ${toml_inline(val)}\n")
+            }
+        },
+        _ => out.push_str(toml_inline(v)),
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn toml_inline(v: Value) -> str {
+    match v {
+        .Str(s) => stringify_json_value(Value.Str(s.clone())),
+        .Long(n) => "${n}",
+        .Double(f) => "${f}",
+        .Bool(b) => if b { "true" } else { "false" },
+        .DateTime(s) => s.clone(),
+        .List(xs) => {
+            let parts: Vec<str> = []
+            for x in xs {
+                parts.push(toml_inline(x.clone()))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Record(m) => {
+            let parts: Vec<str> = []
+            let keys = m.keys_view()
+            for k in keys {
+                let val = m.lookup(k) ?? Value.Null
+                parts.push("${k} = ${toml_inline(val)}")
+            }
+            "{ ${std.text.join(parts, ", ")} }"
+        },
+        _ => "\"\"",
+    }
+}
+
+// --- YAML conversion ---
+
+pub fn parse_yaml_value(text: str) -> Value fails { VshError } {
+    let doc = yaml.Doc.parse(text) catch {
+        yaml.Error { .. } => fail .RuntimeError { code: 1i64, message: "invalid YAML input", trace: [] },
+    }
+    if doc.root_id() is .Some(rid) {
+        return yaml_node_to_vsh(doc, rid)
+    }
+    Value.Null
+}
+
+priv fn yaml_node_to_vsh(doc: yaml.Doc, id: yaml.NodeId) -> Value {
+    match doc.kind(id) {
+        .Doc => {
+            if doc.first_child(id) is .Some(ch) {
+                return yaml_node_to_vsh(doc, ch)
+            }
+            Value.Null
+        },
+        .Alias => {
+            if doc.resolve(id) is .Some(target) {
+                return yaml_node_to_vsh(doc, target)
+            }
+            Value.Null
+        },
+        .Scalar => {
+            if doc.is_null(id) { return Value.Null }
+            if doc.as_bool(id) is .Some(b) { return Value.Bool(b) }
+            if doc.as_i64(id) is .Some(n) { return Value.Long(n) }
+            if doc.as_f64(id) is .Some(f) { return Value.Double(f) }
+            if doc.as_str(id) is .Some(s) { return Value.Str(s) }
+            Value.Null
+        },
+        .Seq => {
+            let items: Vec<Value> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(cid) {
+                items.push(yaml_node_to_vsh(doc, cid))
+                cur = doc.next_sibling(cid)
+            }
+            Value.List(items)
+        },
+        .Map => {
+            let m: Map<str, Value> = Map.new()
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                let k = doc.as_str(kid) ?? ""
+                let v_opt = doc.next_sibling(kid)
+                if v_opt is .Some(vid) {
+                    m.insert(move k, yaml_node_to_vsh(doc, vid))
+                    cur = doc.next_sibling(vid)
+                } else {
+                    cur = .None
+                }
+            }
+            Value.Record(m)
+        },
+    }
+}
+
+pub fn stringify_yaml_value(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_yaml_value(mut out, v, 0u64)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+priv fn write_yaml_value(mut out: std.bytes.Bytes, v: Value, depth: u64) {
+    match v {
+        .Record(m) => {
+            let keys = m.keys_view()
+            for k in keys {
+                let val = m.lookup(k) ?? Value.Null
+                push_indent(mut out, depth)
+                match val {
+                    .Record(_) => {
+                        out.push_str("${k}:\n")
+                        write_yaml_value(mut out, val, depth + 1u64)
+                    },
+                    .List(_) => {
+                        out.push_str("${k}:\n")
+                        write_yaml_value(mut out, val, depth + 1u64)
+                    },
+                    _ => {
+                        out.push_str("${k}: ${yaml_scalar(val)}\n")
+                    },
+                }
+            }
+        },
+        .List(xs) => {
+            for x in xs {
+                push_indent(mut out, depth)
+                match x {
+                    .Record(_) => {
+                        out.push_str("-\n")
+                        write_yaml_value(mut out, x.clone(), depth + 1u64)
+                    },
+                    .List(_) => {
+                        out.push_str("-\n")
+                        write_yaml_value(mut out, x.clone(), depth + 1u64)
+                    },
+                    _ => {
+                        out.push_str("- ${yaml_scalar(x.clone())}\n")
+                    },
+                }
+            }
+        },
+        _ => {
+            out.push_str("${yaml_scalar(v)}\n")
+        },
+    }
+}
+
+priv fn yaml_scalar(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Undefined => "null",
+        .Void => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Long(n) => "${n}",
+        .Double(f) => "${f}",
+        .Str(s) => {
+            if s.is_empty() || s.contains(":") || s.contains("#") || s.contains("\n") {
+                stringify_json_value(Value.Str(s.clone()))
+            } else {
+                s.clone()
+            }
+        },
+        _ => Value.to_text(v),
+    }
+}

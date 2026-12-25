@@ -1,0 +1,380 @@
+namespace vaelshell
+
+priv struct VarInfo {
+    kind: DeclKind,
+    assigned: bool,
+    type_hint: Option<TypeHint>,
+}
+
+priv struct Checker {
+    scopes: Vec<Map<str, VarInfo>>,
+    loop_depth: u64,
+    switch_depth: u64,
+}
+
+/// Runs static / load-time checks on a parsed VaelShell program (`vsh check`).
+pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
+    let c = Checker {
+        scopes: [Map.new()],
+        loop_depth: 0u64,
+        switch_depth: 0u64,
+    }
+    c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
+    c.define_var("host", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    // Pre-register top-level functions so mutual calls are known
+    for s in stmts {
+        match s {
+            .FnDecl { name, .. } => {
+                c.define_var(name.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            },
+            _ => (),
+        }
+    }
+    for s in stmts {
+        c.check_stmt(s)?
+    }
+}
+
+priv fn Checker.push_scope(mut c: Checker) {
+    c.scopes.push(Map.new())
+}
+
+priv fn Checker.pop_scope(mut c: Checker) {
+    if c.scopes.len() > 1u64 {
+        let _: Map<str, VarInfo> = try { c.scopes.pop()? } catch { NotFound { .. } => Map.new() }
+    }
+}
+
+priv fn Checker.define_var(mut c: Checker, name: str, info: VarInfo) {
+    let top = c.scopes.len() - 1u64
+    let m = c.scopes[top].clone()
+    m.insert(name.clone(), info.clone())
+    c.scopes[top] = m
+}
+
+priv fn Checker.lookup_var(c: Checker, name: str) -> Option<VarInfo> {
+    let idx = c.scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if c.scopes[idx].lookup(name) is .Some(info) {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+priv fn Checker.mark_assigned(mut c: Checker, name: str, line: u64, col: u64) fails { VshError } {
+    let idx = c.scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if c.scopes[idx].lookup(name) is .Some(info) {
+            if info.kind == .Const {
+                fail .CheckError { line: line, col: col, message: "cannot reassign const '${name}'" }
+            }
+            if info.kind == .Let && info.assigned {
+                fail .CheckError { line: line, col: col, message: "cannot reassign immutable let '${name}'" }
+            }
+            let updated = VarInfo { kind: info.kind, assigned: true, type_hint: info.type_hint }
+            let m = c.scopes[idx].clone()
+            m.insert(name.clone(), move updated)
+            c.scopes[idx] = m
+            return
+        }
+    }
+    fail .CheckError { line: line, col: col, message: "cannot assign to undeclared variable '${name}' (use ':=' or 'var' to declare)" }
+}
+
+priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
+    match stmt {
+        .VarDecl { kind, name, type_hint, init, line, col } => {
+            if name == "env" {
+                fail .CheckError { line: line, col: col, message: "'env' is a reserved global and cannot be declared" }
+            }
+            if kind == .Const && init.is_none() {
+                fail .CheckError { line: line, col: col, message: "const '${name}' must have an initializer" }
+            }
+            if init is .Some(expr) {
+                c.check_expr(expr, line, col)?
+            }
+            let is_nullable = match type_hint {
+                .Some(th) => TypeHint.is_nullable(th),
+                .None => false,
+            }
+            let assigned = init.is_some() || is_nullable
+            c.define_var(name.clone(), VarInfo { kind: kind.clone(), assigned: assigned, type_hint: type_hint.clone() })
+        },
+        .DestructureDecl { kind, fields, init, line, col } => {
+            c.check_expr(init, line, col)?
+            for f in fields {
+                if f == "env" {
+                    fail .CheckError { line: line, col: col, message: "'env' is a reserved global" }
+                }
+                c.define_var(f.clone(), VarInfo { kind: kind.clone(), assigned: true, type_hint: .None })
+            }
+        },
+        .Assign { target, value, line, col, .. } => {
+            c.check_expr(value, line, col)?
+            match target {
+                .Ident(name) => c.mark_assigned(name, line, col)?,
+                .Index { name, index } => {
+                    c.check_expr(index, line, col)?
+                    c.mark_assigned(name, line, col)?
+                },
+                .EnvField(_) => (),
+                .HostField(_) => (),
+            }
+        },
+        .ExportStmt { name, value, line, col } => {
+            if name == "env" {
+                fail .CheckError { line: line, col: col, message: "'env' is a reserved global" }
+            }
+            c.check_expr(value, line, col)?
+        },
+        .UnsetStmt { name, line, col } => {
+            if name == "env" {
+                fail .CheckError { line: line, col: col, message: "'env' is a reserved global" }
+            }
+        },
+        .Typedef { .. } => (),
+        .FnDecl { name, params, body, line, col, .. } => {
+            c.define_var(name.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            let in_count = 0u64
+            c.push_scope()
+            c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            for p in params {
+                for a in p.attrs {
+                    if a == .In {
+                        in_count += 1u64
+                    }
+                }
+                if p.default_expr is .Some(de) {
+                    c.check_expr(de, line, col)?
+                }
+                c.define_var(p.name.clone(), VarInfo { kind: .Var, assigned: true, type_hint: p.type_hint.clone() })
+            }
+            if in_count > 1u64 {
+                fail .CheckError { line: line, col: col, message: "function '${name}' may have at most one [in] parameter" }
+            }
+            for s in body {
+                c.check_stmt(s)?
+            }
+            c.pop_scope()
+        },
+        .IfStmt { cond, then_body, else_ifs, else_body, line, col } => {
+            c.check_expr(cond, line, col)?
+            c.push_scope()
+            for s in then_body { c.check_stmt(s)? }
+            c.pop_scope()
+            for pair in else_ifs {
+                c.check_expr(pair.0, line, col)?
+                c.push_scope()
+                for s in pair.1 { c.check_stmt(s)? }
+                c.pop_scope()
+            }
+            if else_body is .Some(eb) {
+                c.push_scope()
+                for s in eb { c.check_stmt(s)? }
+                c.pop_scope()
+            }
+        },
+        .SwitchStmt { subject, arms, default_body, line, col } => {
+            c.check_expr(subject, line, col)?
+            c.switch_depth += 1u64
+            for arm in arms {
+                for lbl in arm.labels {
+                    c.check_expr(lbl, line, col)?
+                }
+                c.push_scope()
+                for s in arm.body { c.check_stmt(s)? }
+                c.pop_scope()
+            }
+            if default_body is .Some(db) {
+                c.push_scope()
+                for s in db { c.check_stmt(s)? }
+                c.pop_scope()
+            }
+            c.switch_depth -= 1u64
+        },
+        .ForStmt { index_var, item_var, iter, body, line, col } => {
+            c.check_expr(iter, line, col)?
+            c.loop_depth += 1u64
+            c.push_scope()
+            if index_var is .Some(iv) {
+                c.define_var(iv.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            }
+            c.define_var(item_var.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+            c.loop_depth -= 1u64
+        },
+        .WhileStmt { cond, body, line, col } => {
+            c.check_expr(cond, line, col)?
+            c.loop_depth += 1u64
+            c.push_scope()
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+            c.loop_depth -= 1u64
+        },
+        .TryCatchStmt { try_body, catch_var, catch_body, .. } => {
+            c.push_scope()
+            for s in try_body { c.check_stmt(s)? }
+            c.pop_scope()
+            c.push_scope()
+            if catch_var is .Some(cv) {
+                c.define_var(cv.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("error")) })
+            }
+            for s in catch_body { c.check_stmt(s)? }
+            c.pop_scope()
+        },
+        .ReturnStmt { value, line, col } => {
+            if value is .Some(e) {
+                c.check_expr(e, line, col)?
+            }
+        },
+        .BreakStmt { line, col } => {
+            if c.loop_depth == 0u64 && c.switch_depth == 0u64 {
+                fail .CheckError { line: line, col: col, message: "'break' is only valid inside a loop or switch" }
+            }
+        },
+        .ContinueStmt { line, col } => {
+            if c.loop_depth == 0u64 {
+                fail .CheckError { line: line, col: col, message: "'continue' is only valid inside a loop" }
+            }
+        },
+        .FallthroughStmt { line, col } => {
+            if c.switch_depth == 0u64 {
+                fail .CheckError { line: line, col: col, message: "'fallthrough' is only valid inside a switch" }
+            }
+        },
+        .BlockStmt { body, .. } => {
+            c.push_scope()
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+        },
+        .ExprStmt { expr, line, col } => {
+            c.check_expr(expr, line, col)?
+        },
+    }
+}
+
+priv fn Checker.check_expr(mut c: Checker, expr: Expr, line: u64, col: u64) fails { VshError } {
+    match expr {
+        .Ident(name) => {
+            if c.lookup_var(name) is .Some(info) {
+                if !info.assigned {
+                    fail .CheckError { line: line, col: col, message: "variable '${name}' used before being assigned" }
+                }
+            }
+        },
+        .DollarIdent(name) => {
+            if c.lookup_var(name) is .Some(info) {
+                if !info.assigned {
+                    fail .CheckError { line: line, col: col, message: "variable '${name}' used before being assigned" }
+                }
+            }
+        },
+        .FieldAccess { target, .. } => c.check_expr(target.get(), line, col)?,
+        .IndexAccess { target, index } => {
+            c.check_expr(target.get(), line, col)?
+            c.check_expr(index.get(), line, col)?
+        },
+        .SliceAccess { target, start, end } => {
+            c.check_expr(target.get(), line, col)?
+            if start is .Some(s) { c.check_expr(s.get(), line, col)? }
+            if end is .Some(e) { c.check_expr(e.get(), line, col)? }
+        },
+        .RangeExpr { start, end, .. } => {
+            c.check_expr(start.get(), line, col)?
+            c.check_expr(end.get(), line, col)?
+        },
+        .ListLit(items) => {
+            for it in items { c.check_expr(it, line, col)? }
+        },
+        .RecordLit(entries) => {
+            for ent in entries {
+                match ent {
+                    .Field { value, .. } => c.check_expr(value, line, col)?,
+                    .Spread(e) => c.check_expr(e, line, col)?,
+                }
+            }
+        },
+        .Unary { operand, .. } => c.check_expr(operand.get(), line, col)?,
+        .Binary { left, right, .. } => {
+            c.check_expr(left.get(), line, col)?
+            c.check_expr(right.get(), line, col)?
+        },
+        .Call { args, .. } => {
+            for a in args {
+                match a {
+                    .Positional(e) => c.check_expr(e, line, col)?,
+                    .Named { value, .. } => c.check_expr(value, line, col)?,
+                }
+            }
+        },
+        .MethodCall { target, args, .. } => {
+            c.check_expr(target.get(), line, col)?
+            for a in args {
+                match a {
+                    .Positional(e) => c.check_expr(e, line, col)?,
+                    .Named { value, .. } => c.check_expr(value, line, col)?,
+                }
+            }
+        },
+        .Command { args, redirects, .. } => {
+            for a in args {
+                match a {
+                    .Positional(e) => c.check_expr(e, line, col)?,
+                    .LongOpt { value, .. } => {
+                        if value is .Some(e) { c.check_expr(e, line, col)? }
+                    },
+                    .ShortFlag { value, .. } => {
+                        if value is .Some(e) { c.check_expr(e, line, col)? }
+                    },
+                }
+            }
+            for r in redirects {
+                if r.target is .Some(e) { c.check_expr(e, line, col)? }
+            }
+        },
+        .Pipeline(stages) => {
+            for st in stages { c.check_expr(st, line, col)? }
+        },
+        .Chain { left, right, .. } => {
+            c.check_expr(left.get(), line, col)?
+            c.check_expr(right.get(), line, col)?
+        },
+        .TryResult(body) => {
+            c.push_scope()
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+        },
+        .BlockExpr(body) => {
+            c.push_scope()
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+        },
+        .ClosureExpr { params, body } => {
+            c.push_scope()
+            for pn in params {
+                c.define_var(pn.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            }
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+        },
+        .Ternary { cond, then_expr, else_expr } => {
+            c.check_expr(cond.get(), line, col)?
+            c.check_expr(then_expr.get(), line, col)?
+            c.check_expr(else_expr.get(), line, col)?
+        },
+        .MatchExpr { subject, arms } => {
+            c.check_expr(subject.get(), line, col)?
+            for arm in arms {
+                for pat in arm.patterns {
+                    c.check_expr(pat, line, col)?
+                }
+                c.check_expr(arm.body, line, col)?
+            }
+        },
+        _ => (),
+    }
+}
