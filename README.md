@@ -19,7 +19,7 @@ fn greet(
   @alias("u")
   loud: bool = false
 ) string {
-  loud ? "HELLO $name!" : "$GREETING $name"
+  $loud ? "HELLO $name!" : "$GREETING $name"
 }
 
 greet --name "vael" -u

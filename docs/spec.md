@@ -199,10 +199,10 @@ fn my-func(
   @alias("b")
   beta: bool = false
 ) any {
-  if (beta) {
+  if ($beta) {
     echo "beta enabled: $alpha"
   }
-  alpha
+  $alpha
 }
 
 // Horizontal style also works cleanly:
@@ -249,13 +249,13 @@ fn filter(
   ...
 }
 
-// Explicit [in] -> binds stdin to `input`, not `pattern`
+// Explicit @in -> binds stdin to `input`, not `pattern`
 cat log.txt | filter -p "ERROR"
 
-// No [in], non-record -> binds to first parameter (alpha)
+// No @in, non-record -> binds to first parameter (alpha)
 echo "hello" | my-func -b
 
-// No [in], record -> binds matching parameter names (alpha, beta)
+// No @in, record -> binds matching parameter names (alpha, beta)
 { alpha: "hello", beta: true } | my-func
 ```
 
@@ -267,9 +267,9 @@ echo "hello" | my-func -b
 Only `if`, `else if`, and `else` are valid (`elif`/`elseif` are rejected):
 
 ```vsh
-if (mode == "fast") {
+if ($mode == "fast") {
   echo "fast"
-} else if (mode == "safe") {
+} else if ($mode == "safe") {
   echo "safe"
 } else {
   echo "other"
@@ -304,7 +304,7 @@ for n in 0..10 {
 }
 
 while ($count < 5) {
-  count = count + 1
+  $count = $count + 1
 }
 ```
 Supports `break` and `continue`.
