@@ -183,6 +183,21 @@ priv fn Parser.try_parse_ident_assign(mut p: Parser) -> Option<Stmt> fails { Vsh
     let saved = p.pos
     let name = p.advance()
     let nx = p.peek()
+    if name.text == "globals" && nx.kind == .Dot && p.peek_at(1u64).kind == .Ident {
+        let aop_tok = p.peek_at(2u64)
+        if aop_tok.kind == .Eq || aop_tok.kind == .PlusEq || aop_tok.kind == .MinusEq {
+            let _ = p.advance() // .
+            let field = p.advance()
+            let op_tok = p.advance()
+            let op = match op_tok.kind {
+                .Eq => AssignOp.Set,
+                .PlusEq => AssignOp.AddAssign,
+                _ => AssignOp.SubAssign,
+            }
+            let val = p.parse_statement_expr()?
+            return .Some(Stmt.Assign { target: .GlobalField(field.text), op: op, value: val, line: name.line, col: name.col })
+        }
+    }
     if name.text == "host" && nx.kind == .Dot && p.peek_at(1u64).kind == .Ident && p.peek_at(2u64).kind == .Eq {
         let _ = p.advance() // .
         let field = p.advance()
@@ -362,6 +377,9 @@ priv fn Parser.parse_typedef(mut p: Parser) -> Stmt fails { VshError } {
 priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
     let kw = p.advance()
     let name = p.expect(.Ident, "expected function name")?
+    if name.text == "builtin" {
+        fail .ParseError { line: name.line, col: name.col, message: "'builtin' is reserved and cannot be replaced by a function" }
+    }
     let _ = p.expect(.LParen, "expected '(' after function name")?
     let params: Vec<FnParam> = []
     p.skip_newlines()
@@ -650,6 +668,14 @@ priv fn Parser.parse_command_or_expr(mut p: Parser) -> Expr fails { VshError } {
         }
     }
 
+    // Check for `builtin:<name>` command or call
+    if p.peek().kind == .Ident && p.peek().text == "builtin" && p.peek_at(1u64).kind == .Colon && p.peek_at(2u64).kind == .Ident {
+        if p.peek_at(3u64).kind == .LParen && !p.peek_at(3u64).preceded_by_space {
+            return p.parse_expr()?
+        }
+        return p.parse_command()?
+    }
+
     // Check for command invocation starting with an identifier (not followed by '(' without space,
     // and not followed by binary/expression operators like '.', '[', '+', '-', '*', '/', '==', etc.)
     if p.peek().kind == .Ident {
@@ -691,7 +717,13 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
         env_overrides.push((k, v))
     }
 
-    let cmd_name = if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Ident && !p.peek_at(1u64).preceded_by_space {
+    let builtin_only = false
+    let cmd_name = if p.peek().kind == .Ident && p.peek().text == "builtin" && p.peek_at(1u64).kind == .Colon && p.peek_at(2u64).kind == .Ident {
+        let _ = p.advance() // builtin
+        let _ = p.advance() // :
+        builtin_only = true
+        p.advance().text
+    } else if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Ident && !p.peek_at(1u64).preceded_by_space {
         let _ = p.advance() // -
         let id = p.advance()
         "-${id.text}"
@@ -767,6 +799,7 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
         name: cmd_name,
         args: args,
         redirects: redirects,
+        builtin_only: builtin_only,
     }
 }
 
@@ -1145,9 +1178,18 @@ priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { VshError } {
         },
         .Ident => {
             let name = p.advance()
+            if name.text == "builtin" && p.peek().kind == .Colon && p.peek_at(1u64).kind == .Ident {
+                let _ = p.advance() // :
+                let bname = p.advance()
+                if p.peek().kind == .LParen && !p.peek().preceded_by_space {
+                    let args = p.parse_call_args()?
+                    return Expr.Call { name: bname.text, args: args, builtin_only: true }
+                }
+                return Expr.Command { env_overrides: [], name: bname.text, args: [], redirects: [], builtin_only: true }
+            }
             if p.peek().kind == .LParen && !p.peek().preceded_by_space {
                 let args = p.parse_call_args()?
-                return Expr.Call { name: name.text, args: args }
+                return Expr.Call { name: name.text, args: args, builtin_only: false }
             }
             Expr.Ident(name.text)
         },

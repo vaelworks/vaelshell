@@ -364,3 +364,69 @@ println "$isf|$isd"
         assert aout.stdout == "true|true\n"
     }
 }
+
+test "globals object read-only args/host and builtin: namespace" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        let opts = RunOptions {
+            runtime_types: true,
+            posix_fallbacks: true,
+            cwd: "/work",
+            script_args: ["x1", "x2"],
+        }
+        let out = eval_source(r#"
+$globals.counter = 10
+fn bump() {
+  $globals.counter += 5
+}
+bump
+fn cd(dir: string) string {
+  "shadowed:$dir"
+}
+let s1 = cd "sub"
+builtin:cd sub
+let p1 = builtin:pwd()
+println "$globals.counter|$(globals.args[0])|$globals.host.version.SEMVER|$s1|$p1"
+"#, opts)?
+        assert out.stdout == "15|x1|0.1.0|shadowed:sub|/work/sub\n"
+
+        // Overwriting globals.args or globals.host is rejected
+        let bad_args = try {
+            check_source("$$globals.args = []\n")?
+            false
+        } catch {
+            VshError.CheckError { .. } => true,
+            _ => false,
+        }
+        assert bad_args
+
+        let bad_host = try {
+            check_source("$$globals.host = {}\n")?
+            false
+        } catch {
+            VshError.CheckError { .. } => true,
+            _ => false,
+        }
+        assert bad_host
+
+        // Replacing `builtin` with a function is rejected
+        let bad_builtin_fn = try {
+            check_source("fn builtin() { println 1 }\n")?
+            false
+        } catch {
+            VshError.ParseError { .. } => true,
+            _ => false,
+        }
+        assert bad_builtin_fn
+
+        // Unknown builtin:foo fails and does not fall through to PATH
+        let bad_builtin_call = try {
+            let _ = eval_source("builtin:does-not-exist\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert bad_builtin_call
+    }
+}

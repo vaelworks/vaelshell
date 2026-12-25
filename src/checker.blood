@@ -21,6 +21,8 @@ pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
     }
     c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
     c.define_var("host", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    c.define_var("globals", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    c.define_var("builtin", VarInfo { kind: .Const, assigned: true, type_hint: .None })
     // Pre-register top-level functions so mutual calls are known
     for s in stmts {
         match s {
@@ -87,8 +89,8 @@ priv fn Checker.mark_assigned(mut c: Checker, name: str, line: u64, col: u64) fa
 priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
     match stmt {
         .VarDecl { kind, name, type_hint, init, line, col } => {
-            if name == "env" {
-                fail .CheckError { line: line, col: col, message: "'env' is a reserved global and cannot be declared" }
+            if name == "env" || name == "builtin" || name == "globals" || name == "host" {
+                fail .CheckError { line: line, col: col, message: "'${name}' is a reserved global and cannot be declared" }
             }
             if kind == .Const && init.is_none() {
                 fail .CheckError { line: line, col: col, message: "const '${name}' must have an initializer" }
@@ -122,6 +124,11 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
                 },
                 .EnvField(_) => (),
                 .HostField(_) => (),
+                .GlobalField(gf) => {
+                    if gf == "args" || gf == "host" {
+                        fail .CheckError { line: line, col: col, message: "globals.${gf} is read-only and cannot be overwritten" }
+                    }
+                },
             }
         },
         .ExportStmt { name, value, line, col } => {

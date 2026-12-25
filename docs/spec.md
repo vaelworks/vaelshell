@@ -151,14 +151,16 @@ let first = $payload.users.0.email
 ### Variable References (`$`)
 Inside commands and double-quoted strings, variables use `$` (`$x`, `${x}`, `${env.HOME}`, `${r2.name}`) so barewords stay command names, flags, and paths.
 
-### Reserved Globals (`env`, `host`, `args`)
+### Reserved Globals (`env`, `host`, `globals`, `args`, `builtin`)
 - **`env`**: Process environment map (`env.MYVAR`, `$env.MYVAR`).
 - **`host`** (`const` global record, cannot be overwritten):
   - `$host.OS`, `$host.ARCH`, `$host.OS_FAMILY`, `$host.EXE_SUFFIX`, `$host.PATH_SEP`
   - `$host.NAME` — hostname / computer name
   - `$host.version.SEMVER`, `$host.version.MAJOR`, `$host.version.MINOR`, `$host.version.PATCH`
   - `$host.prompt` — prompt format string (configurable via `$host.prompt = "$>"`)
-- **`args`**: Top-level script CLI arguments (`$args`), and inside functions the raw arguments passed to that call.
+- **`globals`**: Shared global record (`$globals.key = value` / `$globals.key`) readable and writable across functions and scopes. `$globals.args` and `$globals.host` are read-only and cannot be overwritten.
+- **`args`**: Top-level script CLI arguments (same as `$globals.args`), and inside functions the raw arguments passed to that call.
+- **`builtin:<name>`**: Reserved builtin namespace (`builtin:cd /tmp`, `builtin:cd("/tmp")`, `builtin:pwd`). Bypasses aliases, user functions, and `PATH` tools. Declaring a function or variable named `builtin` is an error, and any `PATH` executable named `builtin` is ignored.
 - **Auto-fallback:** Referencing `$MYVAR` (or `MYVAR`) resolves local `var`/`let`/`const` bindings first; if no local binding exists, it automatically falls back to the process environment (`env`), returning `string` or `undefined`. By convention, use `lowercase` for local variables and `UPPERCASE` for environment variables.
 - **Explicit `env` global:** `env` remains a reserved, non-overwritable global (`env.MYVAR`, `$env.MYVAR`) for explicit access or when a local variable shadows an environment variable.
 - **`export` (string-only):** `export MYVAR = "test"` or `export MYVAR := "test"` sets an environment variable. Only `string` values are allowed; exporting a non-string is a type error.

@@ -63,6 +63,8 @@ pub struct Evaluator {
     priv next_hook_id: i64,
     priv typedefs: Map<str, Vec<(str, TypeHint)>>,
     priv env_vars: Map<str, str>,
+    priv globals_map: Map<str, Value>,
+    priv script_args_val: Value,
     priv host_prompt: str,
     priv host_name: str,
     priv dir_stack: Vec<str>,
@@ -137,6 +139,11 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
     let hname = env_map.lookup("HOSTNAME")
         ?? env_map.lookup("COMPUTERNAME")
         ?? (std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "localhost", std.Malformed { .. } => "localhost" }).trim()
+    let sargs: Vec<Value> = []
+    for a in opts.script_args {
+        sargs.push(Value.Str(a.clone()))
+    }
+    let sargs_val = Value.List(sargs)
     let ev = Evaluator {
         scopes: [Map.new()],
         funcs: Map.new(),
@@ -146,6 +153,8 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         next_hook_id: 1i64,
         typedefs: Map.new(),
         env_vars: env_map,
+        globals_map: Map.new(),
+        script_args_val: sargs_val.clone(),
         host_prompt: "vsh> ",
         host_name: hname.clone(),
         dir_stack: [],
@@ -158,13 +167,10 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         posix_fallbacks: opts.posix_fallbacks,
     }
 
-    // Bind reserved globals: const $host and top-level $args
+    // Bind reserved globals: const $host, const $globals, and top-level $args
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
-    let sargs: Vec<Value> = []
-    for a in opts.script_args {
-        sargs.push(Value.Str(a.clone()))
-    }
-    ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: Value.List(sargs), assigned: true })
+    ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
+    ev.sync_globals_slot()
 
     let final_val = Value.Void
     let exit_code = 0i32
@@ -201,6 +207,15 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         stdout: out_s,
         stderr: err_s,
     }
+}
+
+priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
+    let m = ev.globals_map.clone()
+    m.insert("args", ev.script_args_val.clone())
+    m.insert("host", build_host_record(ev.host_name, ev.host_prompt))
+    let root_m = ev.scopes[0u64].clone()
+    root_m.insert("globals", Slot { kind: .Const, type_hint: .None, value: Value.Record(m), assigned: true })
+    ev.scopes[0u64] = root_m
 }
 
 priv fn Evaluator.push_scope(mut ev: Evaluator) {
@@ -392,9 +407,28 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                         let root_m = ev.scopes[0u64].clone()
                         root_m.insert("host", Slot { kind: .Const, type_hint: .None, value: updated_host, assigned: true })
                         ev.scopes[0u64] = root_m
+                        ev.sync_globals_slot()
                     } else {
                         fail .RuntimeError { code: 1i64, message: "host.${key} is read-only", trace: [] }
                     }
+                },
+                .GlobalField(key) => {
+                    if key == "args" || key == "host" {
+                        fail .RuntimeError { code: 1i64, message: "globals.${key} is read-only and cannot be overwritten", trace: [] }
+                    }
+                    let next_v = match op {
+                        .Set => val,
+                        .AddAssign => {
+                            let cur = ev.globals_map.lookup(key) ?? Value.Undefined
+                            apply_add_assign(cur, val)?
+                        },
+                        .SubAssign => {
+                            let cur = ev.globals_map.lookup(key) ?? Value.Undefined
+                            apply_sub_assign(cur, val)?
+                        },
+                    }
+                    ev.globals_map.insert(key.clone(), next_v)
+                    ev.sync_globals_slot()
                 },
             }
             .Normal(Value.Void)
@@ -734,8 +768,8 @@ priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Valu
             let rv = ev.eval_expr(right.get(), .None)?
             eval_binary_op(op, lv, rv)?
         },
-        .Call { name, args } => {
-            ev.eval_fn_call_expr(name, args, piped_in)?
+        .Call { name, args, builtin_only } => {
+            ev.eval_fn_call_expr(name, args, piped_in, builtin_only)?
         },
         .MethodCall { target, method, args } => {
             // Builtin format namespaces: json.parse / json.stringify / yaml.* / toml.*
@@ -750,8 +784,8 @@ priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Valu
             let recv = ev.eval_expr(target.get(), .None)?
             ev.eval_method_call(recv, method, args)?
         },
-        .Command { env_overrides, name, args, redirects } => {
-            ev.eval_command(env_overrides, name, args, redirects, piped_in)?
+        .Command { env_overrides, name, args, redirects, builtin_only } => {
+            ev.eval_command(env_overrides, name, args, redirects, piped_in, builtin_only)?
         },
         .Pipeline(stages) => {
             let cur_in = piped_in.clone()
@@ -1373,7 +1407,10 @@ priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, 
 
 // --- Builtin & User Function Calls (Expression Style) ---
 
-priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    if name == "builtin" {
+        fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
+    }
     // Global builtins
     if name == "exit" {
         let code = if !args.is_empty() {
@@ -1748,28 +1785,33 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         return Value.Str(joined)
     }
 
-    // User-defined function
-    if ev.funcs.lookup(name) is .Some(fdef) {
-        let positional: Vec<Value> = []
-        let named: Map<str, Value> = Map.new()
-        let raw_args: Vec<Value> = []
-        for a in args {
-            match a {
-                .Positional(e) => {
-                    let v = ev.eval_expr(e, .None)?
-                    positional.push(v.clone())
-                    raw_args.push(v)
-                },
-                .Named { name: k, value: e } => {
-                    let v = ev.eval_expr(e, .None)?
-                    named.insert(k.clone(), v.clone())
-                    raw_args.push(v)
-                },
+    // User-defined function (skipped when invoked as `builtin:<name>`)
+    if !builtin_only {
+        if ev.funcs.lookup(name) is .Some(fdef) {
+            let positional: Vec<Value> = []
+            let named: Map<str, Value> = Map.new()
+            let raw_args: Vec<Value> = []
+            for a in args {
+                match a {
+                    .Positional(e) => {
+                        let v = ev.eval_expr(e, .None)?
+                        positional.push(v.clone())
+                        raw_args.push(v)
+                    },
+                    .Named { name: k, value: e } => {
+                        let v = ev.eval_expr(e, .None)?
+                        named.insert(k.clone(), v.clone())
+                        raw_args.push(v)
+                    },
+                }
             }
+            return ev.invoke_user_fn(fdef, positional, named, raw_args, piped_in)?
         }
-        return ev.invoke_user_fn(fdef, positional, named, raw_args, piped_in)?
     }
 
+    if builtin_only {
+        fail .RuntimeError { code: 127i64, message: "unknown builtin 'builtin:${name}'", trace: [] }
+    }
     fail .RuntimeError { code: 127i64, message: "undefined function '${name}'", trace: [] }
 }
 
@@ -1906,31 +1948,40 @@ priv fn Evaluator.eval_command(
     args: Vec<CmdArg>,
     redirects: Vec<Redirect>,
     piped_in: Option<Value>,
+    builtin_only: bool,
 ) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     ev.last_code = 0i64
     ev.history_items.push(name.clone())
 
-    // 0. Alias expansion (if command name is an alias)
+    if !builtin_only && name == "builtin" {
+        fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
+    }
+
+    // 0. Alias expansion (skipped when invoked as `builtin:<name>`)
     let eff_name = name.clone()
     let eff_args = args.clone()
-    if ev.aliases.lookup(name) is .Some(target_cmd) {
-        let parts = target_cmd.split(" ")
-        if !parts.is_empty() {
-            eff_name = parts[0].clone()
-            let prefix: Vec<CmdArg> = []
-            for pi in 1..parts.len() {
-                if !parts[pi].is_empty() {
-                    prefix.push(.Positional(Expr.StrLit(parts[pi].clone())))
+    if !builtin_only {
+        if ev.aliases.lookup(name) is .Some(target_cmd) {
+            let parts = target_cmd.split(" ")
+            if !parts.is_empty() {
+                eff_name = parts[0].clone()
+                let prefix: Vec<CmdArg> = []
+                for pi in 1..parts.len() {
+                    if !parts[pi].is_empty() {
+                        prefix.push(.Positional(Expr.StrLit(parts[pi].clone())))
+                    }
                 }
+                for ea in args { prefix.push(ea.clone()) }
+                eff_args = prefix
             }
-            for ea in args { prefix.push(ea.clone()) }
-            eff_args = prefix
         }
     }
 
-    // 1. User-defined function in scope!
-    if ev.funcs.lookup(eff_name) is .Some(fdef) {
-        return ev.dispatch_cmd_to_user_fn(fdef, eff_args, piped_in)?
+    // 1. User-defined function in scope (skipped when invoked as `builtin:<name>`)
+    if !builtin_only {
+        if ev.funcs.lookup(eff_name) is .Some(fdef) {
+            return ev.dispatch_cmd_to_user_fn(fdef, eff_args, piped_in)?
+        }
     }
 
     // 1.5. Rich value/pipeline builtins (preserve Value / ClosureVal args!)
@@ -1963,6 +2014,12 @@ priv fn Evaluator.eval_command(
     // 2. Core language builtins (always in scope)
     if ev.try_core_builtin(eff_name, flat_args, piped_in.clone())? is .Some(bval) {
         return ev.apply_output_redirects(bval, redirects)?
+    }
+
+    // If explicitly invoked as `builtin:<name>`, never fall through to local vars or PATH!
+    if builtin_only {
+        ev.last_code = 127i64
+        fail .RuntimeError { code: 127i64, message: "unknown builtin 'builtin:${eff_name}'", trace: [] }
     }
 
     // 2.5. Bare identifier with no args/redirects/env that matches a local variable (e.g. implicit return `{ let v = 4 + 7; v }`)

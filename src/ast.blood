@@ -74,6 +74,7 @@ pub enum AssignTarget {
     Ident(str),
     EnvField(str),
     HostField(str),
+    GlobalField(str),
     Index { name: str, index: Expr },
 }
 
@@ -201,13 +202,14 @@ pub enum Expr {
     RecordLit(Vec<RecordEntry>),
     Unary { op: str, operand: Box<Expr> },
     Binary { op: str, left: Box<Expr>, right: Box<Expr> },
-    Call { name: str, args: Vec<CallArg> },
+    Call { name: str, args: Vec<CallArg>, builtin_only: bool },
     MethodCall { target: Box<Expr>, method: str, args: Vec<CallArg> },
     Command {
         env_overrides: Vec<(str, str)>,
         name: str,
         args: Vec<CmdArg>,
         redirects: Vec<Redirect>,
+        builtin_only: bool,
     },
     Pipeline(Vec<Expr>),
     Chain { op: str, left: Box<Expr>, right: Box<Expr> },
