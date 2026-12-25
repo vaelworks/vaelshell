@@ -28,7 +28,7 @@ let nums = [1, 5, 12, 20] | where { |n| $n > 10 } | join ","
 var tok: secret = secret("my-token")
 println "$tok"              // *******
 println "$(unprotect $tok)" // my-token
-clearall $tok
+clear-all $tok
 ```
 
 ## Build & test

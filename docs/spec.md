@@ -331,10 +331,11 @@ let ok = $count > 0 ? true : false
 ### Collection Mutations & Builtins
 - **Compound & index assignment:** `$list += val`, `$list += ["one", "two"]`, `$list -= val`, `$str += "more"`, `$list[0] = "value"`, `$map["key"] = "value"`.
 - **Builtins (function, method, and pipeline forms):**
-  - Collections & strings: `length`, `first [N]`, `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` / `indexof` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clearall`, `match`.
-  - Predicates: `isfile`, `isdir`, `isempty`, `isnull`, `isundefined`.
+  - Collections & strings: `length`, `first [N]`, `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
+  - Predicates: `is-file`, `is-dir`, `is-empty`, `is-null`, `is-undefined`.
+  - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Secrets: `secret(...)`, `unprotect($secret)`.
-  - Shell & interactive: `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
+  - Shell & interactive: `alias`, `readline` (mirrors shell readline with history integration), `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
 
 ### `try` / `catch`, `result[T, error]`, `ok`, and `fail`
 - Non-zero command exit codes convert into an `error` record (`{ message, code, trace }`).

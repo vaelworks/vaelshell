@@ -1304,7 +1304,7 @@ priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, 
             other => other.clone(),
         }
     }
-    if method == "clear" || method == "clearall" {
+    if method == "clear" || method == "clear-all" {
         return clear_value(recv)
     }
     if method == "join" {
@@ -1439,7 +1439,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             other => other,
         }
     }
-    if name == "isfile" {
+    if name == "is-file" {
         let p = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
@@ -1448,7 +1448,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         } else { "" }
         return Value.Bool(check_is_file(ev.cwd, p))
     }
-    if name == "isdir" {
+    if name == "is-dir" {
         let p = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
@@ -1457,7 +1457,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         } else { "" }
         return Value.Bool(check_is_dir(ev.cwd, p))
     }
-    if name == "isempty" {
+    if name == "is-empty" {
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -1466,7 +1466,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         } else { Value.Undefined }
         return Value.Bool(check_is_empty(v))
     }
-    if name == "isnull" {
+    if name == "is-null" {
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -1475,7 +1475,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         } else { Value.Undefined }
         return Value.Bool(match v { .Null => true, _ => false })
     }
-    if name == "isundefined" {
+    if name == "is-undefined" {
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -1511,7 +1511,11 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             }
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(p))? } catch { std.sys.IoError { .. } => () }
         }
-        return Value.Str(read_stdin_line())
+        let line = read_stdin_line()
+        if !line.is_empty() {
+            ev.history_items.push(line.clone())
+        }
+        return Value.Str(line)
     }
     if name == "prompt-string" {
         let msg = if !args.is_empty() {
@@ -1570,7 +1574,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Str(ans)
     }
-    if name == "clear" || name == "clearall" {
+    if name == "clear" || name == "clear-all" {
         if !args.is_empty() {
             match args[0].clone() {
                 .Positional(.Ident(vname)) => {
@@ -1589,7 +1593,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Void
     }
-    if name == "type_of" {
+    if name == "type-of" {
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -1598,7 +1602,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         } else { Value.Undefined }
         return Value.Str(Value.type_name(v))
     }
-    if name == "read_file" {
+    if name == "read-file" {
         let p = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
@@ -1617,7 +1621,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         for ln in lines { list.push(Value.Str(ln.clone())) }
         return Value.List(list)
     }
-    if name == "write_file" {
+    if name == "write-file" {
         if args.len() < 2u64 {
             fail .RuntimeError { code: 1i64, message: "write_file requires (path, content)", trace: [] }
         }
@@ -1643,7 +1647,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Void
     }
-    if name == "set_root" {
+    if name == "set-root" {
         if !args.is_empty() {
             let v = match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -2420,17 +2424,16 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "contains"
         || name == "where"
         || name == "index-of"
-        || name == "indexof"
         || name == "split"
         || name == "join"
         || name == "clear"
-        || name == "clearall"
+        || name == "clear-all"
         || name == "unprotect"
-        || name == "isfile"
-        || name == "isdir"
-        || name == "isempty"
-        || name == "isnull"
-        || name == "isundefined"
+        || name == "is-file"
+        || name == "is-dir"
+        || name == "is-empty"
+        || name == "is-null"
+        || name == "is-undefined"
         || name == "alias"
         || name == "history"
     if !is_pipe_builtin {
@@ -2499,35 +2502,35 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
     }
 
-    if name == "isfile" {
+    if name == "is-file" {
         let p = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
         let ok = check_is_file(ev.cwd, p)
         ev.last_code = if ok { 0i64 } else { 1i64 }
         return .Some(Value.Bool(ok))
     }
 
-    if name == "isdir" {
+    if name == "is-dir" {
         let p = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
         let ok = check_is_dir(ev.cwd, p)
         ev.last_code = if ok { 0i64 } else { 1i64 }
         return .Some(Value.Bool(ok))
     }
 
-    if name == "isempty" {
+    if name == "is-empty" {
         let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
         let ok = check_is_empty(target)
         ev.last_code = if ok { 0i64 } else { 1i64 }
         return .Some(Value.Bool(ok))
     }
 
-    if name == "isnull" {
+    if name == "is-null" {
         let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
         let ok = match target { .Null => true, _ => false }
         ev.last_code = if ok { 0i64 } else { 1i64 }
         return .Some(Value.Bool(ok))
     }
 
-    if name == "isundefined" {
+    if name == "is-undefined" {
         let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
         let ok = match target { .Undefined => true, _ => false }
         ev.last_code = if ok { 0i64 } else { 1i64 }
@@ -2547,7 +2550,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(Value.List(out))
     }
 
-    if name == "clear" || name == "clearall" {
+    if name == "clear" || name == "clear-all" {
         if !var_names.is_empty() {
             if var_names[0].clone() is .Some(vn) {
                 let cleared = clear_value(ev.lookup_var(vn))
@@ -2693,7 +2696,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(Value.Bool(found))
     }
 
-    if name == "index-of" || name == "indexof" {
+    if name == "index-of" {
         let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
         let needle = if piped_in.is_some() && !vals.is_empty() {
             vals[0].clone()
