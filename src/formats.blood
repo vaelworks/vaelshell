@@ -66,6 +66,7 @@ priv fn write_json_value(mut w: std.json.Writer, v: Value) {
         .Binary(b) => w.str(std.text.from_utf8_lossy(b)),
         .Secret { .. } => w.str("*******"),
         .ClosureVal { .. } => w.str("<closure>"),
+        .FnRef(n) => w.str("<fn:${n}>"),
         .List(xs) => {
             w.begin_array()
             for x in xs {

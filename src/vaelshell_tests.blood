@@ -327,3 +327,40 @@ println "$p0|$p1|$p2|$p3|$p4"
         assert missing_res.stdout == "true\n"
     }
 }
+
+test "add-cd-hook pre/post path override and rm-cd-hook" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/a")?
+        std.sys.Fs.make_dir_all("/work/redirected")?
+        std.sys.Fs.make_dir_all("/work/b")?
+        let out = eval_source(r#"
+var log := []
+fn on-post(oldp: string, newp: string) {
+  $log += "$oldp->$newp"
+}
+let h_post = add-cd-hook(on-post)
+let h_pre = add-cd-hook({ |oldp, newp| newp == "/work/a" ? "/work/redirected" : null }, pre: true)
+
+cd a
+let after1 = pwd()
+let removed_pre = rm-cd-hook(h_pre)
+let removed_post = rm-cd-hook(h_post)
+cd /work/b
+let after2 = pwd()
+let log_str = $log | join ","
+println "$h_post|$h_pre|$after1|$removed_pre|$removed_post|$after2|$log_str"
+"#, test_opts())?
+        assert out.stdout == "1|2|/work/redirected|true|true|/work/b|/work->/work/redirected\n"
+
+        // Dash-prefixed aliases: -f for is-file, -d for is-dir
+        std.sys.write_text("/work/b/note.txt", "ok")?
+        let aout = eval_source(r#"
+alias("-f", "is-file")
+alias("-d", "is-dir")
+let isf = -f "/work/b/note.txt"
+let isd = -d "/work/b"
+println "$isf|$isd"
+"#, test_opts())?
+        assert aout.stdout == "true|true\n"
+    }
+}

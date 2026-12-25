@@ -640,6 +640,16 @@ priv fn Parser.parse_command_or_expr(mut p: Parser) -> Expr fails { VshError } {
         }
     }
 
+    // Allow dash-prefixed alias commands like `-f "file"`, `-d "dir"`, or `-` (`alias("-", "cd -")`)
+    if p.peek().kind == .Minus {
+        let nx = p.peek_at(1u64)
+        if (nx.kind == .Ident && !nx.preceded_by_space && !is_cmd_terminator(p.peek_at(2u64).kind) && p.peek_at(2u64).preceded_by_space)
+            || is_cmd_terminator(nx.kind)
+        {
+            return p.parse_command()?
+        }
+    }
+
     // Check for command invocation starting with an identifier (not followed by '(' without space,
     // and not followed by binary/expression operators like '.', '[', '+', '-', '*', '/', '==', etc.)
     if p.peek().kind == .Ident {
@@ -648,9 +658,9 @@ priv fn Parser.parse_command_or_expr(mut p: Parser) -> Expr fails { VshError } {
             || nx.kind == .Dot
             || nx.kind == .LBracket
             || nx.kind == .Plus
-            || nx.kind == .Minus && nx.preceded_by_space && p.peek_at(2u64).preceded_by_space
+            || (nx.kind == .Minus && nx.preceded_by_space && p.peek_at(2u64).preceded_by_space)
             || nx.kind == .Star
-            || nx.kind == .Slash
+            || (nx.kind == .Slash && nx.preceded_by_space && p.peek_at(2u64).preceded_by_space)
             || nx.kind == .Percent
             || nx.kind == .EqEq
             || nx.kind == .BangEq
@@ -681,7 +691,13 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
         env_overrides.push((k, v))
     }
 
-    let cmd_tok = p.advance()
+    let cmd_name = if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Ident && !p.peek_at(1u64).preceded_by_space {
+        let _ = p.advance() // -
+        let id = p.advance()
+        "-${id.text}"
+    } else {
+        p.advance().text
+    }
     let args: Vec<CmdArg> = []
     let redirects: Vec<Redirect> = []
 
@@ -748,7 +764,7 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
 
     Expr.Command {
         env_overrides: env_overrides,
-        name: cmd_tok.text,
+        name: cmd_name,
         args: args,
         redirects: redirects,
     }

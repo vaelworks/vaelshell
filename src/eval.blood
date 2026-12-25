@@ -40,6 +40,12 @@ priv struct FnDef {
     body: Vec<Stmt>,
 }
 
+priv struct CdHook {
+    id: i64,
+    callback: Value,
+    pre: bool,
+}
+
 priv enum Flow {
     Normal(Value),
     Returning(Value),
@@ -53,6 +59,8 @@ pub struct Evaluator {
     priv funcs: Map<str, FnDef>,
     priv aliases: Map<str, str>,
     priv history_items: Vec<str>,
+    priv cd_hooks: Vec<CdHook>,
+    priv next_hook_id: i64,
     priv typedefs: Map<str, Vec<(str, TypeHint)>>,
     priv env_vars: Map<str, str>,
     priv host_prompt: str,
@@ -134,6 +142,8 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         funcs: Map.new(),
         aliases: Map.new(),
         history_items: [],
+        cd_hooks: [],
+        next_hook_id: 1i64,
         typedefs: Map.new(),
         env_vars: env_map,
         host_prompt: "vsh> ",
@@ -223,6 +233,9 @@ priv fn Evaluator.lookup_var(ev: Evaluator, name: str) -> Value {
     }
     if ev.env_vars.lookup(name) is .Some(ev_val) {
         return Value.Str(ev_val)
+    }
+    if ev.funcs.contains(name) {
+        return Value.FnRef(name.clone())
     }
     Value.Undefined
 }
@@ -1403,6 +1416,44 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
     if name == "popd" {
         return ev.do_popd()?
     }
+    if name == "add-cd-hook" {
+        if args.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "add-cd-hook requires a function or closure argument", trace: [] }
+        }
+        let cb = Value.Undefined
+        let pre = false
+        let pos_seen = 0u64
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if pos_seen == 0u64 { cb = v }
+                    else if pos_seen == 1u64 { pre = Value.is_truthy(v) }
+                    pos_seen += 1u64
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "pre" { pre = Value.is_truthy(v) }
+                    else { cb = v }
+                },
+            }
+        }
+        return Value.Long(ev.register_cd_hook(cb, pre)?)
+    }
+    if name == "rm-cd-hook" {
+        if args.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "rm-cd-hook requires a numeric handle", trace: [] }
+        }
+        let hv = match args[0].clone() {
+            .Positional(e) => ev.eval_expr(e, .None)?,
+            .Named { value, .. } => ev.eval_expr(value, .None)?,
+        }
+        let handle = match hv {
+            .Long(n) => n,
+            _ => fail .RuntimeError { code: 1i64, message: "rm-cd-hook handle must be a long", trace: [] },
+        }
+        return Value.Bool(ev.remove_cd_hook(handle))
+    }
     if name == "ok" {
         let v = if !args.is_empty() {
             match args[0].clone() {
@@ -2305,7 +2356,7 @@ priv fn resolve_path(cwd: str, path: str) -> str {
     std.path.normalize(std.path.join(cwd, path))
 }
 
-priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs } fails { VshError } {
+priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let dest = if target.is_empty() {
         ev.env_vars.lookup("HOME") ?? "."
     } else if target == "-" {
@@ -2314,41 +2365,111 @@ priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys
         target.clone()
     }
     let resolved = resolve_path(ev.cwd, dest)
-    if !check_is_dir(ev.cwd, resolved) {
-        ev.last_code = 1i64
-        fail .RuntimeError { code: 1i64, message: "cd: no such directory '${resolved}'", trace: [] }
-    }
-    let old = ev.cwd.clone()
-    ev.env_vars.insert("OLDPWD", old)
-    ev.cwd = resolved.clone()
-    ev.env_vars.insert("PWD", resolved)
-    Value.Str(ev.cwd.clone())
+    ev.change_dir_with_hooks(resolved, "cd", false)?
 }
 
-priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs } fails { VshError } {
+priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let resolved = resolve_path(ev.cwd, target)
-    if !check_is_dir(ev.cwd, resolved) {
-        ev.last_code = 1i64
-        fail .RuntimeError { code: 1i64, message: "pushd: no such directory '${resolved}'", trace: [] }
-    }
-    let old = ev.cwd.clone()
-    ev.dir_stack.push(old.clone())
-    ev.env_vars.insert("OLDPWD", old)
-    ev.cwd = resolved.clone()
-    ev.env_vars.insert("PWD", resolved)
-    Value.Str(ev.cwd.clone())
+    ev.change_dir_with_hooks(resolved, "pushd", true)?
 }
 
-priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value fails { VshError } {
+priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     if ev.dir_stack.is_empty() {
         ev.last_code = 1i64
         fail .RuntimeError { code: 1i64, message: "popd: directory stack empty", trace: [] }
     }
-    let old = ev.cwd.clone()
     let prev = ev.dir_stack.pop() catch { NotFound { .. } => "." }
-    ev.env_vars.insert("OLDPWD", old)
-    ev.cwd = prev.clone()
-    ev.env_vars.insert("PWD", prev)
+    ev.change_dir_with_hooks(prev, "popd", false)?
+}
+
+priv fn Evaluator.register_cd_hook(mut ev: Evaluator, cb: Value, pre: bool) -> i64 fails { VshError } {
+    match cb {
+        .ClosureVal { .. } => (),
+        .FnRef(_) => (),
+        _ => fail .RuntimeError { code: 1i64, message: "add-cd-hook requires a function or closure, got ${Value.type_name(cb)}", trace: [] },
+    }
+    let id = ev.next_hook_id
+    ev.next_hook_id += 1i64
+    ev.cd_hooks.push(CdHook { id: id, callback: cb.clone(), pre: pre })
+    id
+}
+
+priv fn Evaluator.remove_cd_hook(mut ev: Evaluator, handle: i64) -> bool {
+    let kept: Vec<CdHook> = []
+    let removed = false
+    for h in ev.cd_hooks {
+        if h.id == handle {
+            removed = true
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    ev.cd_hooks = kept
+    removed
+}
+
+priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    match cb {
+        .ClosureVal { params, body } => ev.invoke_closure(params, body, call_vals)?,
+        .FnRef(fname) => {
+            if ev.funcs.lookup(fname) is .Some(fdef) {
+                ev.invoke_user_fn(fdef, call_vals.clone(), Map.new(), call_vals, .None)?
+            } else {
+                fail .RuntimeError { code: 127i64, message: "undefined function '${fname}'", trace: [] }
+            }
+        },
+        _ => fail .RuntimeError { code: 1i64, message: "expected callable function or closure", trace: [] },
+    }
+}
+
+priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let old = ev.cwd.clone()
+    let target = initial_target.clone()
+
+    // 1. Run pre-cd hooks in registration order; a returned string overrides the destination path
+    let hooks_snap = ev.cd_hooks.clone()
+    for h in hooks_snap {
+        if h.pre {
+            let ret = ev.invoke_callback(h.callback.clone(), [Value.Str(old.clone()), Value.Str(target.clone())])?
+            match ret {
+                .Void => (),
+                .Null => (),
+                .Str(override_path) => {
+                    if !override_path.is_empty() {
+                        target = resolve_path(old, override_path)
+                    }
+                },
+                other => fail .RuntimeError { code: 1i64, message: "cd hook must return void, null, or string, got ${Value.type_name(other)}", trace: [] },
+            }
+        }
+    }
+
+    if !check_is_dir(old, target) {
+        ev.last_code = 1i64
+        fail .RuntimeError { code: 1i64, message: "${cmd_name}: no such directory '${target}'", trace: [] }
+    }
+
+    if push_old {
+        ev.dir_stack.push(old.clone())
+    }
+    ev.env_vars.insert("OLDPWD", old.clone())
+    ev.cwd = target.clone()
+    ev.env_vars.insert("PWD", target.clone())
+
+    // 2. Run post-cd hooks in registration order
+    let post_snap = ev.cd_hooks.clone()
+    for h in post_snap {
+        if !h.pre {
+            let ret = ev.invoke_callback(h.callback.clone(), [Value.Str(old.clone()), Value.Str(target.clone())])?
+            match ret {
+                .Void => (),
+                .Null => (),
+                .Str(_) => (),
+                other => fail .RuntimeError { code: 1i64, message: "cd hook must return void, null, or string, got ${Value.type_name(other)}", trace: [] },
+            }
+        }
+    }
+
     Value.Str(ev.cwd.clone())
 }
 
@@ -2504,17 +2625,23 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "is-undefined"
         || name == "alias"
         || name == "history"
+        || name == "add-cd-hook"
+        || name == "rm-cd-hook"
     if !is_pipe_builtin {
         return .None
     }
 
     let insensitive = false
+    let pre_flag = false
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
     for a in args {
         match a {
-            .LongOpt { name: oname, .. } => {
+            .LongOpt { name: oname, value } => {
                 if oname == "insensitive" { insensitive = true }
+                if oname == "pre" {
+                    pre_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
             },
             .ShortFlag { flag, .. } => {
                 if flag == "i" { insensitive = true }
@@ -2616,6 +2743,26 @@ priv fn Evaluator.try_value_pipeline_builtin(
         let out: Vec<Value> = []
         for h in ev.history_items { out.push(Value.Str(h.clone())) }
         return .Some(Value.List(out))
+    }
+
+    if name == "add-cd-hook" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "add-cd-hook requires a function or closure argument", trace: [] }
+        }
+        let pre = pre_flag || (vals.len() >= 2u64 && Value.is_truthy(vals[1].clone()))
+        let id = ev.register_cd_hook(vals[0].clone(), pre)?
+        return .Some(Value.Long(id))
+    }
+
+    if name == "rm-cd-hook" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "rm-cd-hook requires a numeric handle", trace: [] }
+        }
+        let handle = match vals[0].clone() {
+            .Long(n) => n,
+            _ => fail .RuntimeError { code: 1i64, message: "rm-cd-hook handle must be a long", trace: [] },
+        }
+        return .Some(Value.Bool(ev.remove_cd_hook(handle)))
     }
 
     if name == "clear" || name == "clear-all" {
