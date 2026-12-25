@@ -1378,6 +1378,31 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         } else { 0i64 }
         fail .ExitSignal { code: code.to_i32() }
     }
+    if name == "pwd" || name == "cwd" {
+        return Value.Str(ev.cwd.clone())
+    }
+    if name == "cd" {
+        let target = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else { "" }
+        return ev.do_cd(target)?
+    }
+    if name == "pushd" {
+        if args.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "pushd requires a directory path", trace: [] }
+        }
+        let target = match args[0].clone() {
+            .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+            .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+        }
+        return ev.do_pushd(target)?
+    }
+    if name == "popd" {
+        return ev.do_popd()?
+    }
     if name == "ok" {
         let v = if !args.is_empty() {
             match args[0].clone() {
@@ -2137,32 +2162,28 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
         return .Some(Value.Str(ev.cwd.clone()))
     }
     if name == "cd" {
-        let target = if !args.is_empty() { args[0].clone() } else { ev.env_vars.lookup("HOME") ?? "." }
-        let resolved = resolve_path(ev.cwd, target)
-        ev.cwd = resolved.clone()
-        ev.env_vars.insert("PWD", resolved)
-        return .Some(Value.Void)
+        let target = if !args.is_empty() { args[0].clone() } else { "" }
+        let res = ev.do_cd(target)?
+        if target == "-" {
+            ev.stdout_buf.push_str("${ev.cwd}\n")
+        }
+        return .Some(res)
     }
     if name == "pushd" {
         if args.is_empty() {
             ev.last_code = 1i64
             return .Some(Value.Bool(false))
         }
-        ev.dir_stack.push(ev.cwd.clone())
-        let resolved = resolve_path(ev.cwd, args[0].clone())
-        ev.cwd = resolved.clone()
-        ev.env_vars.insert("PWD", resolved)
-        return .Some(Value.Str(ev.cwd.clone()))
+        let res = ev.do_pushd(args[0].clone())?
+        return .Some(res)
     }
     if name == "popd" {
         if ev.dir_stack.is_empty() {
             ev.last_code = 1i64
             return .Some(Value.Bool(false))
         }
-        let prev = ev.dir_stack.pop() catch { NotFound { .. } => "." }
-        ev.cwd = prev.clone()
-        ev.env_vars.insert("PWD", prev)
-        return .Some(Value.Str(ev.cwd.clone()))
+        let res = ev.do_popd()?
+        return .Some(res)
     }
     if name == "dotenv" {
         let file = if !args.is_empty() { args[0].clone() } else { ".env" }
@@ -2279,9 +2300,56 @@ priv fn eval_test_builtin(cwd: str, args: Vec<str>) -> bool needs { std.sys.Fs }
 
 priv fn resolve_path(cwd: str, path: str) -> str {
     if path.starts_with("/") || cwd.is_empty() || cwd == "." {
-        return path.clone()
+        return std.path.normalize(path.clone())
     }
-    std.path.join(cwd, path)
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs } fails { VshError } {
+    let dest = if target.is_empty() {
+        ev.env_vars.lookup("HOME") ?? "."
+    } else if target == "-" {
+        ev.env_vars.lookup("OLDPWD") ?? fail .RuntimeError { code: 1i64, message: "cd: OLDPWD not set", trace: [] }
+    } else {
+        target.clone()
+    }
+    let resolved = resolve_path(ev.cwd, dest)
+    if !check_is_dir(ev.cwd, resolved) {
+        ev.last_code = 1i64
+        fail .RuntimeError { code: 1i64, message: "cd: no such directory '${resolved}'", trace: [] }
+    }
+    let old = ev.cwd.clone()
+    ev.env_vars.insert("OLDPWD", old)
+    ev.cwd = resolved.clone()
+    ev.env_vars.insert("PWD", resolved)
+    Value.Str(ev.cwd.clone())
+}
+
+priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs } fails { VshError } {
+    let resolved = resolve_path(ev.cwd, target)
+    if !check_is_dir(ev.cwd, resolved) {
+        ev.last_code = 1i64
+        fail .RuntimeError { code: 1i64, message: "pushd: no such directory '${resolved}'", trace: [] }
+    }
+    let old = ev.cwd.clone()
+    ev.dir_stack.push(old.clone())
+    ev.env_vars.insert("OLDPWD", old)
+    ev.cwd = resolved.clone()
+    ev.env_vars.insert("PWD", resolved)
+    Value.Str(ev.cwd.clone())
+}
+
+priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value fails { VshError } {
+    if ev.dir_stack.is_empty() {
+        ev.last_code = 1i64
+        fail .RuntimeError { code: 1i64, message: "popd: directory stack empty", trace: [] }
+    }
+    let old = ev.cwd.clone()
+    let prev = ev.dir_stack.pop() catch { NotFound { .. } => "." }
+    ev.env_vars.insert("OLDPWD", old)
+    ev.cwd = prev.clone()
+    ev.env_vars.insert("PWD", prev)
+    Value.Str(ev.cwd.clone())
 }
 
 // --- Collection, String, Closure & Secret Helpers ---
