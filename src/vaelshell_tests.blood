@@ -315,16 +315,16 @@ test "cd pwd cwd pushd and popd directory navigation" {
         let out = eval_source(r#"
 let p0 = pwd()
 cd a/b
-let p1 = cwd()
+let p1 = "$PWD:$CWD"
 cd -
 let p2 = pwd()
 pushd c
-let p3 = cwd()
+let p3 = "$CWD"
 popd
-let p4 = pwd()
+let p4 = "$PWD"
 println "$p0|$p1|$p2|$p3|$p4"
 "#, test_opts())?
-        assert out.stdout == "/work\n/work|/work/a/b|/work|/work/c|/work\n"
+        assert out.stdout == "/work\n/work|/work/a/b:/work/a/b|/work|/work/c|/work\n"
 
         let missing_res = eval_source("res := try { cd does-not-exist }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert missing_res.stdout == "true\n"

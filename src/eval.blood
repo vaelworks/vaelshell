@@ -136,6 +136,8 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
     } else {
         env_map.lookup("PWD") ?? "."
     }
+    env_map.insert("PWD", initial_cwd.clone())
+    env_map.insert("CWD", initial_cwd.clone())
     let hname = env_map.lookup("HOSTNAME")
         ?? env_map.lookup("COMPUTERNAME")
         ?? (std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "localhost", std.Malformed { .. } => "localhost" }).trim()
@@ -2640,6 +2642,7 @@ priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, 
     ev.env_vars.insert("OLDPWD", old.clone())
     ev.cwd = target.clone()
     ev.env_vars.insert("PWD", target.clone())
+    ev.env_vars.insert("CWD", target.clone())
 
     // 2. Run post-cd hooks in registration order
     let post_snap = ev.cd_hooks.clone()
