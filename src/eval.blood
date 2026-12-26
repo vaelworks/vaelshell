@@ -1612,6 +1612,26 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Str(eval_emit_format(fmt, val, indent)?)
     }
+    if name == "format-table" {
+        let target_opt: Option<Value> = piped_in.clone()
+        let col_map: Vec<(str, str)> = []
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() { target_opt = .Some(v) }
+                    else { col_map = value_to_column_map(v) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "columns" { col_map = value_to_column_map(v) }
+                    else if target_opt.is_none() { target_opt = .Some(v) }
+                },
+            }
+        }
+        let target = target_opt ?? Value.List([])
+        return Value.Str(format_table_value(target, col_map))
+    }
     if name == "append" || name == "prepend" {
         let target_opt: Option<Value> = piped_in.clone()
         let item_opt: Option<Value> = .None
@@ -2866,6 +2886,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "write-file"
         || name == "append"
         || name == "prepend"
+        || name == "format-table"
     if !is_pipe_builtin {
         return .None
     }
@@ -2874,6 +2895,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let pre_flag = false
     let no_headers_flag = false
     let columns_opt: Vec<str> = []
+    let columns_map_opt: Vec<(str, str)> = []
     let delim_opt: Option<u8> = .None
     let encoding_opt = "utf-8"
     let indent_opt = 0u64
@@ -2909,7 +2931,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
                             ev.eval_expr(ne, .None)?
                         } else { Value.List([]) }
                     } else { Value.List([]) }
-                    columns_opt = value_to_columns(cv)
+                    columns_opt = value_to_columns(cv.clone())
+                    columns_map_opt = value_to_column_map(cv)
                 }
                 if oname == "delimiter" {
                     let dv = if value is .Some(ve) {
@@ -3046,6 +3069,18 @@ priv fn Evaluator.try_value_pipeline_builtin(
             return .Some(Value.Str(stringify_dsv_value(val, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })))
         }
         return .Some(Value.Str(eval_emit_format(fmt, val, indent_opt)?))
+    }
+
+    if name == "format-table" {
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+        let cmap = if !columns_map_opt.is_empty() {
+            columns_map_opt.clone()
+        } else if piped_in.is_some() && !vals.is_empty() {
+            value_to_column_map(vals[0].clone())
+        } else if vals.len() >= 2u64 {
+            value_to_column_map(vals[1].clone())
+        } else { [] }
+        return .Some(Value.Str(format_table_value(target, cmap)))
     }
 
     if name == "append" || name == "prepend" {
@@ -3520,5 +3555,36 @@ priv fn Evaluator.do_write_file(ev: Evaluator, path: str, content_v: Value, enco
     }
     std.sys.Fs.write(resolved, bytes) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write file '${resolved}'", trace: [] },
+    }
+}
+
+priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
+    match v {
+        .Record(m) => {
+            let out: Vec<(str, str)> = []
+            let keys = m.keys_view()
+            for k in keys {
+                let field = Value.to_text(m.lookup(k) ?? Value.Str(k.clone()))
+                out.push((k.clone(), field))
+            }
+            out
+        },
+        .List(xs) => {
+            let out: Vec<(str, str)> = []
+            for x in xs {
+                let s = Value.to_text(x.clone())
+                out.push((s.clone(), s))
+            }
+            out
+        },
+        .Str(s) => {
+            let out: Vec<(str, str)> = []
+            for p in s.split(",") {
+                let t = p.trim()
+                if !t.is_empty() { out.push((t.clone(), t)) }
+            }
+            out
+        },
+        _ => [],
     }
 }

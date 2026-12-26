@@ -847,8 +847,13 @@ priv fn Parser.parse_cmd_word(mut p: Parser) -> Expr fails { VshError } {
     if t.kind == .Dollar {
         return p.parse_dollar_expr()?
     }
-    if t.kind == .LBrace && p.looks_like_closure() {
-        return p.parse_closure_expr()?
+    if t.kind == .LBrace {
+        if p.looks_like_closure() {
+            return p.parse_closure_expr()?
+        }
+        if p.looks_like_record_lit() {
+            return p.parse_record_lit()?
+        }
     }
     if t.kind == .LBracket {
         return p.parse_primary()?

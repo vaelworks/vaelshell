@@ -501,3 +501,17 @@ println "$(r0.name)|$(r0.zip)|$(no_hdr[1][0])|$(named[0].b)|$(tsv_rows[0].v)|$(b
         assert bad_ascii.stdout == "true\n"
     }
 }
+
+test "format-table with column-to-field mapping and ordered records" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+let users = [
+  { id: 1, name: "Ada", zip: "00123" },
+  { id: 2, name: "Bob", zip: "90210" }
+]
+let tbl = $users | format-table --columns { "User Name": "name", "ZIP": "zip" }
+print $tbl
+"#, test_opts())?
+        assert out.stdout == "User Name | ZIP  \n----------+------\nAda       | 00123\nBob       | 90210\n"
+    }
+}

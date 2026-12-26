@@ -92,8 +92,7 @@ git log --oneline \
 | `list[T]` (or `T[]`) | Ordered list; supports slicing `list[0:10]` and live mutable slices via `slice($list, offset [, length])` |
 | `slice[T]` | Live mutable view into a `list`; setting `$s[0] = val` mutates the backing list |
 | `range` | Integer range: half-open `0..10`, inclusive `0..=10` |
-| `record` / `ordered_map[V]` | Insertion-ordered key/value object `{ key: value }` (all records retain key insertion order by default, including JSON/YAML/TOML/INI) |
-| `map[K, V]` / `record[K, V]` | Typed key-value map (`record[V]` = string-keyed map of `V`) |
+| `record` (alias `object`) | Insertion-ordered key/value object `{ key: value }` (data-only, no functions on it). Functions as an ordered map; use `record[V]` or `record[K, V]` for typed value hints. JSON/YAML/TOML/INI parse into `record`, `list`, and primitive values. |
 | `T1 \| T2` | Union type hint (e.g. `string \| list[string]`, `T \| list[T]`) |
 | `result[T, error]` | Success (`ok(T)`) or failure (`fail(error)`) value |
 | `error` | Built-in record shape `{ message: string, code: long, trace: list[string] }` |
@@ -343,7 +342,7 @@ let ok = $count > 0 ? true : false
 ### Collection Mutations & Builtins
 - **Compound & index assignment:** `$list += val`, `$list += ["one", "two"]`, `$list -= val`, `$str += "more"`, `$list[0] = "value"`, `$map["key"] = "value"`.
 - **Builtins (function, method, and pipeline forms):**
-  - Collections & strings: `length`, `first [N]`, `append`, `prepend` (`--index N`), `slice($list, offset [, length])`, `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
+  - Collections & strings: `length`, `first [N]`, `append`, `prepend` (`--index N`), `slice($list, offset [, length])`, `format-table` (`--columns { "Header": "field" }` or `["field1", "field2"]`), `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
   - Predicates: `is-file`, `is-dir`, `is-empty`, `is-null`, `is-undefined`.
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Secrets: `secret(...)`, `unprotect($secret)`.

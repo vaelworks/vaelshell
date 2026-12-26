@@ -791,3 +791,112 @@ priv fn write_dsv_row(mut out: std.bytes.Bytes, cells: Vec<str>, delim: u8) {
     }
     out.push_byte(10u8)
 }
+
+// --- Table Formatting (`format-table`) ---
+
+/// Formats a `list[record]` (or `list[T]`) into an aligned text table.
+/// `col_map` is a list of `(header_label, field_name)` pairs; when empty, derives
+/// columns in insertion order from the first record.
+pub fn format_table_value(v: Value, col_map: Vec<(str, str)>) -> str {
+    match v {
+        .List(xs) => {
+            if xs.is_empty() { return "" }
+            match xs[0u64].clone() {
+                .Record(first_m) => {
+                    let cols: Vec<(str, str)> = if !col_map.is_empty() {
+                        col_map.clone()
+                    } else {
+                        let derived: Vec<(str, str)> = []
+                        let kv = first_m.keys_view()
+                        for k in kv {
+                            derived.push((k.clone(), k.clone()))
+                        }
+                        derived
+                    }
+                    if cols.is_empty() { return "" }
+
+                    // Collect headers & cell text, computing column widths
+                    let widths: Vec<u64> = []
+                    for c in cols {
+                        widths.push(c.0.len())
+                    }
+                    let grid: Vec<Vec<str>> = []
+                    for row_v in xs {
+                        let rcells: Vec<str> = []
+                        match row_v {
+                            .Record(m) => {
+                                for ci in 0..cols.len() {
+                                    let cell = Value.to_text(m.lookup(cols[ci].1) ?? Value.Str(""))
+                                    if cell.len() > widths[ci] { widths[ci] = cell.len() }
+                                    rcells.push(cell)
+                                }
+                            },
+                            other => {
+                                let cell = Value.to_text(other)
+                                if cell.len() > widths[0u64] { widths[0u64] = cell.len() }
+                                rcells.push(cell)
+                                for _ in 1..cols.len() { rcells.push("") }
+                            },
+                        }
+                        grid.push(rcells)
+                    }
+
+                    let out = std.bytes.Bytes.new()
+                    // Header row
+                    for ci in 0..cols.len() {
+                        if ci > 0u64 { out.push_str(" | ") }
+                        push_padded_cell(mut out, cols[ci].0, widths[ci])
+                    }
+                    out.push_byte(10u8)
+                    // Separator row
+                    for ci in 0..cols.len() {
+                        if ci > 0u64 { out.push_str("-+-") }
+                        for _ in 0..widths[ci] { out.push_byte(45u8) }
+                    }
+                    out.push_byte(10u8)
+                    // Data rows
+                    for rcells in grid {
+                        for ci in 0..cols.len() {
+                            if ci > 0u64 { out.push_str(" | ") }
+                            let cell = if ci < rcells.len() { rcells[ci].clone() } else { "" }
+                            push_padded_cell(mut out, cell, widths[ci])
+                        }
+                        out.push_byte(10u8)
+                    }
+                    out.to_str() catch { std.Malformed { .. } => "" }
+                },
+                _ => {
+                    // List of primitives -> single-column table
+                    let header = if !col_map.is_empty() { col_map[0u64].0.clone() } else { "value" }
+                    let w = header.len()
+                    let cells: Vec<str> = []
+                    for x in xs {
+                        let s = Value.to_text(x.clone())
+                        if s.len() > w { w = s.len() }
+                        cells.push(s)
+                    }
+                    let out = std.bytes.Bytes.new()
+                    push_padded_cell(mut out, header, w)
+                    out.push_byte(10u8)
+                    for _ in 0..w { out.push_byte(45u8) }
+                    out.push_byte(10u8)
+                    for s in cells {
+                        push_padded_cell(mut out, s, w)
+                        out.push_byte(10u8)
+                    }
+                    out.to_str() catch { std.Malformed { .. } => "" }
+                },
+            }
+        },
+        other => Value.to_text(other),
+    }
+}
+
+priv fn push_padded_cell(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    if width > text.len() {
+        for _ in 0..(width - text.len()) {
+            out.push_byte(32u8)
+        }
+    }
+}
