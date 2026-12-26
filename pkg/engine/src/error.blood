@@ -1,4 +1,4 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 /// Errors produced during lexing, parsing, static checking, or execution.
 pub enum VshError {

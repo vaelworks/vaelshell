@@ -1,16 +1,7 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 priv fn test_opts() -> RunOptions {
     RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" }
-}
-
-test "cli help returns 0" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
-        let code = run_cli(["--help"])
-        assert code == 0u8
-        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
-        assert out.contains("VaelShell (vsh)")
-    }
 }
 
 test "variables mutability and definite assignment" {

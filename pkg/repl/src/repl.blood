@@ -1,0 +1,72 @@
+namespace vaelshell.repl
+
+/// Runs an interactive VaelShell REPL session reading lines from `std.sys.Stdio`.
+pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let ev = vaelshell.engine.Evaluator.new(opts)
+    let exit_code = 0u8
+    let running = true
+
+    while running {
+        let prompt = ev.prompt()
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(prompt))? } catch { std.sys.IoError { .. } => () }
+
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            break
+        }
+        let chunk = buf.to_str() catch { std.Malformed { .. } => "" }
+        let lines = chunk.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            if line == "exit" || line == "quit" {
+                running = false
+                break
+            }
+            let eval_res: Option<vaelshell.engine.RunOutput> = try {
+                Option.Some(ev.eval_chunk(line)?)
+            } catch {
+                vaelshell.engine.VshError.ExitSignal { code } => {
+                    exit_code = code.to_u8()
+                    running = false
+                    Option.None
+                },
+                vaelshell.engine.VshError.LexError { line: ln, col, message } => {
+                    std.sys.Stdio.eprintln("lex error at ${ln}:${col}: ${message}")
+                    Option.None
+                },
+                vaelshell.engine.VshError.ParseError { line: ln, col, message } => {
+                    std.sys.Stdio.eprintln("parse error at ${ln}:${col}: ${message}")
+                    Option.None
+                },
+                vaelshell.engine.VshError.CheckError { line: ln, col, message } => {
+                    std.sys.Stdio.eprintln("check error at ${ln}:${col}: ${message}")
+                    Option.None
+                },
+                vaelshell.engine.VshError.RuntimeError { code, message, .. } => {
+                    std.sys.Stdio.eprintln("runtime error (${code}): ${message}")
+                    Option.None
+                },
+            }
+            if !running { break }
+            if eval_res is .Some(out) {
+                if !out.stdout.is_empty() {
+                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))? } catch { std.sys.IoError { .. } => () }
+                } else {
+                    match out.value {
+                        .Void => (),
+                        other => {
+                            let s = "${vaelshell.engine.Value.to_text(other)}\n"
+                            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+                        },
+                    }
+                }
+                if !out.stderr.is_empty() {
+                    std.sys.Stdio.eprintln(out.stderr)
+                }
+            }
+        }
+    }
+    exit_code
+}

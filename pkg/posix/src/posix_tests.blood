@@ -1,0 +1,48 @@
+namespace vaelshell.posix
+
+test "posix echo cat mkdir touch cp mv ls stat head tail wc grep basename dirname" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ctx = PosixContext.new("/w")
+
+        let e = cmd_echo(["-n", "hello", "world"])
+        assert e.is_ok()
+        assert e.text() == "hello world"
+
+        assert cmd_mkdir(ctx.clone(), ["-p", "a/b"]).is_ok()
+        assert cmd_touch(ctx.clone(), ["a/b/f.txt"]).is_ok()
+        std.sys.write_text("/w/a/b/f.txt", "alpha\nBeta\ngamma\n")?
+
+        let c = cmd_cat(ctx.clone(), ["a/b/f.txt"])
+        assert c.text() == "alpha\nBeta\ngamma\n"
+
+        assert cmd_cp(ctx.clone(), ["a/b/f.txt", "a/b/copy.txt"]).is_ok()
+        assert cmd_mv(ctx.clone(), ["a/b/copy.txt", "a/b/moved.txt"]).is_ok()
+
+        let l = cmd_ls(ctx.clone(), ["a/b"])
+        assert l.text() == "f.txt\nmoved.txt\n"
+
+        let st = cmd_stat(ctx.clone(), ["a/b/f.txt"])
+        assert st.text().contains("regular file")
+        assert st.text().contains("Size: 17")
+
+        let h = cmd_head(ctx.clone(), ["-n", "2", "a/b/f.txt"])
+        assert h.text() == "alpha\nBeta\n"
+
+        let t = cmd_tail(ctx.clone(), ["-n", "1", "a/b/f.txt"])
+        assert t.text() == "gamma\n"
+
+        let w = cmd_wc(ctx.clone(), ["-l", "a/b/f.txt"])
+        assert w.text() == "3\n"
+
+        let g = cmd_grep(ctx.clone(), ["-i", "beta", "a/b/f.txt"])
+        assert g.is_ok()
+        assert g.text() == "Beta\n"
+
+        assert cmd_basename(["/w/a/b/f.txt", ".txt"]).text() == "f\n"
+        assert cmd_dirname(["/w/a/b/f.txt"]).text() == "/w/a/b\n"
+
+        assert cmd_rm(ctx.clone(), ["-rf", "a"]).is_ok()
+        assert !std.sys.Fs.exists("/w/a")?
+    }
+}

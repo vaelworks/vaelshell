@@ -1,0 +1,596 @@
+namespace vaelshell.posix
+
+/// Execution context for standalone portable POSIX utilities.
+pub struct PosixContext {
+    pub cwd: str = ".",
+    pub stdin: Vec<u8> = [],
+    pub path_env: str = "",
+}
+
+pub fn PosixContext.new(cwd: str) -> PosixContext {
+    PosixContext { cwd: cwd.clone(), stdin: [], path_env: "" }
+}
+
+/// Output returned by a portable POSIX utility.
+@derive(Eq)
+pub struct PosixOutput {
+    pub code: i32 = 0,
+    pub stdout: Vec<u8> = [],
+    pub stderr: Vec<u8> = [],
+}
+
+pub fn PosixOutput.ok_text(s: str) -> PosixOutput {
+    PosixOutput { code: 0i32, stdout: std.bytes.of_str(s), stderr: [] }
+}
+
+pub fn PosixOutput.ok_empty() -> PosixOutput {
+    PosixOutput { code: 0i32, stdout: [], stderr: [] }
+}
+
+pub fn PosixOutput.err(code: i32, msg: str) -> PosixOutput {
+    PosixOutput { code: code, stdout: [], stderr: std.bytes.of_str("${msg}\n") }
+}
+
+pub fn PosixOutput.is_ok(out: PosixOutput) -> bool {
+    out.code == 0i32
+}
+
+pub fn PosixOutput.text(out: PosixOutput) -> str {
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+pub fn PosixOutput.error_text(out: PosixOutput) -> str {
+    std.text.from_utf8_lossy(out.stderr)
+}
+
+/// Dispatches a portable POSIX utility by name. Returns `.None` if `name` is not
+/// a supported utility in `vaelshell.posix`.
+pub fn dispatch(ctx: PosixContext, name: str, args: Vec<str>) -> Option<PosixOutput> needs { std.sys.Fs } {
+    if name == "echo" { return .Some(cmd_echo(args)) }
+    if name == "cat" { return .Some(cmd_cat(ctx, args)) }
+    if name == "mkdir" { return .Some(cmd_mkdir(ctx, args)) }
+    if name == "touch" { return .Some(cmd_touch(ctx, args)) }
+    if name == "rm" { return .Some(cmd_rm(ctx, args)) }
+    if name == "cp" { return .Some(cmd_cp(ctx, args)) }
+    if name == "mv" { return .Some(cmd_mv(ctx, args)) }
+    if name == "ls" { return .Some(cmd_ls(ctx, args)) }
+    if name == "stat" { return .Some(cmd_stat(ctx, args)) }
+    if name == "head" { return .Some(cmd_head(ctx, args)) }
+    if name == "tail" { return .Some(cmd_tail(ctx, args)) }
+    if name == "wc" { return .Some(cmd_wc(ctx, args)) }
+    if name == "grep" { return .Some(cmd_grep(ctx, args)) }
+    if name == "basename" { return .Some(cmd_basename(args)) }
+    if name == "dirname" { return .Some(cmd_dirname(args)) }
+    if name == "which" { return .Some(cmd_which(ctx, args)) }
+    .None
+}
+
+priv fn resolve(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() || cwd == "." {
+        return std.path.normalize(path.clone())
+    }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `echo [-n] [-e] [ARG ...]`
+pub fn cmd_echo(args: Vec<str>) -> PosixOutput {
+    let no_nl = false
+    let interpret = false
+    let operands: Vec<str> = []
+    let i = 0u64
+    let parsing_flags = true
+    while i < args.len() {
+        let a = args[i]
+        if parsing_flags && a.starts_with("-") && a.len() > 1u64 {
+            let valid = true
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c != 110u8 && c != 101u8 && c != 69u8 { valid = false; break }
+            }
+            if valid {
+                for j in 1..a.len() {
+                    let c = a.byte(j)
+                    if c == 110u8 { no_nl = true }
+                    if c == 101u8 { interpret = true }
+                    if c == 69u8 { interpret = false }
+                }
+                i += 1u64
+                continue
+            }
+        }
+        parsing_flags = false
+        operands.push(if interpret { unescape_echo(a) } else { a.clone() })
+        i += 1u64
+    }
+    let joined = std.text.join(operands, " ")
+    let out = if no_nl { joined } else { "${joined}\n" }
+    PosixOutput.ok_text(out)
+}
+
+priv fn unescape_echo(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let nx = s.byte(i + 1u64)
+            if nx == 110u8 { out.push_byte(10u8); i += 2u64; continue }
+            if nx == 116u8 { out.push_byte(9u8); i += 2u64; continue }
+            if nx == 114u8 { out.push_byte(13u8); i += 2u64; continue }
+            if nx == 92u8 { out.push_byte(92u8); i += 2u64; continue }
+            if nx == 101u8 { out.push_byte(27u8); i += 2u64; continue }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// `cat [-n] [FILE ...]`
+pub fn cmd_cat(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let numbered = false
+    let files: Vec<str> = []
+    for a in args {
+        if a == "-n" { numbered = true }
+        else { files.push(a.clone()) }
+    }
+    let buf = std.bytes.Bytes.new()
+    if files.is_empty() {
+        buf.push_bytes(ctx.stdin.view_of())
+    } else {
+        for f in files {
+            if f == "-" {
+                buf.push_bytes(ctx.stdin.view_of())
+            } else {
+                let p = resolve(ctx.cwd, f)
+                let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => Option.None }
+                let Some(data) = data_opt else {
+                    return PosixOutput.err(1i32, "cat: ${f}: No such file or unreadable")
+                }
+                buf.push_bytes(data.view_of())
+            }
+        }
+    }
+    if !numbered {
+        return PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move buf), stderr: [] }
+    }
+    let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+    let out = std.bytes.Bytes.new()
+    let lines = txt.lines()
+    for idx in 0..lines.len() {
+        out.push_str("${idx + 1u64}\t${lines[idx]}\n")
+    }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+/// `mkdir [-p] DIR ...`
+pub fn cmd_mkdir(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for a in args {
+        if a == "-p" || a == "--parents" { continue }
+        dirs.push(a.clone())
+    }
+    if dirs.is_empty() {
+        return PosixOutput.err(1i32, "mkdir: missing operand")
+    }
+    for d in dirs {
+        let p = resolve(ctx.cwd, d)
+        let ok = try {
+            std.sys.Fs.make_dir_all(p)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return PosixOutput.err(1i32, "mkdir: cannot create directory '${d}'")
+        }
+    }
+    PosixOutput.ok_empty()
+}
+
+/// `touch FILE ...`
+pub fn cmd_touch(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    if args.is_empty() {
+        return PosixOutput.err(1i32, "touch: missing file operand")
+    }
+    for f in args {
+        if f == "--" { continue }
+        let p = resolve(ctx.cwd, f)
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ex {
+            let ok = try {
+                std.sys.write_text(p, "")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                return PosixOutput.err(1i32, "touch: cannot touch '${f}'")
+            }
+        }
+    }
+    PosixOutput.ok_empty()
+}
+
+/// `rm [-r|-R] [-f] PATH ...`
+pub fn cmd_rm(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let recursive = false
+    let force = false
+    let paths: Vec<str> = []
+    for a in args {
+        if a == "-r" || a == "-R" || a == "--recursive" { recursive = true; continue }
+        if a == "-f" || a == "--force" { force = true; continue }
+        if a == "-rf" || a == "-fr" || a == "-Rf" || a == "-fR" { recursive = true; force = true; continue }
+        if a == "--" { continue }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        return if force { PosixOutput.ok_empty() } else { PosixOutput.err(1i32, "rm: missing operand") }
+    }
+    for raw in paths {
+        if raw == "/" || raw == "." || raw == ".." || raw.ends_with("/.") || raw.ends_with("/..") {
+            return PosixOutput.err(1i32, "rm: refusing to remove '${raw}'")
+        }
+        let p = resolve(ctx.cwd, raw)
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ex {
+            if force { continue }
+            return PosixOutput.err(1i32, "rm: cannot remove '${raw}': No such file or directory")
+        }
+        if is_dir(p) {
+            if !recursive {
+                return PosixOutput.err(1i32, "rm: cannot remove '${raw}': Is a directory")
+            }
+            let ok = try {
+                std.sys.Fs.remove_tree(p)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok && !force {
+                return PosixOutput.err(1i32, "rm: failed to remove directory '${raw}'")
+            }
+        } else {
+            let ok = try {
+                std.sys.Fs.remove(p)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok && !force {
+                return PosixOutput.err(1i32, "rm: failed to remove '${raw}'")
+            }
+        }
+    }
+    PosixOutput.ok_empty()
+}
+
+/// `cp [-r|-R] SRC ... DEST`
+pub fn cmd_cp(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let recursive = false
+    let operands: Vec<str> = []
+    for a in args {
+        if a == "-r" || a == "-R" || a == "--recursive" { recursive = true; continue }
+        if a == "--" { continue }
+        operands.push(a.clone())
+    }
+    if operands.len() < 2u64 {
+        return PosixOutput.err(1i32, "cp: missing file operand")
+    }
+    let dest_raw = operands[operands.len() - 1u64].clone()
+    let dest = resolve(ctx.cwd, dest_raw)
+    let dest_is_dir = is_dir(dest)
+    if operands.len() > 2u64 && !dest_is_dir {
+        return PosixOutput.err(1i32, "cp: target '${dest_raw}' is not a directory")
+    }
+    for i in 0..(operands.len() - 1u64) {
+        let src_raw = operands[i]
+        let src = resolve(ctx.cwd, src_raw)
+        let target = if dest_is_dir {
+            std.path.join(dest, path_basename(src))
+        } else {
+            dest.clone()
+        }
+        if is_dir(src) {
+            if !recursive {
+                return PosixOutput.err(1i32, "cp: -r not specified; omitting directory '${src_raw}'")
+            }
+            if !cp_tree(src, target) {
+                return PosixOutput.err(1i32, "cp: failed to copy directory '${src_raw}'")
+            }
+        } else {
+            let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(src)?) } catch { std.sys.IoError { .. } => Option.None }
+            let Some(data) = data_opt else {
+                return PosixOutput.err(1i32, "cp: cannot stat '${src_raw}'")
+            }
+            let ok = try { std.sys.Fs.write(target, data)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                return PosixOutput.err(1i32, "cp: failed to write '${target}'")
+            }
+        }
+    }
+    PosixOutput.ok_empty()
+}
+
+priv fn cp_tree(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let mk = try { std.sys.Fs.make_dir_all(dst)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk { return false }
+    let entries = std.sys.Fs.list(src) catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        let s_child = std.path.join(src, e.name)
+        let d_child = std.path.join(dst, e.name)
+        if is_dir(s_child) {
+            if !cp_tree(s_child, d_child) { return false }
+        } else {
+            let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(s_child)?) } catch { std.sys.IoError { .. } => Option.None }
+            let Some(data) = data_opt else { return false }
+            let ok = try { std.sys.Fs.write(d_child, data)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// `mv [-f] SRC ... DEST`
+pub fn cmd_mv(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let operands: Vec<str> = []
+    for a in args {
+        if a == "-f" || a == "--force" || a == "--" { continue }
+        operands.push(a.clone())
+    }
+    if operands.len() < 2u64 {
+        return PosixOutput.err(1i32, "mv: missing file operand")
+    }
+    let dest_raw = operands[operands.len() - 1u64].clone()
+    let dest = resolve(ctx.cwd, dest_raw)
+    let dest_is_dir = is_dir(dest)
+    if operands.len() > 2u64 && !dest_is_dir {
+        return PosixOutput.err(1i32, "mv: target '${dest_raw}' is not a directory")
+    }
+    for i in 0..(operands.len() - 1u64) {
+        let src_raw = operands[i]
+        let src = resolve(ctx.cwd, src_raw)
+        let target = if dest_is_dir {
+            std.path.join(dest, path_basename(src))
+        } else {
+            dest.clone()
+        }
+        let ok = try {
+            std.sys.Fs.rename(src, target)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return PosixOutput.err(1i32, "mv: cannot move '${src_raw}' to '${dest_raw}'")
+        }
+    }
+    PosixOutput.ok_empty()
+}
+
+/// `ls [-a] [DIR]`
+pub fn cmd_ls(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let show_all = false
+    let target_raw = ""
+    for a in args {
+        if a == "-a" || a == "--all" { show_all = true }
+        else if target_raw.is_empty() { target_raw = a.clone() }
+    }
+    let dir = if target_raw.is_empty() { ctx.cwd.clone() } else { resolve(ctx.cwd, target_raw) }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option.None }
+    let Some(entries) = entries_opt else {
+        return PosixOutput.err(1i32, "ls: cannot access '${dir}'")
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if !show_all && e.name.starts_with(".") { continue }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    if names.is_empty() {
+        return PosixOutput.ok_empty()
+    }
+    PosixOutput.ok_text("${std.text.join(names, "\n")}\n")
+}
+
+/// `stat PATH ...`
+pub fn cmd_stat(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    if args.is_empty() {
+        return PosixOutput.err(1i32, "stat: missing operand")
+    }
+    let out = std.bytes.Bytes.new()
+    for raw in args {
+        let p = resolve(ctx.cwd, raw)
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ex {
+            return PosixOutput.err(1i32, "stat: cannot stat '${raw}': No such file or directory")
+        }
+        if is_dir(p) {
+            out.push_str("  File: ${raw}\n  Type: directory\n")
+        } else {
+            let data = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => [] }
+            out.push_str("  File: ${raw}\n  Type: regular file\n  Size: ${data.len()}\n")
+        }
+    }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+/// `head [-n N] [FILE]`
+pub fn cmd_head(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let count = 10u64
+    let file = ""
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "-n" && i + 1u64 < args.len() {
+            count = std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } => 10u64, std.Overflow { .. } => 10u64 }
+            i += 2u64
+            continue
+        }
+        if file.is_empty() { file = args[i].clone() }
+        i += 1u64
+    }
+    let txt = read_input_text(ctx, file)
+    let lines = txt.lines()
+    let lim = if count < lines.len() { count } else { lines.len() }
+    let out = std.bytes.Bytes.new()
+    for idx in 0..lim { out.push_str("${lines[idx]}\n") }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+/// `tail [-n N] [FILE]`
+pub fn cmd_tail(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let count = 10u64
+    let file = ""
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "-n" && i + 1u64 < args.len() {
+            count = std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } => 10u64, std.Overflow { .. } => 10u64 }
+            i += 2u64
+            continue
+        }
+        if file.is_empty() { file = args[i].clone() }
+        i += 1u64
+    }
+    let txt = read_input_text(ctx, file)
+    let lines = txt.lines()
+    let start = if lines.len() > count { lines.len() - count } else { 0u64 }
+    let out = std.bytes.Bytes.new()
+    for idx in start..lines.len() { out.push_str("${lines[idx]}\n") }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+/// `wc [-l|-w|-c] [FILE]`
+pub fn cmd_wc(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let only_l = false
+    let only_w = false
+    let only_c = false
+    let file = ""
+    for a in args {
+        if a == "-l" { only_l = true }
+        else if a == "-w" { only_w = true }
+        else if a == "-c" { only_c = true }
+        else if file.is_empty() { file = a.clone() }
+    }
+    let txt = read_input_text(ctx, file)
+    let line_count = txt.lines().len()
+    let byte_count = txt.len()
+    let word_count = 0u64
+    let in_word = false
+    for i in 0..txt.len() {
+        let b = txt.byte(i)
+        let ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if ws { in_word = false }
+        else if !in_word { in_word = true; word_count += 1u64 }
+    }
+    if only_l { return PosixOutput.ok_text("${line_count}\n") }
+    if only_w { return PosixOutput.ok_text("${word_count}\n") }
+    if only_c { return PosixOutput.ok_text("${byte_count}\n") }
+    PosixOutput.ok_text("${line_count} ${word_count} ${byte_count}\n")
+}
+
+/// `grep [-i] [-v] PATTERN [FILE]`
+pub fn cmd_grep(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let insensitive = false
+    let invert = false
+    let pattern = ""
+    let file = ""
+    for a in args {
+        if a == "-i" { insensitive = true }
+        else if a == "-v" { invert = true }
+        else if pattern.is_empty() { pattern = a.clone() }
+        else if file.is_empty() { file = a.clone() }
+    }
+    if pattern.is_empty() {
+        return PosixOutput.err(2i32, "grep: missing pattern")
+    }
+    let txt = read_input_text(ctx, file)
+    let pat_cmp = if insensitive { ascii_lower_p(pattern) } else { pattern }
+    let out = std.bytes.Bytes.new()
+    let matched = false
+    for line in txt.lines() {
+        let hay = if insensitive { ascii_lower_p(line) } else { line.clone() }
+        let hit = hay.contains(pat_cmp)
+        if (hit && !invert) || (!hit && invert) {
+            out.push_str("${line}\n")
+            matched = true
+        }
+    }
+    PosixOutput { code: if matched { 0i32 } else { 1i32 }, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+/// `basename PATH [SUFFIX]`
+pub fn cmd_basename(args: Vec<str>) -> PosixOutput {
+    if args.is_empty() { return PosixOutput.err(1i32, "basename: missing operand") }
+    let base = path_basename(args[0u64])
+    if args.len() >= 2u64 {
+        let suf = args[1u64]
+        if base.ends_with(suf) && base.len() > suf.len() {
+            base = base[0u64..(base.len() - suf.len())].clone()
+        }
+    }
+    PosixOutput.ok_text("${base}\n")
+}
+
+/// `dirname PATH`
+pub fn cmd_dirname(args: Vec<str>) -> PosixOutput {
+    if args.is_empty() { return PosixOutput.err(1i32, "dirname: missing operand") }
+    let parent = std.path.parent(args[0u64]) catch { NotFound { .. } => "." }
+    PosixOutput.ok_text("${parent}\n")
+}
+
+/// `which NAME`
+pub fn cmd_which(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    if args.is_empty() { return PosixOutput.err(1i32, "which: missing operand") }
+    let name = args[0u64]
+    let dirs = ctx.path_env.split(":")
+    for d in dirs {
+        if d.is_empty() { continue }
+        let cand = std.path.join(d, name)
+        let ex = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if ex && !is_dir(cand) {
+            return PosixOutput.ok_text("${cand}\n")
+        }
+    }
+    PosixOutput.err(1i32, "which: ${name} not found")
+}
+
+priv fn read_input_text(ctx: PosixContext, file: str) -> str needs { std.sys.Fs } {
+    if file.is_empty() || file == "-" {
+        return std.text.from_utf8_lossy(ctx.stdin)
+    }
+    let p = resolve(ctx.cwd, file)
+    std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let parts = p.split("/")
+    let idx = parts.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if !parts[idx].is_empty() {
+            return parts[idx].clone()
+        }
+    }
+    p.clone()
+}
+
+priv fn ascii_lower_p(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { buf.push_byte(b + 32u8) } else { buf.push_byte(b) }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}

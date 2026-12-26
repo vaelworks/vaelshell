@@ -1,4 +1,4 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 /// Type hint AST used by declarations, parameters, typedefs, and runtime checks.
 @derive(Eq)

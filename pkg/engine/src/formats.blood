@@ -1,4 +1,4 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 // --- JSON conversion ---
 

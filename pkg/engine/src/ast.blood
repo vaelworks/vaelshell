@@ -1,4 +1,4 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 /// Variable declaration kind (`var`, `let`, `const`).
 @derive(Eq)

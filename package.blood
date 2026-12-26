@@ -1,6 +1,0 @@
-Package {
-    name: "vaelshell"
-    version: "0.1.0"
-    entry: "vaelshell.main"
-    deps: [Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", branch: "dev", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }, Dep { name: "neotales.os.env", source: .Git { url: "https://github.com/neotales/blood.git", branch: "dev", path: "lib/os/env" }, caps: [.Env] }, Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", branch: "dev", path: "lib/dotenv" }, caps: [.Env, .Fs, .Random] }, Dep { name: "toml", source: .Blood }, Dep { name: "yaml", source: .Blood }]
-}

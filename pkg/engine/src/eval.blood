@@ -1,4 +1,4 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 /// Runtime configuration for the VaelShell interpreter.
 pub struct RunOptions {
@@ -127,7 +127,8 @@ priv fn build_host_record(host_name: str, prompt: str) -> Value {
     Value.Record(m)
 }
 
-pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+/// Creates a persistent `Evaluator` session for embedding or interactive REPL use.
+pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.Env } {
     let env_map: Map<str, str> = Map.new()
     let pairs = neotales.os.env.vars_lossy()
     for p in pairs {
@@ -172,11 +173,40 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         runtime_types: opts.runtime_types,
         posix_fallbacks: opts.posix_fallbacks,
     }
-
-    // Bind reserved globals: const $host, const $globals, and top-level $args
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
     ev.sync_globals_slot()
+    ev
+}
+
+/// Returns the current interactive prompt string (`$host.prompt`).
+pub fn Evaluator.prompt(ev: Evaluator) -> str {
+    ev.host_prompt.clone()
+}
+
+/// Evaluates one chunk of source inside a persistent `Evaluator` session (preserving variables, functions, cwd, env, and history).
+pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    ev.stdout_buf.clear()
+    ev.stderr_buf.clear()
+    let stmts = parse_program(src)?
+    let fl = ev.exec_block_stmts(stmts, false)?
+    let final_val = match fl {
+        .Normal(v) => v,
+        .Returning(v) => v,
+        _ => Value.Void,
+    }
+    let out_s = ev.stdout_buf.to_str() catch { std.Malformed { .. } => "" }
+    let err_s = ev.stderr_buf.to_str() catch { std.Malformed { .. } => "" }
+    RunOutput {
+        code: ev.last_code.to_i32(),
+        value: final_val,
+        stdout: out_s,
+        stderr: err_s,
+    }
+}
+
+pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let ev = Evaluator.new(opts)
 
     let final_val = Value.Void
     let exit_code = 0i32
@@ -2690,55 +2720,22 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
 }
 
 priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs } fails { VshError } {
-    if name == "echo" {
-        let joined = std.text.join(args, " ")
-        let out = "${joined}\n"
-        ev.stdout_buf.push_str(out)
-        return .Some(Value.Str(out))
+    let stdin_bytes: Vec<u8> = match piped_in {
+        .Some(v) => std.bytes.of_str(Value.to_text(v)),
+        .None => [],
     }
-    if name == "cat" {
-        if args.is_empty() {
-            let s = match piped_in {
-                .Some(v) => Value.to_text(v),
-                .None => "",
-            }
-            ev.stdout_buf.push_str(s)
-            return .Some(Value.Str(s))
-        }
-        let buf = std.bytes.Bytes.new()
-        for a in args {
-            let p = resolve_path(ev.cwd, a.clone())
-            let txt = std.sys.Fs.read_text(p) catch {
-                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "cat: cannot read '${p}'", trace: [] },
-                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "cat: invalid UTF-8 in '${p}'", trace: [] },
-            }
-            buf.push_str(txt)
-        }
-        let s = buf.to_str() catch { std.Malformed { .. } => "" }
-        ev.stdout_buf.push_str(s)
-        return .Some(Value.Str(s))
+    let ctx = vaelshell.posix.PosixContext {
+        cwd: ev.cwd.clone(),
+        stdin: stdin_bytes,
+        path_env: ev.env_vars.lookup("PATH") ?? "",
     }
-    if name == "mkdir" {
-        for a in args {
-            if a == "-p" { continue }
-            let p = resolve_path(ev.cwd, a.clone())
-            std.sys.Fs.make_dir_all(p) catch {
-                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "mkdir: failed for '${p}'", trace: [] },
-            }
-        }
-        return .Some(Value.Void)
-    }
-    if name == "touch" {
-        for a in args {
-            let p = resolve_path(ev.cwd, a.clone())
-            let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
-            if !ex {
-                std.sys.write_text(p, "") catch {
-                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "touch: failed for '${p}'", trace: [] },
-                }
-            }
-        }
-        return .Some(Value.Void)
+    if vaelshell.posix.dispatch(ctx, name, args) is .Some(out) {
+        ev.set_last_code(out.code.to_i64())
+        let out_txt = out.text()
+        let err_txt = out.error_text()
+        if !out_txt.is_empty() { ev.stdout_buf.push_str(out_txt) }
+        if !err_txt.is_empty() { ev.stderr_buf.push_str(err_txt) }
+        return .Some(Value.Str(out_txt))
     }
     .None
 }

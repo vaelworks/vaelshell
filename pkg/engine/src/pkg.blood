@@ -1,4 +1,4 @@
-namespace vaelshell
+namespace vaelshell.engine
 
 /// Parsed Git / GitHub package specification for `vsh pkg add`.
 @derive(Eq)

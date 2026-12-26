@@ -1,0 +1,13 @@
+namespace vaelshell.repl
+
+test "repl persists state across lines and respects $host.prompt" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("x := 40\n$$host.prompt = \"$$> \"\n$$x + 2\nexit\n")
+        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [] }
+        let code = run_repl(opts)
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("vsh> ")
+        assert out.contains("42\n")
+    }
+}

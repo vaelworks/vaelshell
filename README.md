@@ -31,12 +31,19 @@ println "$(unprotect $tok)" // my-token
 clear-all $tok
 ```
 
+## Workspace layout
+
+- **`pkg/posix` (`vaelshell.posix`)**: Standalone, `std`-only portable POSIX utilities (`echo`, `cat`, `mkdir`, `touch`, `rm`, `cp`, `mv`, `ls`, `stat`, `head`, `tail`, `wc`, `grep`, `basename`, `dirname`, `which`). Reusable independently by any Blood app (e.g. `vaeljs`).
+- **`pkg/engine` (`vaelshell.engine`)**: Embeddable VaelShell lexer, parser, static checker, interpreter, formats (JSON/YAML/TOML/INI/CSV/TSV/SemVer), and `module.vshm` / `vsh pkg` loader.
+- **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
+- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh pkg`).
+
 ## Build & test
 
 ```sh
 blood check
 blood test
-blood build vaelshell.main -o ./vsh
+blood build vaelshell.cli.main -o ./vsh
 ./vsh -c 'println "$host.OS $host.version.SEMVER"'
 ```
 
