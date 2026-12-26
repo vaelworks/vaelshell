@@ -9,6 +9,10 @@ See [docs/spec.md](docs/spec.md) for the full language specification.
 ## Quick taste
 
 ```vsh
+import std/json
+import std/log
+import std/datetime
+
 export GREETING := "hello"
 let rec = '{"name":"ted","my prop":"spaced","count":7}' | parse-json
 

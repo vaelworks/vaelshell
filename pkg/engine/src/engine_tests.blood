@@ -151,6 +151,9 @@ test "json yaml toml ini roundtrip and file as array of strings" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work")?
         let out = eval_source(r#"
+import std/json
+import std/yaml
+import std/toml
 let obj = '{"name":"vsh","ver":1}' | parse json
 let jpretty = $obj | emit json --indent 4
 let y = $obj | emit-yaml
@@ -204,6 +207,7 @@ println "$a|$b|$c|$d|$e"
 test "strings escapes backticks bash env interp bracket format and subexprs" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
+import std/json
 let lit = 'line1
 $NO_INTERP \n'
 let esc = "\x41\u0042\e"
@@ -428,6 +432,7 @@ println "$globals.counter|$(globals.args[0])|$globals.host.version.SEMVER|$s1|$p
 test "unions generic fn spread rest params append prepend mutable slice and ordered_map" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
+import std/json
 fn wrap<T>($x: T | list[T]) string {
   "$x"
 }
@@ -567,5 +572,34 @@ let priv_check = is-undefined($secret_inner)
 println "$t|$bob|$priv_check"
 "#, test_opts())?
         assert out.stdout == "from-helper|test|true\n"
+    }
+}
+
+test "std/json gating, std/log color formatting, and std/datetime operations" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Without `import std/json`, parse-json fails cleanly
+        let unimported = eval_source("res := try { '{}' | parse-json }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert unimported.stdout == "true\n"
+
+        // std/log color + --no-color
+        let lout = eval_source(r#"
+import std/log
+log-info "colored"
+log-warn "plain" --no-color
+"#, test_opts())?
+        assert lout.stdout.contains("\x1b[36m[INFO]\x1b[0m colored\n")
+        assert lout.stdout.contains("[WARN] plain\n")
+
+        // std/datetime: new-datetime, add-year, add-month (clamp Jan 31 -> Feb 28), add-day/hour/min/sec, from-utc, to-utc
+        let dout = eval_source(r#"
+import std/datetime
+let d0 = new-datetime(2026, 1, 31, 10, 0, 0)
+let d1 = $d0 | add-month 1
+let d2 = $d1 | add-year 1 | add-day 2 | add-hour 3 | add-minute 15 | add-second 45
+let local_dt = $d2 | from-utc "-06:00"
+let back_utc = $local_dt | to-utc
+println "$d0|$d1|$d2|$local_dt|$back_utc"
+"#, test_opts())?
+        assert dout.stdout == "2026-01-31T10:00:00Z|2026-02-28T10:00:00Z|2027-03-02T13:15:45Z|2027-03-02T07:15:45-06:00|2027-03-02T13:15:45Z\n"
     }
 }

@@ -1,0 +1,189 @@
+namespace vaelshell.engine
+
+/// Parsed calendar DateTime with UTC offset in minutes (`0` = UTC / `Z`).
+@derive(Copy, Eq)
+pub struct DtParts {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub offset_min: i64,
+}
+
+pub fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 1i64 || m == 3i64 || m == 5i64 || m == 7i64 || m == 8i64 || m == 10i64 || m == 12i64 {
+        return 31i64
+    }
+    if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        return 30i64
+    }
+    if is_leap_year(y) { 29i64 } else { 28i64 }
+}
+
+priv fn pad2(n: i64) -> str {
+    let v = if n < 0i64 { -n } else { n }
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n >= 1000i64 { "${n}" }
+    else if n >= 100i64 { "0${n}" }
+    else if n >= 10i64 { "00${n}" }
+    else { "000${n}" }
+}
+
+pub fn format_dt(dt: DtParts) -> str {
+    let base = "${pad4(dt.year)}-${pad2(dt.month)}-${pad2(dt.day)}T${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}"
+    if dt.offset_min == 0i64 {
+        return "${base}Z"
+    }
+    let sign = if dt.offset_min < 0i64 { "-" } else { "+" }
+    let abs_m = if dt.offset_min < 0i64 { -dt.offset_min } else { dt.offset_min }
+    let oh = abs_m / 60i64
+    let om = abs_m % 60i64
+    "${base}${sign}${pad2(oh)}:${pad2(om)}"
+}
+
+/// Parses an RFC3339 / ISO-8601 datetime string (e.g. `2026-03-15T10:30:00Z` or `2026-03-15T10:30:00-06:00` or `2026-03-15`).
+pub fn parse_dt(raw: str) -> DtParts fails { VshError } {
+    let s = raw.trim()
+    if s.len() < 10u64 {
+        fail .RuntimeError { code: 1i64, message: "invalid datetime '${raw}': expected YYYY-MM-DD[THH:MM:SS[Z|±HH:MM]]", trace: [] }
+    }
+    let y = parse_i64_slice(s, 0u64, 4u64, raw)?
+    let m = parse_i64_slice(s, 5u64, 7u64, raw)?
+    let d = parse_i64_slice(s, 8u64, 10u64, raw)?
+    let h = 0i64
+    let min = 0i64
+    let sec = 0i64
+    let off = 0i64
+
+    if s.len() >= 19u64 {
+        h = parse_i64_slice(s, 11u64, 13u64, raw)?
+        min = parse_i64_slice(s, 14u64, 16u64, raw)?
+        sec = parse_i64_slice(s, 17u64, 19u64, raw)?
+        if s.len() > 19u64 {
+            let tz = s[19u64..s.len()].clone()
+            off = parse_tz_offset(tz)?
+        }
+    }
+    DtParts { year: y, month: m, day: d, hour: h, minute: min, second: sec, offset_min: off }
+}
+
+priv fn parse_i64_slice(s: str, a: u64, b: u64, raw: str) -> i64 fails { VshError } {
+    let part = s[a..b].clone()
+    std.num.parse_i64(part) catch {
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid datetime '${raw}'", trace: [] },
+        std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "datetime overflow '${raw}'", trace: [] },
+    }
+}
+
+/// Parses timezone offset like `"Z"`, `"+02:00"`, `"-06:00"`, `"-6"`, or `"+5:30"` into minutes.
+pub fn parse_tz_offset(raw: str) -> i64 fails { VshError } {
+    let s = raw.trim()
+    if s.is_empty() || s == "Z" || s == "z" || s == "UTC" || s == "utc" {
+        return 0i64
+    }
+    let sign = 1i64
+    let start = 0u64
+    if s.byte(0u64) == 45u8 { sign = -1i64; start = 1u64 }
+    else if s.byte(0u64) == 43u8 { sign = 1i64; start = 1u64 }
+    let body = s[start..s.len()].clone()
+    let colon_opt: Option<u64> = try { Option.Some(body.find(":")?) } catch { NotFound { .. } => Option.None }
+    if colon_opt is .Some(cpos) {
+        let hh = std.num.parse_i64(body[0u64..cpos].clone()) catch {
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid timezone offset '${raw}'", trace: [] },
+            std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "invalid timezone offset '${raw}'", trace: [] },
+        }
+        let mm = std.num.parse_i64(body[(cpos + 1u64)..body.len()].clone()) catch {
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid timezone offset '${raw}'", trace: [] },
+            std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "invalid timezone offset '${raw}'", trace: [] },
+        }
+        return sign * (hh * 60i64 + mm)
+    }
+    let hh = std.num.parse_i64(body) catch {
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid timezone offset '${raw}'", trace: [] },
+        std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "invalid timezone offset '${raw}'", trace: [] },
+    }
+    sign * hh * 60i64
+}
+
+/// Converts a civil date (Y-M-D) to days since 1970-01-01 (Howard Hinnant algorithm).
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr = if m <= 2i64 { y - 1i64 } else { y }
+    let era = if yr >= 0i64 { yr / 400i64 } else { (yr - 399i64) / 400i64 }
+    let yoe = yr - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Converts days since 1970-01-01 back to civil `(year, month, day)`.
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yr = if m <= 2i64 { y + 1i64 } else { y }
+    (yr, m, d)
+}
+
+priv fn dt_to_epoch_secs(dt: DtParts) -> i64 {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    let local_secs = days * 86400i64 + dt.hour * 3600i64 + dt.minute * 60i64 + dt.second
+    local_secs - dt.offset_min * 60i64
+}
+
+priv fn dt_from_epoch_secs(epoch: i64, offset_min: i64) -> DtParts {
+    let local = epoch + offset_min * 60i64
+    let days = if local >= 0i64 { local / 86400i64 } else { (local - 86399i64) / 86400i64 }
+    let rem = local - days * 86400i64
+    let h = rem / 3600i64
+    let m = (rem % 3600i64) / 60i64
+    let s = rem % 60i64
+    let ymd = civil_from_days(days)
+    DtParts { year: ymd.0, month: ymd.1, day: ymd.2, hour: h, minute: m, second: s, offset_min: offset_min }
+}
+
+pub fn dt_add_years(dt: DtParts, years: i64) -> DtParts {
+    let ny = dt.year + years
+    let max_d = days_in_month(ny, dt.month)
+    let nd = if dt.day > max_d { max_d } else { dt.day }
+    DtParts { year: ny, month: dt.month, day: nd, hour: dt.hour, minute: dt.minute, second: dt.second, offset_min: dt.offset_min }
+}
+
+pub fn dt_add_months(dt: DtParts, months: i64) -> DtParts {
+    let total_m = dt.year * 12i64 + (dt.month - 1i64) + months
+    let ny = if total_m >= 0i64 { total_m / 12i64 } else { (total_m - 11i64) / 12i64 }
+    let nm = (total_m - ny * 12i64) + 1i64
+    let max_d = days_in_month(ny, nm)
+    let nd = if dt.day > max_d { max_d } else { dt.day }
+    DtParts { year: ny, month: nm, day: nd, hour: dt.hour, minute: dt.minute, second: dt.second, offset_min: dt.offset_min }
+}
+
+pub fn dt_add_seconds(dt: DtParts, secs: i64) -> DtParts {
+    let ep = dt_to_epoch_secs(dt)
+    dt_from_epoch_secs(ep + secs, dt.offset_min)
+}
+
+pub fn dt_to_utc(dt: DtParts) -> DtParts {
+    let ep = dt_to_epoch_secs(dt)
+    dt_from_epoch_secs(ep, 0i64)
+}
+
+pub fn dt_from_utc(dt: DtParts, target_offset_min: i64) -> DtParts {
+    let ep = dt_to_epoch_secs(dt)
+    dt_from_epoch_secs(ep, target_offset_min)
+}

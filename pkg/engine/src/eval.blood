@@ -59,6 +59,7 @@ pub struct Evaluator {
     priv scopes: Vec<Map<str, Slot>>,
     priv funcs: Map<str, FnDef>,
     priv mod_priv_funcs: Map<str, Map<str, FnDef>>,
+    priv imported_std: Set<str>,
     priv aliases: Map<str, str>,
     priv history_items: Vec<str>,
     priv cd_hooks: Vec<CdHook>,
@@ -154,6 +155,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         scopes: [Map.new()],
         funcs: Map.new(),
         mod_priv_funcs: Map.new(),
+        imported_std: Set.new(),
         aliases: Map.new(),
         history_items: [],
         cd_hooks: [],
@@ -705,9 +707,12 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     || mod_name == "csv"
                     || mod_name == "tsv"
                     || mod_name == "semver"
+                    || mod_name == "log"
+                    || mod_name == "datetime"
                     || mod_name == "util"
                     || mod_name == "help"
                 if known_std {
+                    let _ = ev.imported_std.insert(mod_name)
                     return .Normal(Value.Void)
                 }
             }
@@ -1741,6 +1746,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
     }
     if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
         let fmt = name[6u64..name.len()].clone()
+        ev.require_std_format(fmt, name)?
         let txt_opt: Option<str> = .None
         let csv_opts = CsvOptions { delimiter: if fmt == "tsv" { 9u8 } else { 44u8 }, has_headers: true, columns: [] }
         for a in args {
@@ -1770,6 +1776,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
     }
     if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "emit-csv" || name == "emit-tsv" {
         let fmt = name[5u64..name.len()].clone()
+        ev.require_std_format(fmt, name)?
         let indent = 0u64
         let csv_opts = CsvOptions { delimiter: if fmt == "tsv" { 9u8 } else { 44u8 }, has_headers: true, columns: [] }
         let target_opt: Option<Value> = .None
@@ -1850,6 +1857,45 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         let list_v = target_opt ?? Value.List([])
         let item_v = item_opt ?? Value.Null
         return list_insert_at(list_v, item_v, idx_opt, name == "prepend")?
+    }
+    if name == "log-debug" || name == "log-info" || name == "log-success" || name == "log-warn" || name == "log-error" {
+        ev.require_std_mod("log", name)?
+        let no_color = ev.env_vars.contains("NO_COLOR")
+        let parts: Vec<str> = []
+        for a in args {
+            match a {
+                .Positional(e) => parts.push(Value.to_text(ev.eval_expr(e, .None)?)),
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "no-color" || k == "no_color" { no_color = Value.is_truthy(v) }
+                    else { parts.push(Value.to_text(v)) }
+                },
+            }
+        }
+        return ev.emit_log_line(name, std.text.join(parts, " "), no_color)
+    }
+    if name == "new-datetime" {
+        ev.require_std_mod("datetime", name)?
+        let vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { value: e, .. } => vals.push(ev.eval_expr(e, .None)?),
+            }
+        }
+        return eval_new_datetime(vals)?
+    }
+    if name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
+        ev.require_std_mod("datetime", name)?
+        let vals: Vec<Value> = []
+        if piped_in is .Some(pv) { vals.push(pv.clone()) }
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { value: e, .. } => vals.push(ev.eval_expr(e, .None)?),
+            }
+        }
+        return eval_datetime_op(name, vals)?
     }
     if name == "ok" {
         let v = if !args.is_empty() {
@@ -3060,6 +3106,20 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "parse-semver"
         || name == "emit-semver"
         || name == "bump-semver"
+        || name == "log-debug"
+        || name == "log-info"
+        || name == "log-success"
+        || name == "log-warn"
+        || name == "log-error"
+        || name == "new-datetime"
+        || name == "add-year"
+        || name == "add-month"
+        || name == "add-day"
+        || name == "add-hour"
+        || name == "add-minute"
+        || name == "add-second"
+        || name == "to-utc"
+        || name == "from-utc"
         || name == "read-file"
         || name == "write-file"
         || name == "append"
@@ -3072,6 +3132,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let insensitive = false
     let pre_flag = false
     let no_headers_flag = false
+    let no_color_flag = ev.env_vars.contains("NO_COLOR")
     let columns_opt: Vec<str> = []
     let columns_map_opt: Vec<(str, str)> = []
     let delim_opt: Option<u8> = .None
@@ -3092,6 +3153,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
             .LongOpt { name: oname, value } => {
                 if oname == "insensitive" { insensitive = true }
                 if oname == "no-headers" { no_headers_flag = true }
+                if oname == "no-color" { no_color_flag = true }
                 if oname == "major" || oname == "minor" || oname == "patch" {
                     let amt = if value is .Some(ve) {
                         match ev.eval_expr(ve, .None)? { .Long(n) => n, _ => 1i64 }
@@ -3207,6 +3269,27 @@ priv fn Evaluator.try_value_pipeline_builtin(
         ai += 1u64
     }
 
+    if name == "log-debug" || name == "log-info" || name == "log-success" || name == "log-warn" || name == "log-error" {
+        ev.require_std_mod("log", name)?
+        let parts: Vec<str> = []
+        if piped_in is .Some(pv) { parts.push(Value.to_text(pv)) }
+        for v in vals { parts.push(Value.to_text(v.clone())) }
+        return .Some(ev.emit_log_line(name, std.text.join(parts, " "), no_color_flag))
+    }
+
+    if name == "new-datetime" {
+        ev.require_std_mod("datetime", name)?
+        return .Some(eval_new_datetime(vals)?)
+    }
+
+    if name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
+        ev.require_std_mod("datetime", name)?
+        let all_v: Vec<Value> = []
+        if piped_in is .Some(pv) { all_v.push(pv.clone()) }
+        for v in vals { all_v.push(v.clone()) }
+        return .Some(eval_datetime_op(name, all_v)?)
+    }
+
     if name == "parse-semver" {
         let txt = if !vals.is_empty() {
             Value.to_text(vals[0].clone())
@@ -3261,6 +3344,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
             fail .RuntimeError { code: 1i64, message: "parse requires a format subcommand (json, yaml, toml, ini, csv, tsv)", trace: [] }
         }
         let fmt = Value.to_text(vals[0].clone())
+        ev.require_std_format(fmt, "parse ${fmt}")?
         let txt = if vals.len() >= 2u64 {
             Value.to_text(vals[1].clone())
         } else if piped_in is .Some(pv) {
@@ -3276,6 +3360,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
 
     if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
         let fmt = name[6u64..name.len()].clone()
+        ev.require_std_format(fmt, name)?
         let txt = if !vals.is_empty() {
             Value.to_text(vals[0].clone())
         } else if piped_in is .Some(pv) {
@@ -3294,6 +3379,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
             fail .RuntimeError { code: 1i64, message: "emit requires a format subcommand (json, yaml, toml, ini, csv, tsv)", trace: [] }
         }
         let fmt = Value.to_text(vals[0].clone())
+        ev.require_std_format(fmt, "emit ${fmt}")?
         let val = if vals.len() >= 2u64 {
             vals[1].clone()
         } else if piped_in is .Some(pv) {
@@ -3309,6 +3395,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
 
     if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "emit-csv" || name == "emit-tsv" {
         let fmt = name[5u64..name.len()].clone()
+        ev.require_std_format(fmt, name)?
         let val = if !vals.is_empty() {
             vals[0].clone()
         } else if piped_in is .Some(pv) {
@@ -4001,4 +4088,101 @@ priv fn Evaluator.import_module_stmts(
         }
     }
     ev.funcs = next_funcs
+}
+
+// --- std/* Module Gating, std/log & std/datetime Helpers ---
+
+priv fn Evaluator.require_std_mod(ev: Evaluator, mod_name: str, cmd: str) fails { VshError } {
+    if !ev.imported_std.contains(mod_name) {
+        fail .RuntimeError { code: 1i64, message: "'${cmd}' requires 'import std/${mod_name}'", trace: [] }
+    }
+}
+
+priv fn Evaluator.require_std_format(ev: Evaluator, fmt: str, cmd: str) fails { VshError } {
+    if fmt == "json" || fmt == "yaml" || fmt == "toml" {
+        ev.require_std_mod(fmt, cmd)?
+    }
+}
+
+priv fn Evaluator.emit_log_line(mut ev: Evaluator, level_cmd: str, msg: str, no_color: bool) -> Value {
+    let tag = if level_cmd == "log-debug" { "DEBUG" }
+        else if level_cmd == "log-info" { "INFO" }
+        else if level_cmd == "log-success" { "OK" }
+        else if level_cmd == "log-warn" { "WARN" }
+        else { "ERROR" }
+    let color = if level_cmd == "log-debug" { "90" }
+        else if level_cmd == "log-info" { "36" }
+        else if level_cmd == "log-success" { "32" }
+        else if level_cmd == "log-warn" { "33" }
+        else { "31" }
+    let line = if no_color {
+        "[${tag}] ${msg}\n"
+    } else {
+        let esc = std.bytes.Bytes.new()
+        esc.push_byte(27u8)
+        let e = esc.to_str() catch { std.Malformed { .. } => "" }
+        "${e}[${color}m[${tag}]${e}[0m ${msg}\n"
+    }
+    ev.stdout_buf.push_str(line)
+    Value.Str(line)
+}
+
+priv fn eval_new_datetime(vals: Vec<Value>) -> Value fails { VshError } {
+    if vals.is_empty() {
+        return Value.DateTime("1970-01-01T00:00:00Z")
+    }
+    if vals.len() == 1u64 {
+        let dt = parse_dt(Value.to_text(vals[0u64].clone()))?
+        return Value.DateTime(format_dt(dt))
+    }
+    if vals.len() < 3u64 {
+        fail .RuntimeError { code: 1i64, message: "new-datetime expects (iso_string) or (year, month, day [, hour, min, sec, offset])", trace: [] }
+    }
+    let y = match vals[0u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "new-datetime year must be an integer", trace: [] } }
+    let m = match vals[1u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "new-datetime month must be an integer", trace: [] } }
+    let d = match vals[2u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "new-datetime day must be an integer", trace: [] } }
+    let h = if vals.len() >= 4u64 { match vals[3u64] { .Long(n) => n, _ => 0i64 } } else { 0i64 }
+    let min = if vals.len() >= 5u64 { match vals[4u64] { .Long(n) => n, _ => 0i64 } } else { 0i64 }
+    let sec = if vals.len() >= 6u64 { match vals[5u64] { .Long(n) => n, _ => 0i64 } } else { 0i64 }
+    let off = if vals.len() >= 7u64 {
+        match vals[6u64].clone() {
+            .Long(n) => n * 60i64,
+            other => parse_tz_offset(Value.to_text(other))?,
+        }
+    } else { 0i64 }
+    Value.DateTime(format_dt(DtParts { year: y, month: m, day: d, hour: h, minute: min, second: sec, offset_min: off }))
+}
+
+priv fn eval_datetime_op(op: str, vals: Vec<Value>) -> Value fails { VshError } {
+    if vals.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "${op} requires a datetime argument", trace: [] }
+    }
+    let dt = parse_dt(Value.to_text(vals[0u64].clone()))?
+    if op == "to-utc" {
+        return Value.DateTime(format_dt(dt_to_utc(dt)))
+    }
+    if op == "from-utc" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "from-utc requires a timezone offset (e.g. '-06:00' or -6)", trace: [] }
+        }
+        let off_min = match vals[1u64].clone() {
+            .Long(h) => h * 60i64,
+            other => parse_tz_offset(Value.to_text(other))?,
+        }
+        return Value.DateTime(format_dt(dt_from_utc(dt, off_min)))
+    }
+    if vals.len() < 2u64 {
+        fail .RuntimeError { code: 1i64, message: "${op} requires an amount", trace: [] }
+    }
+    let amt = match vals[1u64] {
+        .Long(n) => n,
+        _ => fail .RuntimeError { code: 1i64, message: "${op} amount must be an integer", trace: [] },
+    }
+    let res = if op == "add-year" { dt_add_years(dt, amt) }
+        else if op == "add-month" { dt_add_months(dt, amt) }
+        else if op == "add-day" { dt_add_seconds(dt, amt * 86400i64) }
+        else if op == "add-hour" { dt_add_seconds(dt, amt * 3600i64) }
+        else if op == "add-minute" { dt_add_seconds(dt, amt * 60i64) }
+        else { dt_add_seconds(dt, amt) }
+    Value.DateTime(format_dt(res))
 }

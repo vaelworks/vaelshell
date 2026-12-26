@@ -380,18 +380,26 @@ let ok = $count > 0 ? true : false
 
 ---
 
-## 8. Data Serialization (`parse-*` / `emit-*` and `parse` / `emit`)
+## 8. Standard Library Modules (`std/*`)
 
-Records are pure data (no methods) and always preserve key insertion order (`ordered_map`). Serialization supports both `kebab-case` functions and `parse`/`emit` subcommands:
+Standard library modules are imported with `import std/<name>`:
 
-- **Parse:** `parse-json` / `parse json`, `parse-yaml` / `parse yaml`, `parse-toml` / `parse toml`, `parse-ini` / `parse ini`, `parse-csv` / `parse csv`, `parse-tsv` / `parse tsv`
-- **Emit:** `emit-json` / `emit json` (`--indent N`), `emit-yaml` / `emit yaml`, `emit-toml` / `emit toml`, `emit-ini` / `emit ini`, `emit-csv` / `emit csv`, `emit-tsv` / `emit tsv`
-- **CSV / TSV options:** headers are enabled by default (returning `list[record]`); pass `--no-headers` for `list[list[string]]`, `--columns ["a", "b"]` to set/select column names, and `--delimiter ";"` to override the delimiter.
+- **`std/json`:** `parse-json` / `parse json`, `emit-json` / `emit json` (`--indent N`)
+- **`std/yaml`:** `parse-yaml` / `parse yaml`, `emit-yaml` / `emit yaml`
+- **`std/toml`:** `parse-toml` / `parse toml`, `emit-toml` / `emit toml`
+- **`std/ini`, `std/csv`, `std/tsv`, `std/semver`:** `parse-*` / `emit-*` (CSV/TSV support `--no-headers`, `--columns`, `--delimiter`; SemVer supports `bump-semver`)
+- **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
+- **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
 
 ```vsh
+import std/json
+import std/log
+import std/datetime
+
 let obj = '{"a":1,"b":2}' | parse-json
 let pretty = $obj | emit-json --indent 4
-let cfg = $ini_text | parse ini
+let dt = new-datetime(2026, 1, 31, 12, 0, 0) | add-month 1 | from-utc "-06:00"
+log-info "scheduled: $dt"
 ```
 
 ---
