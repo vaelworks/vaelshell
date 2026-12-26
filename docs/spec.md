@@ -85,6 +85,7 @@ git log --oneline \
 | `secret[byte]` | Redacted secret byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads bytes; `.clear()` zeroes bytes in place) |
 | `duration` | Time span (e.g. `250ms`, `5s`, `2m`) |
 | `datetime` | Timestamp / calendar date-time |
+| `semver` | Semantic version record `{ major, minor, patch, pre, build, prefix }` supporting `>`, `>=`, `<`, `<=`, `==`, `!=`, `parse-semver`, `emit-semver`, and `bump-semver` |
 
 ### Composite & Special Types
 | Type | Description |
@@ -346,8 +347,10 @@ let ok = $count > 0 ? true : false
   - Predicates: `is-file`, `is-dir`, `is-empty`, `is-null`, `is-undefined`.
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Secrets: `secret(...)`, `unprotect($secret)`.
-  - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `alias`, `readline` (mirrors shell readline with history integration), `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
+  - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
     - `cd` hooks receive `(oldpath, newpath)` and may return `void`, `null`, or `string`. When `pre = true` and a `string` is returned, it overrides the actual destination path.
+    - `$PWD`, `$CWD`, `$LAST_EXIT_CODE` (and `$env.LAST_EXIT_CODE`) are updated automatically; `~` expands to the user's home directory in paths.
+  - Modules & imports: `module std/help { ... }` and `import std/json`, `import std/util`, or local file paths.
 
 ### `try` / `catch`, `result[T, error]`, `ok`, and `fail`
 - Non-zero command exit codes convert into an `error` record (`{ message, code, trace }`).

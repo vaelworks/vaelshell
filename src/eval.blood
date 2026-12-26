@@ -57,6 +57,7 @@ priv enum Flow {
 pub struct Evaluator {
     priv scopes: Vec<Map<str, Slot>>,
     priv funcs: Map<str, FnDef>,
+    priv modules: Map<str, Vec<Stmt>>,
     priv aliases: Map<str, str>,
     priv history_items: Vec<str>,
     priv cd_hooks: Vec<CdHook>,
@@ -138,6 +139,7 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
     }
     env_map.insert("PWD", initial_cwd.clone())
     env_map.insert("CWD", initial_cwd.clone())
+    env_map.insert("LAST_EXIT_CODE", "0")
     let hname = env_map.lookup("HOSTNAME")
         ?? env_map.lookup("COMPUTERNAME")
         ?? (std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "localhost", std.Malformed { .. } => "localhost" }).trim()
@@ -149,6 +151,7 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
     let ev = Evaluator {
         scopes: [Map.new()],
         funcs: Map.new(),
+        modules: Map.new(),
         aliases: Map.new(),
         history_items: [],
         cd_hooks: [],
@@ -209,6 +212,23 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         stdout: out_s,
         stderr: err_s,
     }
+}
+
+priv fn Evaluator.set_last_code(mut ev: Evaluator, code: i64) {
+    ev.last_code = code
+    ev.env_vars.insert("LAST_EXIT_CODE", "${code}")
+}
+
+priv fn Evaluator.resolve_user_path(ev: Evaluator, path: str) -> str {
+    let home = ev.env_vars.lookup("HOME") ?? (ev.env_vars.lookup("USERPROFILE") ?? "")
+    let expanded = if path == "~" && !home.is_empty() {
+        home
+    } else if path.starts_with("~/") && !home.is_empty() {
+        std.path.join(home, path[2u64..path.len()].clone())
+    } else {
+        path.clone()
+    }
+    resolve_path(ev.cwd, expanded)
 }
 
 priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
@@ -636,6 +656,52 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         .ContinueStmt { .. } => .Continuing,
         .FallthroughStmt { .. } => .FallingThrough,
         .BlockStmt { body, .. } => ev.exec_block_stmts(body, true)?,
+        .ModuleStmt { name, body, .. } => {
+            ev.modules.insert(name.clone(), body.clone())
+            .Normal(Value.Void)
+        },
+        .ImportStmt { path, .. } => {
+            if ev.modules.lookup(path) is .Some(mbody) {
+                let _ = ev.exec_block_stmts(mbody, false)?
+                return .Normal(Value.Void)
+            }
+            if path.starts_with("std/") {
+                let mod_name = path[4u64..path.len()].clone()
+                let known_std = mod_name == "json"
+                    || mod_name == "yaml"
+                    || mod_name == "toml"
+                    || mod_name == "ini"
+                    || mod_name == "csv"
+                    || mod_name == "tsv"
+                    || mod_name == "semver"
+                    || mod_name == "util"
+                    || mod_name == "help"
+                if known_std {
+                    return .Normal(Value.Void)
+                }
+            }
+            let resolved = ev.resolve_user_path(path)
+            let ex = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
+            let final_path = if ex { resolved } else { ev.resolve_user_path("${path}.vsh") }
+            let src = std.sys.Fs.read_text(final_path) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot find module '${path}'", trace: [] },
+                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${final_path}'", trace: [] },
+            }
+            let stmts = parse_program(src)?
+            let _ = ev.exec_block_stmts(stmts, false)?
+            .Normal(Value.Void)
+        },
+        .SourceStmt { path, .. } => {
+            let p_str = Value.to_text(ev.eval_expr(path, .None)?)
+            let resolved = ev.resolve_user_path(p_str)
+            let src = std.sys.Fs.read_text(resolved) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "source: cannot read '${resolved}'", trace: [] },
+                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "source: invalid UTF-8 in '${resolved}'", trace: [] },
+            }
+            let stmts = parse_program(src)?
+            let _ = ev.exec_block_stmts(stmts, false)?
+            .Normal(Value.Void)
+        },
         .ExprStmt { expr, .. } => {
             let v = ev.eval_expr(expr, .None)?
             .Normal(v)
@@ -979,6 +1045,10 @@ priv fn eval_binary_op(op: str, lv: Value, rv: Value) -> Value fails { VshError 
             (.Long(a), .Double(b)) => Value.Bool(cmp_f64(op, a.to_f64(), b)),
             (.Double(a), .Long(b)) => Value.Bool(cmp_f64(op, a, b.to_f64())),
             (.Str(a), .Str(b)) => Value.Bool(cmp_str(op, a, b)),
+            (.SemVer { major: a1, minor: b1, patch: c1, pre: p1, .. }, .SemVer { major: a2, minor: b2, patch: c2, pre: p2, .. }) => {
+                let ord = compare_semver(a1, b1, c1, p1, a2, b2, c2, p2)
+                Value.Bool(cmp_i64(op, ord, 0i64))
+            },
             _ => fail .RuntimeError { code: 1i64, message: "invalid operands for '${op}'", trace: [] },
         }
     }
@@ -1087,9 +1157,17 @@ priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { st
                 let j = start
                 while j < len {
                     let c = raw.byte(j)
-                    let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 46u8
-                    if !ok { break }
-                    j += 1u64
+                    let is_id = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+                    if is_id {
+                        j += 1u64
+                    } else if c == 46u8 && j + 1u64 < len {
+                        let nc = raw.byte(j + 1u64)
+                        let next_is_id = (nc >= 65u8 && nc <= 90u8) || (nc >= 97u8 && nc <= 122u8) || (nc >= 48u8 && nc <= 57u8) || nc == 95u8
+                        if !next_is_id { break }
+                        j += 1u64
+                    } else {
+                        break
+                    }
                 }
                 let path = raw[start..j].clone()
                 let val = ev.resolve_interp_path(path)
@@ -1547,6 +1625,56 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             total - offset
         }
         return Value.Slice { source_var: src_var, offset: offset, len: slen }
+    }
+    if name == "parse-semver" {
+        let txt = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return parse_semver_value(txt)?
+    }
+    if name == "emit-semver" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else if piped_in is .Some(pv) {
+            pv
+        } else { Value.Null }
+        return Value.Str(emit_semver_value(v)?)
+    }
+    if name == "bump-semver" {
+        let target_opt: Option<Value> = piped_in.clone()
+        let bm: Option<i64> = .None
+        let bn: Option<i64> = .None
+        let bp: Option<i64> = .None
+        let npre: Option<str> = .None
+        let nbld: Option<str> = .None
+        let npfx: Option<str> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    if target_opt.is_none() { target_opt = .Some(ev.eval_expr(e, .None)?) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "major" { bm = .Some(match v { .Long(n) => n, .Bool(b) => if b { 1i64 } else { 0i64 }, _ => 1i64 }) }
+                    else if k == "minor" { bn = .Some(match v { .Long(n) => n, .Bool(b) => if b { 1i64 } else { 0i64 }, _ => 1i64 }) }
+                    else if k == "patch" { bp = .Some(match v { .Long(n) => n, .Bool(b) => if b { 1i64 } else { 0i64 }, _ => 1i64 }) }
+                    else if k == "pre" { npre = .Some(Value.to_text(v)) }
+                    else if k == "build" { nbld = .Some(Value.to_text(v)) }
+                    else if k == "prefix" { npfx = .Some(Value.to_text(v)) }
+                    else if target_opt.is_none() { target_opt = .Some(v) }
+                },
+            }
+        }
+        let target = target_opt ?? fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver value", trace: [] }
+        return bump_semver_value(target, bm, bn, bp, npre, nbld, npfx)?
     }
     if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
         let fmt = name[6u64..name.len()].clone()
@@ -2132,7 +2260,7 @@ priv fn Evaluator.eval_command(
     piped_in: Option<Value>,
     builtin_only: bool,
 ) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
-    ev.last_code = 0i64
+    ev.set_last_code(0i64)
     ev.history_items.push(name.clone())
 
     if !builtin_only && name == "builtin" {
@@ -2280,7 +2408,7 @@ priv fn Evaluator.eval_command(
     }
 
     if ext_out is .Some(out) {
-        ev.last_code = out.code.to_i64()
+        ev.set_last_code(out.code.to_i64())
         let out_text = out.text()
         let err_text = out.error_text()
         if !err_text.is_empty() {
@@ -2430,11 +2558,11 @@ priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirect
 
 priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     if name == "true" {
-        ev.last_code = 0i64
+        ev.set_last_code(0i64)
         return .Some(Value.Bool(true))
     }
     if name == "false" {
-        ev.last_code = 1i64
+        ev.set_last_code(1i64)
         return .Some(Value.Bool(false))
     }
     if name == "exit" {
@@ -2495,7 +2623,7 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
             let _ = try { targs.pop()? } catch { NotFound { .. } => "" }
         }
         let ok = eval_test_builtin(ev.cwd, targs)
-        ev.last_code = if ok { 0i64 } else { 1i64 }
+        ev.set_last_code(if ok { 0i64 } else { 1i64 })
         return .Some(Value.Bool(ok))
     }
     if name == "print" || name == "println" {
@@ -2603,12 +2731,12 @@ priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys
     } else {
         target.clone()
     }
-    let resolved = resolve_path(ev.cwd, dest)
+    let resolved = ev.resolve_user_path(dest)
     ev.change_dir_with_hooks(resolved, "cd", false)?
 }
 
 priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
-    let resolved = resolve_path(ev.cwd, target)
+    let resolved = ev.resolve_user_path(target)
     ev.change_dir_with_hooks(resolved, "pushd", true)?
 }
 
@@ -2882,6 +3010,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "emit-csv"
         || name == "parse-tsv"
         || name == "emit-tsv"
+        || name == "parse-semver"
+        || name == "emit-semver"
+        || name == "bump-semver"
         || name == "read-file"
         || name == "write-file"
         || name == "append"
@@ -2900,6 +3031,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let encoding_opt = "utf-8"
     let indent_opt = 0u64
     let index_opt: Option<i64> = .None
+    let sv_major: Option<i64> = .None
+    let sv_minor: Option<i64> = .None
+    let sv_patch: Option<i64> = .None
+    let sv_pre: Option<str> = .None
+    let sv_build: Option<str> = .None
+    let sv_prefix: Option<str> = .None
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
     let ai = 0u64
@@ -2908,7 +3045,45 @@ priv fn Evaluator.try_value_pipeline_builtin(
             .LongOpt { name: oname, value } => {
                 if oname == "insensitive" { insensitive = true }
                 if oname == "no-headers" { no_headers_flag = true }
-                if oname == "pre" {
+                if oname == "major" || oname == "minor" || oname == "patch" {
+                    let amt = if value is .Some(ve) {
+                        match ev.eval_expr(ve, .None)? { .Long(n) => n, _ => 1i64 }
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            let peek_v = ev.eval_expr(ne, .None)?
+                            match peek_v {
+                                .Long(n) => { ai += 1u64; n },
+                                _ => 1i64,
+                            }
+                        } else { 1i64 }
+                    } else { 1i64 }
+                    if oname == "major" { sv_major = .Some(amt) }
+                    else if oname == "minor" { sv_minor = .Some(amt) }
+                    else { sv_patch = .Some(amt) }
+                }
+                if oname == "pre" && name == "bump-semver" {
+                    let pv = if value is .Some(ve) {
+                        Value.to_text(ev.eval_expr(ve, .None)?)
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            Value.to_text(ev.eval_expr(ne, .None)?)
+                        } else { "" }
+                    } else { "" }
+                    sv_pre = .Some(pv)
+                }
+                if oname == "build" || oname == "prefix" {
+                    let pv = if value is .Some(ve) {
+                        Value.to_text(ev.eval_expr(ve, .None)?)
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            Value.to_text(ev.eval_expr(ne, .None)?)
+                        } else { "" }
+                    } else { "" }
+                    if oname == "build" { sv_build = .Some(pv) } else { sv_prefix = .Some(pv) }
+                }
+                if oname == "pre" && name != "bump-semver" {
                     pre_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
                 }
                 if oname == "encoding" {
@@ -2983,6 +3158,35 @@ priv fn Evaluator.try_value_pipeline_builtin(
             },
         }
         ai += 1u64
+    }
+
+    if name == "parse-semver" {
+        let txt = if !vals.is_empty() {
+            Value.to_text(vals[0].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return .Some(parse_semver_value(txt)?)
+    }
+
+    if name == "emit-semver" {
+        let val = if !vals.is_empty() {
+            vals[0].clone()
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else { Value.Null }
+        return .Some(Value.Str(emit_semver_value(val)?))
+    }
+
+    if name == "bump-semver" {
+        let val = if piped_in is .Some(pv) {
+            pv.clone()
+        } else if !vals.is_empty() {
+            vals[0].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver value", trace: [] }
+        }
+        return .Some(bump_semver_value(val, sv_major, sv_minor, sv_patch, sv_pre, sv_build, sv_prefix)?)
     }
 
     if name == "read-file" {
@@ -3461,7 +3665,8 @@ priv fn eval_parse_format(fmt: str, text: str) -> Value fails { VshError } {
     if fmt == "yaml" { return parse_yaml_value(text)? }
     if fmt == "toml" { return parse_toml_value(text)? }
     if fmt == "ini" { return parse_ini_value(text) }
-    fail .RuntimeError { code: 1i64, message: "unknown parse format '${fmt}' (expected json, yaml, toml, or ini)", trace: [] }
+    if fmt == "semver" { return parse_semver_value(text)? }
+    fail .RuntimeError { code: 1i64, message: "unknown parse format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, or semver)", trace: [] }
 }
 
 priv fn eval_emit_format(fmt: str, val: Value, indent: u64) -> str fails { VshError } {
@@ -3469,7 +3674,8 @@ priv fn eval_emit_format(fmt: str, val: Value, indent: u64) -> str fails { VshEr
     if fmt == "yaml" { return stringify_yaml_value(val) }
     if fmt == "toml" { return stringify_toml_value(val) }
     if fmt == "ini" { return stringify_ini_value(val) }
-    fail .RuntimeError { code: 1i64, message: "unknown emit format '${fmt}' (expected json, yaml, toml, or ini)", trace: [] }
+    if fmt == "semver" { return emit_semver_value(val)? }
+    fail .RuntimeError { code: 1i64, message: "unknown emit format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, or semver)", trace: [] }
 }
 
 priv fn list_insert_at(target: Value, item: Value, idx_opt: Option<i64>, is_prepend: bool) -> Value fails { VshError } {
@@ -3521,7 +3727,7 @@ priv fn value_to_columns(v: Value) -> Vec<str> {
 }
 
 priv fn Evaluator.do_read_file(ev: Evaluator, path: str, encoding: str) -> Value needs { std.sys.Fs } fails { VshError } {
-    let resolved = resolve_path(ev.cwd, path)
+    let resolved = ev.resolve_user_path(path)
     let raw = std.sys.Fs.read(resolved) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read file '${resolved}'", trace: [] },
     }
@@ -3536,7 +3742,7 @@ priv fn Evaluator.do_read_file(ev: Evaluator, path: str, encoding: str) -> Value
 }
 
 priv fn Evaluator.do_write_file(ev: Evaluator, path: str, content_v: Value, encoding: str) needs { std.sys.Fs } fails { VshError } {
-    let resolved = resolve_path(ev.cwd, path)
+    let resolved = ev.resolve_user_path(path)
     let bytes: Vec<u8> = if ascii_lower(encoding) == "binary" {
         match content_v {
             .Binary(b) => b,

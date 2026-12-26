@@ -74,6 +74,7 @@ priv fn write_json_value(mut w: std.json.Writer, v: Value) {
         .Str(s) => w.str(s),
         .Duration(ms) => w.str("${ms}ms"),
         .DateTime(s) => w.str(s),
+        .SemVer { .. } => w.str(Value.to_text(v.clone())),
         .Binary(b) => w.str(std.text.from_utf8_lossy(b)),
         .Secret { .. } => w.str("*******"),
         .ClosureVal { .. } => w.str("<closure>"),
@@ -898,5 +899,156 @@ priv fn push_padded_cell(mut out: std.bytes.Bytes, text: str, width: u64) {
         for _ in 0..(width - text.len()) {
             out.push_byte(32u8)
         }
+    }
+}
+
+// --- SemVer (`parse-semver`, `emit-semver`, `bump-semver`, comparisons) ---
+
+pub fn parse_semver_value(raw: str) -> Value fails { VshError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "empty semver string", trace: [] }
+    }
+    // Extract leading non-digit prefix (e.g. "v" or "V")
+    let i = 0u64
+    while i < s.len() && !(s.byte(i) >= 48u8 && s.byte(i) <= 57u8) {
+        i += 1u64
+    }
+    let prefix = s[0u64..i].clone()
+    let rest = s[i..s.len()].clone()
+
+    // Split +build
+    let build = ""
+    let plus_opt: Option<u64> = try { Option.Some(rest.find("+")?) } catch { NotFound { .. } => Option.None }
+    if plus_opt is .Some(ppos) {
+        build = rest[(ppos + 1u64)..rest.len()].clone()
+        rest = rest[0u64..ppos].clone()
+    }
+
+    // Split -pre
+    let pre = ""
+    let dash_opt: Option<u64> = try { Option.Some(rest.find("-")?) } catch { NotFound { .. } => Option.None }
+    if dash_opt is .Some(dpos) {
+        pre = rest[(dpos + 1u64)..rest.len()].clone()
+        rest = rest[0u64..dpos].clone()
+    }
+
+    let parts = rest.split(".")
+    if parts.len() != 3u64 {
+        fail .RuntimeError { code: 1i64, message: "invalid semver '${raw}': expected MAJOR.MINOR.PATCH", trace: [] }
+    }
+    let maj = std.num.parse_i64(parts[0u64]) catch {
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid semver major '${parts[0u64]}'", trace: [] },
+        std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "semver major overflow", trace: [] },
+    }
+    let min = std.num.parse_i64(parts[1u64]) catch {
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid semver minor '${parts[1u64]}'", trace: [] },
+        std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "semver minor overflow", trace: [] },
+    }
+    let pat = std.num.parse_i64(parts[2u64]) catch {
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid semver patch '${parts[2u64]}'", trace: [] },
+        std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "semver patch overflow", trace: [] },
+    }
+    if maj < 0i64 || min < 0i64 || pat < 0i64 {
+        fail .RuntimeError { code: 1i64, message: "semver components must be non-negative", trace: [] }
+    }
+    Value.SemVer { major: maj, minor: min, patch: pat, pre: pre, build: build, prefix: prefix }
+}
+
+pub fn emit_semver_value(v: Value) -> str fails { VshError } {
+    match v {
+        .SemVer { .. } => Value.to_text(v),
+        .Record(m) => {
+            let maj = match m.lookup("major") ?? Value.Long(0i64) { .Long(n) => n, _ => 0i64 }
+            let min = match m.lookup("minor") ?? Value.Long(0i64) { .Long(n) => n, _ => 0i64 }
+            let pat = match m.lookup("patch") ?? Value.Long(0i64) { .Long(n) => n, _ => 0i64 }
+            let pre = Value.to_text(m.lookup("pre") ?? Value.Str(""))
+            let bld = Value.to_text(m.lookup("build") ?? Value.Str(""))
+            let pfx = Value.to_text(m.lookup("prefix") ?? Value.Str(""))
+            Value.to_text(Value.SemVer { major: maj, minor: min, patch: pat, pre: pre, build: bld, prefix: pfx })
+        },
+        other => fail .RuntimeError { code: 1i64, message: "emit-semver requires a semver value, got ${Value.type_name(other)}", trace: [] },
+    }
+}
+
+/// Compares two SemVer values according to SemVer 2.0.0 precedence (-1, 0, or 1).
+pub fn compare_semver(
+    a_maj: i64, a_min: i64, a_pat: i64, a_pre: str,
+    b_maj: i64, b_min: i64, b_pat: i64, b_pre: str,
+) -> i64 {
+    if a_maj != b_maj { return if a_maj < b_maj { -1i64 } else { 1i64 } }
+    if a_min != b_min { return if a_min < b_min { -1i64 } else { 1i64 } }
+    if a_pat != b_pat { return if a_pat < b_pat { -1i64 } else { 1i64 } }
+    if a_pre == b_pre { return 0i64 }
+    // Release (no pre) > Pre-release
+    if a_pre.is_empty() { return 1i64 }
+    if b_pre.is_empty() { return -1i64 }
+
+    let ap = a_pre.split(".")
+    let bp = b_pre.split(".")
+    let min_len = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0..min_len {
+        let sa = ap[i]
+        let sb = bp[i]
+        if sa == sb { continue }
+        let na: Option<i64> = try { Option.Some(std.num.parse_i64(sa)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+        let nb: Option<i64> = try { Option.Some(std.num.parse_i64(sb)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+        match (na, nb) {
+            (.Some(x), .Some(y)) => return if x < y { -1i64 } else { 1i64 },
+            (.Some(_), .None) => return -1i64,
+            (.None, .Some(_)) => return 1i64,
+            (.None, .None) => return if sa < sb { -1i64 } else { 1i64 },
+        }
+    }
+    if ap.len() < bp.len() { -1i64 } else if ap.len() > bp.len() { 1i64 } else { 0i64 }
+}
+
+pub fn bump_semver_value(
+    v: Value,
+    bump_major: Option<i64>,
+    bump_minor: Option<i64>,
+    bump_patch: Option<i64>,
+    new_pre: Option<str>,
+    new_build: Option<str>,
+    new_prefix: Option<str>,
+) -> Value fails { VshError } {
+    let base = match v {
+        .SemVer { .. } => v,
+        .Str(s) => parse_semver_value(s)?,
+        other => fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver or string, got ${Value.type_name(other)}", trace: [] },
+    }
+    match base {
+        .SemVer { major, minor, patch, pre, build, prefix } => {
+            let maj = major
+            let min = minor
+            let pat = patch
+            let pr = pre.clone()
+            let bld = build.clone()
+            let pfx = prefix.clone()
+
+            if bump_major is .Some(dm) {
+                maj += dm
+                min = 0i64
+                pat = 0i64
+                pr = ""
+                bld = ""
+            }
+            if bump_minor is .Some(dn) {
+                min += dn
+                pat = 0i64
+                pr = ""
+                bld = ""
+            }
+            if bump_patch is .Some(dp) {
+                pat += dp
+                pr = ""
+                bld = ""
+            }
+            if new_pre is .Some(p) { pr = p.clone() }
+            if new_build is .Some(b) { bld = b.clone() }
+            if new_prefix is .Some(px) { pfx = px.clone() }
+            Value.SemVer { major: maj, minor: min, patch: pat, pre: pr, build: bld, prefix: pfx }
+        },
+        _ => base,
     }
 }

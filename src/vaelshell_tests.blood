@@ -515,3 +515,41 @@ print $tbl
         assert out.stdout == "User Name | ZIP  \n----------+------\nAda       | 00123\nBob       | 90210\n"
     }
 }
+
+test "semver parse emit bump compare LAST_EXIT_CODE tilde source module and import" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/home/u/proj")?
+        std.sys.write_text("/home/u/lib.vsh", "let sourced_val = \"from-home\"\n")?
+        let out = eval_source(r#"
+export HOME := "/home/u"
+let v1 = parse-semver("v1.2.3-alpha.1+build.9")
+let v2 = parse-semver("v1.2.3")
+let v3 = bump-semver $v1 --major 3
+let emitted = $v3 | emit-semver
+let lt_ok = $v1 < $v2
+let gt_ok = $v3 > $v2
+
+false
+let code1 = "$LAST_EXIT_CODE:$env.LAST_EXIT_CODE"
+true
+let code2 = "$LAST_EXIT_CODE"
+
+source ~/lib.vsh
+cd ~/proj
+let p_home = pwd()
+
+import std/json
+import std/util
+module std/help {
+  fn help-banner() string {
+    "vaelshell-help"
+  }
+}
+import std/help
+let hb = help-banner()
+
+println "$v1.major.$v1.minor.$v1.patch|$v1.pre|$v1.build|$v1.prefix|$emitted|$lt_ok|$gt_ok|$code1|$code2|$sourced_val|$p_home|$hb"
+"#, test_opts())?
+        assert out.stdout == "1.2.3|alpha.1|build.9|v|v4.0.0|true|true|1:1|0|from-home|/home/u/proj|vaelshell-help\n"
+    }
+}

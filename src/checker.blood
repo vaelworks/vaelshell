@@ -258,6 +258,15 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
             for s in body { c.check_stmt(s)? }
             c.pop_scope()
         },
+        .ImportStmt { .. } => (),
+        .ModuleStmt { body, .. } => {
+            c.push_scope()
+            for s in body { c.check_stmt(s)? }
+            c.pop_scope()
+        },
+        .SourceStmt { path, line, col } => {
+            c.check_expr(path, line, col)?
+        },
         .ExprStmt { expr, line, col } => {
             c.check_expr(expr, line, col)?
         },

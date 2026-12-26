@@ -92,6 +92,9 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { VshError } {
         .KwFor => p.parse_for()?,
         .KwWhile => p.parse_while()?,
         .KwTry => p.parse_try_stmt()?,
+        .KwImport => p.parse_import()?,
+        .KwModule => p.parse_module()?,
+        .KwSource => p.parse_source()?,
         .KwReturn => {
             let t = p.advance()
             if p.peek().kind == .Newline || p.peek().kind == .Semi || p.peek().kind == .RBrace || p.peek().kind == .Eof {
@@ -229,6 +232,42 @@ priv fn Parser.try_parse_ident_assign(mut p: Parser) -> Option<Stmt> fails { Vsh
     }
     p.pos = saved
     .None
+}
+
+priv fn Parser.parse_import(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let path = if p.peek().kind == .StrDouble || p.peek().kind == .StrSingle {
+        p.advance().text
+    } else {
+        p.parse_module_path()?
+    }
+    Stmt.ImportStmt { path: path, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_module(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let name = p.parse_module_path()?
+    let body = p.parse_block()?
+    Stmt.ModuleStmt { name: name, body: body, line: kw.line, col: kw.col }
+}
+
+priv fn Parser.parse_module_path(mut p: Parser) -> str fails { VshError } {
+    let buf = std.bytes.Bytes.new()
+    let first = p.expect(.Ident, "expected module path")?
+    buf.push_str(first.text)
+    while p.peek().kind == .Slash || p.peek().kind == .Dot {
+        let sep = p.advance()
+        buf.push_str(sep.text)
+        let seg = p.expect(.Ident, "expected module path segment")?
+        buf.push_str(seg.text)
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn Parser.parse_source(mut p: Parser) -> Stmt fails { VshError } {
+    let kw = p.advance()
+    let path_expr = p.parse_cmd_word()?
+    Stmt.SourceStmt { path: path_expr, line: kw.line, col: kw.col }
 }
 
 priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
