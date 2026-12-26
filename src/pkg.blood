@@ -1,0 +1,220 @@
+namespace vaelshell
+
+/// Parsed Git / GitHub package specification for `vsh pkg add`.
+@derive(Eq)
+pub struct PkgSpec {
+    pub url: str,
+    pub name: str,
+    pub version: str,
+    pub subpath: str,
+}
+
+/// Parses specs like `gh:owner/repo@v1.0.0`, `github:owner/repo@dev`, or full git URLs.
+pub fn parse_pkg_spec(raw: str, subpath: str, name_override: str) -> PkgSpec fails { VshError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "pkg spec cannot be empty", trace: [] }
+    }
+
+    // Split optional @version (after the last '@' that isn't part of git@host:)
+    let spec_part = s.clone()
+    let version = ""
+    let search_from = if s.starts_with("git@") { 4u64 } else { 0u64 }
+    let at_opt: Option<u64> = try { Option.Some(s.find_from("@", search_from)?) } catch { NotFound { .. } => Option.None }
+    if at_opt is .Some(apos) {
+        spec_part = s[0u64..apos].clone()
+        version = s[(apos + 1u64)..s.len()].clone()
+    }
+
+    let url = if spec_part.starts_with("gh:") {
+        let slug = spec_part[3u64..spec_part.len()].clone()
+        "https://github.com/${slug}.git"
+    } else if spec_part.starts_with("github:") {
+        let slug = spec_part[7u64..spec_part.len()].clone()
+        "https://github.com/${slug}.git"
+    } else {
+        spec_part.clone()
+    }
+
+    // Derive default module name from --name, else last segment of --path, else repo name
+    let derived_name = if !name_override.is_empty() {
+        name_override.clone()
+    } else if !subpath.is_empty() {
+        let sparts = subpath.split("/")
+        let last = sparts[sparts.len() - 1u64].clone()
+        if !last.is_empty() { last } else { "module" }
+    } else {
+        let uparts = spec_part.split("/")
+        let last = uparts[uparts.len() - 1u64].clone()
+        if last.ends_with(".git") && last.len() > 4u64 {
+            last[0u64..(last.len() - 4u64)].clone()
+        } else {
+            last
+        }
+    }
+
+    PkgSpec {
+        url: url,
+        name: derived_name,
+        version: version,
+        subpath: subpath.clone(),
+    }
+}
+
+/// Resolves the device modules directory (`$VSH_MODULES_DIR` or `~/.vsh/modules`).
+pub fn resolve_modules_dir(env_vars: Map<str, str>) -> str {
+    if env_vars.lookup("VSH_MODULES_DIR") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    let home = env_vars.lookup("HOME") ?? (env_vars.lookup("USERPROFILE") ?? ".")
+    std.path.join(std.path.join(home, ".vsh"), "modules")
+}
+
+/// Handles `vsh pkg add|list|remove`.
+pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Usage:\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list\n  vsh pkg remove <name>")
+        return 2u8
+    }
+
+    let env_map: Map<str, str> = Map.new()
+    for p in neotales.os.env.vars_lossy() {
+        env_map.insert(p.0.clone(), p.1.clone())
+    }
+    let mod_dir = resolve_modules_dir(env_map)
+
+    let sub = args[0u64]
+    if sub == "list" {
+        let entries = std.sys.Fs.list(mod_dir) catch {
+            std.sys.IoError { .. } => [],
+        }
+        for e in entries {
+            let line = "${e.name}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line))? } catch { std.sys.IoError { .. } => () }
+        }
+        return 0u8
+    }
+
+    if sub == "remove" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("vsh pkg remove: requires a module name")
+            return 2u8
+        }
+        let target = std.path.join(mod_dir, args[1u64])
+        let rm_cmd = neotales.exec.Command.new("rm").args(["-rf", target.clone()])
+        let ok = try {
+            let out = rm_cmd.output()?
+            out.code == 0i32
+        } catch {
+            neotales.exec.ExecError.NotFound { .. } => false,
+            neotales.exec.ExecError.SpawnFailed { .. } => false,
+            neotales.exec.ExecError.NonZeroExit { .. } => false,
+            neotales.exec.ExecError.Timeout { .. } => false,
+            neotales.exec.ExecError.InvalidCommand { .. } => false,
+            neotales.exec.ExecError.IoError { .. } => false,
+            neotales.exec.ExecError.EmptyPipeline => false,
+            neotales.exec.ExecError.Utf8Error { .. } => false,
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("vsh pkg remove: failed to remove '${target}'")
+            return 1u8
+        }
+        let msg = "removed ${args[1u64]}\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => () }
+        return 0u8
+    }
+
+    if sub == "add" {
+        let raw_spec = ""
+        let subpath = ""
+        let name_ov = ""
+        let i = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--path" && i + 1u64 < args.len() {
+                subpath = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a == "--name" && i + 1u64 < args.len() {
+                name_ov = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if raw_spec.is_empty() {
+                raw_spec = a.clone()
+            }
+            i += 1u64
+        }
+
+        let spec_opt: Option<PkgSpec> = try {
+            Option.Some(parse_pkg_spec(raw_spec, subpath, name_ov)?)
+        } catch {
+            VshError.RuntimeError { message, .. } => {
+                std.sys.Stdio.eprintln("vsh pkg add: ${message}")
+                Option.None
+            },
+            _ => Option.None,
+        }
+        let Some(spec) = spec_opt else { return 2u8 }
+
+        let _ = try { std.sys.Fs.make_dir_all(mod_dir)? } catch { std.sys.IoError { .. } => () }
+        let dest = std.path.join(mod_dir, spec.name)
+        let clone_target = if spec.subpath.is_empty() {
+            dest.clone()
+        } else {
+            std.path.join(mod_dir, ".tmp-${spec.name}")
+        }
+
+        let git_args: Vec<str> = ["clone", "--depth", "1"]
+        if !spec.version.is_empty() {
+            git_args.push("--branch")
+            git_args.push(spec.version.clone())
+        }
+        git_args.push(spec.url.clone())
+        git_args.push(clone_target.clone())
+
+        let clone_ok = try {
+            let out = neotales.exec.Command.new("git").args(git_args).output()?
+            out.code == 0i32
+        } catch {
+            neotales.exec.ExecError.NotFound { .. } => false,
+            neotales.exec.ExecError.SpawnFailed { .. } => false,
+            neotales.exec.ExecError.NonZeroExit { .. } => false,
+            neotales.exec.ExecError.Timeout { .. } => false,
+            neotales.exec.ExecError.InvalidCommand { .. } => false,
+            neotales.exec.ExecError.IoError { .. } => false,
+            neotales.exec.ExecError.EmptyPipeline => false,
+            neotales.exec.ExecError.Utf8Error { .. } => false,
+        }
+        if !clone_ok {
+            std.sys.Stdio.eprintln("vsh pkg add: git clone failed for '${spec.url}'")
+            return 1u8
+        }
+
+        if !spec.subpath.is_empty() {
+            let src_sub = std.path.join(clone_target, spec.subpath)
+            let _ = try {
+                let _ = neotales.exec.Command.new("cp").args(["-r", src_sub, dest.clone()]).output()?
+                let _ = neotales.exec.Command.new("rm").args(["-rf", clone_target]).output()?
+                ()
+            } catch {
+                neotales.exec.ExecError.NotFound { .. } => (),
+                neotales.exec.ExecError.SpawnFailed { .. } => (),
+                neotales.exec.ExecError.NonZeroExit { .. } => (),
+                neotales.exec.ExecError.Timeout { .. } => (),
+                neotales.exec.ExecError.InvalidCommand { .. } => (),
+                neotales.exec.ExecError.IoError { .. } => (),
+                neotales.exec.ExecError.EmptyPipeline => (),
+                neotales.exec.ExecError.Utf8Error { .. } => (),
+            }
+        }
+
+        let msg = "installed ${spec.name} -> ${dest}\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => () }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("vsh pkg: unknown subcommand '${sub}'")
+    2u8
+}

@@ -396,11 +396,36 @@ let cfg = $ini_text | parse ini
 
 ---
 
-## 9. Package Manager (Milestone 3)
+## 9. Modules & Package Manager (`vsh pkg`)
 
-Git / `github.com`-first module resolution:
-- Direct imports or manifest dependencies (`vsh.toml` + `vsh.lock`), e.g. `github.com/owner/repo@v1.0.0`.
-- Cached locally and pinned by commit/tag in `vsh.lock`.
+Modules encapsulate private helpers and explicitly export functions and bindings with `export`:
+
+```vsh
+module mymod {
+  fn private-helper() string { "internal" }
+
+  export fn test() string {
+    private-helper()
+  }
+
+  export let bob := "test"
+}
+
+import mymod
+println "$bob:$(test())"
+```
+
+### Installing Packages (`vsh pkg`)
+Packages are installed into the device modules directory (`$VSH_MODULES_DIR` or `~/.vsh/modules/`) using Git / GitHub:
+
+```sh
+vsh pkg add gh:owner/repo@v1.0.0
+vsh pkg add gh:owner/repo@v1.0.0 --path lib/mod1
+vsh pkg list
+vsh pkg remove mod1
+```
+
+`import <name>` resolves in order: (1) in-memory `module` blocks, (2) built-in `std/*` modules, (3) installed modules in `$VSH_MODULES_DIR` / `~/.vsh/modules/`, and (4) local `.vsh` files.
 
 ---
 

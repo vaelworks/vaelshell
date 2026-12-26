@@ -137,6 +137,9 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
             }
             c.check_expr(value, line, col)?
         },
+        .ExportDecl { decl, .. } => {
+            c.check_stmt(decl.get())?
+        },
         .UnsetStmt { name, line, col } => {
             if name == "env" {
                 fail .CheckError { line: line, col: col, message: "'env' is a reserved global" }

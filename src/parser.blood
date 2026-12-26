@@ -272,7 +272,25 @@ priv fn Parser.parse_source(mut p: Parser) -> Stmt fails { VshError } {
 
 priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
     let kw = p.advance()
-    if p.peek().kind == .KwEnv {
+    // Module exports: `export fn ...`, `export let ...`, `export var ...`, `export const ...`
+    let nk = p.peek().kind
+    if nk == .KwFn {
+        let decl = p.parse_fn_decl()?
+        return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
+    }
+    if nk == .KwVar {
+        let decl = p.parse_var_decl(.Var)?
+        return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
+    }
+    if nk == .KwLet {
+        let decl = p.parse_var_decl(.Let)?
+        return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
+    }
+    if nk == .KwConst {
+        let decl = p.parse_var_decl(.Const)?
+        return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
+    }
+    if nk == .KwEnv {
         fail .ParseError { line: p.peek().line, col: p.peek().col, message: "'env' is a reserved global and cannot be exported" }
     }
     let name = p.expect(.Ident, "expected environment variable name after 'export'")?

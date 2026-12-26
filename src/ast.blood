@@ -115,6 +115,11 @@ pub enum Stmt {
         line: u64,
         col: u64,
     },
+    ExportDecl {
+        decl: Box<Stmt>,
+        line: u64,
+        col: u64,
+    },
     UnsetStmt {
         name: str,
         line: u64,

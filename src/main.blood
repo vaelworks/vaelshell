@@ -13,6 +13,12 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         return 0u8
     }
 
+    if args[0] == "pkg" {
+        let rest: Vec<str> = []
+        for idx in 1..args.len() { rest.push(args[idx].clone()) }
+        return run_pkg_cli(rest)
+    }
+
     let opts = RunOptions.default()
     let mode = ""
     let target = ""
@@ -21,7 +27,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks]\n  vsh run <file.vsh> [--no-runtime-types] [--posix-fallbacks]\n  vsh check <file.vsh>\n  vsh <file.vsh>\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | remove <name>\n  vsh <file.vsh> [args...]\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {

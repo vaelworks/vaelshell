@@ -480,6 +480,9 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             }
             .Normal(Value.Void)
         },
+        .ExportDecl { decl, .. } => {
+            ev.exec_stmt(decl.get())?
+        },
         .UnsetStmt { name, .. } => {
             let _ = ev.env_vars.remove(name)
             .Normal(Value.Void)
@@ -662,7 +665,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         },
         .ImportStmt { path, .. } => {
             if ev.modules.lookup(path) is .Some(mbody) {
-                let _ = ev.exec_block_stmts(mbody, false)?
+                ev.import_module_body(mbody)?
                 return .Normal(Value.Void)
             }
             if path.starts_with("std/") {
@@ -680,15 +683,46 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     return .Normal(Value.Void)
                 }
             }
-            let resolved = ev.resolve_user_path(path)
-            let ex = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
-            let final_path = if ex { resolved } else { ev.resolve_user_path("${path}.vsh") }
-            let src = std.sys.Fs.read_text(final_path) catch {
-                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot find module '${path}'", trace: [] },
-                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${final_path}'", trace: [] },
+            // Check device modules directory ($VSH_MODULES_DIR or ~/.vsh/modules)
+            let mod_dir = resolve_modules_dir(ev.env_vars)
+            let candidates: Vec<str> = [
+                std.path.join(std.path.join(mod_dir, path), "mod.vsh"),
+                std.path.join(std.path.join(mod_dir, path), "index.vsh"),
+                std.path.join(mod_dir, "${path}.vsh"),
+                ev.resolve_user_path(path),
+                ev.resolve_user_path("${path}.vsh"),
+            ]
+            let found_path = ""
+            for cand in candidates {
+                let ex = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+                if ex && !check_is_dir(ev.cwd, cand) {
+                    found_path = cand.clone()
+                    break
+                }
+            }
+            if found_path.is_empty() {
+                fail .RuntimeError { code: 1i64, message: "import: cannot find module '${path}'", trace: [] }
+            }
+            let src = std.sys.Fs.read_text(found_path) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${found_path}'", trace: [] },
+                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${found_path}'", trace: [] },
             }
             let stmts = parse_program(src)?
-            let _ = ev.exec_block_stmts(stmts, false)?
+            // If file defines a `module <path> { ... }`, register and import it; else import top-level exports
+            let had_mod = false
+            for s in stmts {
+                match s {
+                    .ModuleStmt { name, body, .. } => {
+                        ev.modules.insert(name.clone(), body.clone())
+                        ev.import_module_body(body.clone())?
+                        had_mod = true
+                    },
+                    _ => (),
+                }
+            }
+            if !had_mod {
+                ev.import_module_body(stmts)?
+            }
             .Normal(Value.Void)
         },
         .SourceStmt { path, .. } => {
@@ -3793,4 +3827,55 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
         },
         _ => [],
     }
+}
+
+/// Executes a module body in an isolated scope and exposes its `export fn`/`export let`/`export var`/`export const`
+/// declarations into the caller's scope (non-exported declarations stay private to the module).
+priv fn Evaluator.import_module_body(mut ev: Evaluator, body: Vec<Stmt>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let exported_vars: Vec<str> = []
+    let exported_fns: Vec<str> = []
+    let prev_funcs = ev.funcs.clone()
+
+    ev.push_scope()
+    for s in body {
+        match s {
+            .ExportDecl { decl, .. } => {
+                let inner = decl.get()
+                match inner.clone() {
+                    .FnDecl { name, .. } => exported_fns.push(name),
+                    .VarDecl { name, .. } => exported_vars.push(name),
+                    _ => (),
+                }
+                let _ = ev.exec_stmt(inner)?
+            },
+            other => {
+                let _ = ev.exec_stmt(other)?
+            },
+        }
+    }
+
+    // Extract exported variable slots before popping the module's private scope
+    let top_idx = ev.scopes.len() - 1u64
+    let mod_scope = ev.scopes[top_idx].clone()
+    let extracted_slots: Vec<(str, Slot)> = []
+    for vn in exported_vars {
+        if mod_scope.lookup(vn) is .Some(sl) {
+            extracted_slots.push((vn.clone(), sl))
+        }
+    }
+    ev.pop_scope()
+
+    // Bind exported variables into caller's scope
+    for pair in extracted_slots {
+        ev.define_slot(pair.0, pair.1)
+    }
+
+    // Keep only previously existing functions + explicitly exported functions
+    let next_funcs = prev_funcs
+    for fn_name in exported_fns {
+        if ev.funcs.lookup(fn_name) is .Some(fd) {
+            next_funcs.insert(fn_name.clone(), fd)
+        }
+    }
+    ev.funcs = next_funcs
 }
