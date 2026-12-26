@@ -20,6 +20,8 @@ pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
         switch_depth: 0u64,
     }
     c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
+    c.define_var("SCRIPT_FILE", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
+    c.define_var("SCRIPT_DIR", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
     c.define_var("host", VarInfo { kind: .Const, assigned: true, type_hint: .None })
     c.define_var("globals", VarInfo { kind: .Const, assigned: true, type_hint: .None })
     c.define_var("builtin", VarInfo { kind: .Const, assigned: true, type_hint: .None })
@@ -151,6 +153,8 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
             let in_count = 0u64
             c.push_scope()
             c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
+    c.define_var("SCRIPT_FILE", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
+    c.define_var("SCRIPT_DIR", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
             for p in params {
                 for a in p.attrs {
                     if a == .In {

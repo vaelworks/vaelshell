@@ -163,6 +163,7 @@ Inside commands and double-quoted strings, variables use `$` (`$x`, `${x}`, `${e
   - `$host.prompt` — prompt format string (configurable via `$host.prompt = "$>"`)
 - **`globals`**: Shared global record (`$globals.key = value` / `$globals.key`) readable and writable across functions and scopes. `$globals.args` and `$globals.host` are read-only and cannot be overwritten.
 - **`args`**: Top-level script CLI arguments (same as `$globals.args`), and inside functions the raw arguments passed to that call.
+- **`SCRIPT_FILE` / `SCRIPT_DIR`**: Automatic variables containing the full path and parent directory of the currently executing script, `source`d file, or `module.vshm` file (allowing reliable relative path resolution).
 - **`builtin:<name>`**: Reserved builtin namespace (`builtin:cd /tmp`, `builtin:cd("/tmp")`, `builtin:pwd`). Bypasses aliases, user functions, and `PATH` tools. Declaring a function or variable named `builtin` is an error, and any `PATH` executable named `builtin` is ignored.
 - **Auto-fallback:** Referencing `$MYVAR` (or `MYVAR`) resolves local `var`/`let`/`const` bindings first; if no local binding exists, it automatically falls back to the process environment (`env`), returning `string` or `undefined`. By convention, use `lowercase` for local variables and `UPPERCASE` for environment variables.
 - **Explicit `env` global:** `env` remains a reserved, non-overwritable global (`env.MYVAR`, `$env.MYVAR`) for explicit access or when a local variable shadows an environment variable.
@@ -393,6 +394,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), and `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`)
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
 - **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
+- **`std/paths`:** Path & `PATH` utilities (`add-path` with optional `--prepend`, `remove-path`, `has-path`, `resolve-path`, `is-absolute-path`, `join-path`, `pop-path`)
 
 ```vsh
 import std/json

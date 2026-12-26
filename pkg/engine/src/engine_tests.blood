@@ -653,3 +653,42 @@ println "$r|$h|$rgb|$f1|$f2|$c1|$c2"
         assert pinned_out.stdout == "1.0.0|true\n"
     }
 }
+
+test "SCRIPT_FILE SCRIPT_DIR automatic vars and std/paths utilities" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/scripts")?
+        std.sys.Fs.make_dir_all("/mods/phelper")?
+        std.sys.write_text("/mods/phelper/module.vshm", "export module {\n  name: \"phelper\",\n  version: \"0.1.0\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/phelper/mod.vsh", "export let mod_dir := $$SCRIPT_DIR\nexport let mod_file := $$SCRIPT_FILE\n")?
+
+        let opts = RunOptions {
+            runtime_types: true,
+            posix_fallbacks: true,
+            cwd: "/work",
+            script_file: "/work/scripts/main.vsh",
+            script_args: [],
+        }
+        let out = eval_source(r#"
+import std/paths
+export VSH_MODULES_DIR := "/mods"
+import phelper
+
+export PATH := "/usr/bin"
+add-path "/opt/tools"
+let h1 = has-path("/opt/tools")
+add-path "/first/bin" --prepend
+let starts_first = $PATH | contains "/first/bin:/usr/bin:/opt/tools"
+remove-path "/opt/tools"
+let h2 = has-path("/opt/tools")
+
+let res_p = resolve-path("scripts/../scripts/main.vsh")
+let abs1 = is-absolute-path("/work/a")
+let abs2 = is-absolute-path("rel/a")
+let joined = join-path($SCRIPT_DIR, "sub", "data.json")
+let popped = pop-path($joined)
+
+println "$SCRIPT_DIR|$SCRIPT_FILE|$mod_dir|$mod_file|$h1|$starts_first|$h2|$res_p|$abs1|$abs2|$joined|$popped"
+"#, opts)?
+        assert out.stdout == "/work/scripts|/work/scripts/main.vsh|/mods/phelper|/mods/phelper/mod.vsh|true|true|false|/work/scripts/main.vsh|true|false|/work/scripts/sub/data.json|/work/scripts/sub\n"
+    }
+}

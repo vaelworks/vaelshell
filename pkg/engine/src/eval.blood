@@ -5,6 +5,7 @@ pub struct RunOptions {
     pub runtime_types: bool = true,
     pub posix_fallbacks: bool = false,
     pub cwd: str = "",
+    pub script_file: str = "",
     pub script_args: Vec<str> = [],
 }
 
@@ -14,6 +15,7 @@ pub fn RunOptions.default() -> RunOptions {
         runtime_types: true,
         posix_fallbacks: win_default,
         cwd: "",
+        script_file: "",
         script_args: [],
     }
 }
@@ -177,6 +179,14 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
+    let sfile = if !opts.script_file.is_empty() { ev.resolve_user_path(opts.script_file) } else { "" }
+    let sdir = if !sfile.is_empty() {
+        std.path.parent(sfile) catch { NotFound { .. } => ev.cwd.clone() }
+    } else {
+        ev.cwd.clone()
+    }
+    ev.define_slot("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(sfile), assigned: true })
+    ev.define_slot("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(sdir), assigned: true })
     ev.sync_globals_slot()
     ev
 }
@@ -710,6 +720,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     || mod_name == "ansi"
                     || mod_name == "log"
                     || mod_name == "datetime"
+                    || mod_name == "paths"
                     || mod_name == "util"
                     || mod_name == "help"
                 if known_std {
@@ -767,7 +778,11 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${found_path}'", trace: [] },
             }
             let stmts = parse_program(src)?
+            let prev_file = ev.lookup_var("SCRIPT_FILE")
+            let prev_dir = ev.lookup_var("SCRIPT_DIR")
+            ev.set_script_location(found_path)
             ev.import_module_stmts(stmts, [], [], names)?
+            ev.restore_script_location(prev_file, prev_dir)
             .Normal(Value.Void)
         },
         .SourceStmt { path, .. } => {
@@ -778,7 +793,11 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "source: invalid UTF-8 in '${resolved}'", trace: [] },
             }
             let stmts = parse_program(src)?
+            let prev_file = ev.lookup_var("SCRIPT_FILE")
+            let prev_dir = ev.lookup_var("SCRIPT_DIR")
+            ev.set_script_location(resolved)
             let _ = ev.exec_block_stmts(stmts, false)?
+            ev.restore_script_location(prev_file, prev_dir)
             .Normal(Value.Void)
         },
         .ExprStmt { expr, .. } => {
@@ -1908,6 +1927,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return eval_datetime_op(name, vals)?
     }
+
     if is_ansi_named_style(name) {
         ev.require_std_mod("ansi", name)?
         let txt = if !args.is_empty() {
@@ -1995,6 +2015,23 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             }
         }
         return Value.Str(buf.to_str() catch { std.Malformed { .. } => "" })
+    }
+    if name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
+        ev.require_std_mod("paths", name)?
+        let prepend_flag = false
+        let vals: Vec<Value> = []
+        if piped_in is .Some(pv) { vals.push(pv.clone()) }
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "prepend" { prepend_flag = Value.is_truthy(v) }
+                    else { vals.push(v) }
+                },
+            }
+        }
+        return ev.eval_paths_op(name, vals, prepend_flag)?
     }
     if name == "ok" {
         let v = if !args.is_empty() {
@@ -3246,6 +3283,13 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "style"
         || name == "emit-code"
         || is_ansi_named_style(name)
+        || name == "add-path"
+        || name == "remove-path"
+        || name == "has-path"
+        || name == "resolve-path"
+        || name == "is-absolute-path"
+        || name == "join-path"
+        || name == "pop-path"
         || name == "read-file"
         || name == "write-file"
         || name == "append"
@@ -3259,6 +3303,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let pre_flag = false
     let no_headers_flag = false
     let no_color_flag = ev.env_vars.contains("NO_COLOR")
+    let prepend_path_flag = false
     let columns_opt: Vec<str> = []
     let columns_map_opt: Vec<(str, str)> = []
     let delim_opt: Option<u8> = .None
@@ -3281,6 +3326,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
                 if oname == "insensitive" { insensitive = true }
                 if oname == "no-headers" { no_headers_flag = true }
                 if oname == "no-color" { no_color_flag = true }
+                if oname == "prepend" { prepend_path_flag = true }
                 if name == "emit-code" && (oname == "color" || oname == "bg" || oname == "hex" || oname == "font-style" || oname == "rgb") {
                     let arg_v = if value is .Some(ve) {
                         ev.eval_expr(ve, .None)?
@@ -3417,6 +3463,14 @@ priv fn Evaluator.try_value_pipeline_builtin(
             },
         }
         ai += 1u64
+    }
+
+    if name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
+        ev.require_std_mod("paths", name)?
+        let all_v: Vec<Value> = []
+        if piped_in is .Some(pv) { all_v.push(pv.clone()) }
+        for v in vals { all_v.push(v.clone()) }
+        return .Some(ev.eval_paths_op(name, all_v, prepend_path_flag)?)
     }
 
     if is_ansi_named_style(name) {
@@ -4195,7 +4249,12 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
         for fs in fstmts { all_stmts.push(fs.clone()) }
     }
 
+    let prev_file = ev.lookup_var("SCRIPT_FILE")
+    let prev_dir = ev.lookup_var("SCRIPT_DIR")
+    let first_file = if !files.is_empty() { std.path.join(mdir, files[0u64]) } else { mfile.clone() }
+    ev.set_script_location(first_file)
     ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected)?
+    ev.restore_script_location(prev_file, prev_dir)
 }
 
 priv fn Evaluator.import_module_stmts(
@@ -4442,4 +4501,104 @@ priv fn eval_datetime_op(op: str, vals: Vec<Value>) -> Value fails { VshError } 
         else if op == "add-minute" { dt_add_seconds(dt, amt * 60i64) }
         else { dt_add_seconds(dt, amt) }
     Value.DateTime(format_dt(res))
+}
+
+// --- Script Location & std/paths Helpers ---
+
+priv fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
+    let norm = std.path.normalize(file_path)
+    let dir = std.path.parent(norm) catch { NotFound { .. } => ev.cwd.clone() }
+    let root_m = ev.scopes[0u64].clone()
+    root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(norm), assigned: true })
+    root_m.insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(dir), assigned: true })
+    ev.scopes[0u64] = root_m
+}
+
+priv fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_dir: Value) {
+    let root_m = ev.scopes[0u64].clone()
+    root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_file.clone(), assigned: true })
+    root_m.insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_dir.clone(), assigned: true })
+    ev.scopes[0u64] = root_m
+}
+
+priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, prepend_flag: bool) -> Value fails { VshError } {
+    let plat = neotales.os.env.Platform.host()
+    let path_key = plat.path_key()
+
+    if op == "add-path" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "add-path requires a directory path", trace: [] }
+        }
+        let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
+        let cur_opt = ev.env_vars.lookup(path_key)
+        let updated = if prepend_flag {
+            plat.prepend_path(cur_opt, entry) catch {
+                _ => fail .RuntimeError { code: 1i64, message: "add-path: invalid path entry", trace: [] },
+            }
+        } else {
+            plat.append_path(cur_opt, entry) catch {
+                _ => fail .RuntimeError { code: 1i64, message: "add-path: invalid path entry", trace: [] },
+            }
+        }
+        ev.env_vars.insert(path_key, updated.clone())
+        return Value.Str(updated)
+    }
+
+    if op == "remove-path" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "remove-path requires a directory path", trace: [] }
+        }
+        let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
+        let cur = ev.env_vars.lookup(path_key) ?? ""
+        let updated = plat.remove_path(cur, entry)
+        ev.env_vars.insert(path_key, updated.clone())
+        return Value.Str(updated)
+    }
+
+    if op == "has-path" {
+        if vals.is_empty() { return Value.Bool(false) }
+        let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
+        let cur = ev.env_vars.lookup(path_key) ?? ""
+        return Value.Bool(plat.has_path(cur, entry))
+    }
+
+    if op == "resolve-path" {
+        let p = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "." }
+        return Value.Str(ev.resolve_user_path(p))
+    }
+
+    if op == "is-absolute-path" {
+        let p = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "" }
+        let abs = p.starts_with("/")
+            || p.starts_with("\\")
+            || (p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 92u8 || p.byte(2u64) == 47u8))
+        return Value.Bool(abs)
+    }
+
+    if op == "join-path" {
+        let segs: Vec<str> = []
+        for v in vals {
+            match v {
+                .List(xs) => {
+                    for x in xs { segs.push(Value.to_text(x.clone())) }
+                },
+                other => segs.push(Value.to_text(other)),
+            }
+        }
+        if segs.is_empty() { return Value.Str("") }
+        let acc = segs[0u64].clone()
+        for i in 1..segs.len() {
+            acc = std.path.join(acc, segs[i].clone())
+        }
+        return Value.Str(std.path.normalize(acc))
+    }
+
+    if op == "pop-path" {
+        let p = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "" }
+        let norm = std.path.normalize(p)
+        let parent = std.path.parent(norm) catch { NotFound { .. } => "." }
+        return Value.Str(parent)
+    }
+
+    Value.Undefined
 }
