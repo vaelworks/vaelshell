@@ -95,7 +95,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "ini" { return ["parse-ini", "emit-ini"] }
     if mod_name == "csv" { return ["parse-csv", "emit-csv", "parse-tsv", "emit-tsv"] }
     if mod_name == "tsv" { return ["parse-tsv", "emit-tsv"] }
-    if mod_name == "semver" { return ["parse-semver", "emit-semver", "bump-semver"] }
+    if mod_name == "semver" { return ["parse-semver", "emit-semver", "bump-semver", "semver-satisfies"] }
     if mod_name == "ansi" {
         return [
             "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "gray", "grey",
@@ -553,6 +553,7 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "read-file" { return .Some("read-file <path> [--encoding <enc>] — Read file contents as text or binary.") }
     if name == "write-file" { return .Some("write-file <path> <content> [--encoding <enc>] — Write text or binary content to a file.") }
     if name == "format-table" { return .Some("format-table [value] [--columns <cols>] — Format a list/record as an aligned text table.") }
+    if name == "semver-satisfies" { return .Some("semver-satisfies <version> <range> — Return true if a SemVer version satisfies a SemVer range (std/semver).") }
     if name == "add-work" { return .Some("add-work <closure|script> [--name <n>] [--arg <v>] [--start] — Create a background worker job (std/workers).") }
     if name == "start-work" { return .Some("start-work <handle...> | --all — Start pending background worker jobs (std/workers).") }
     if name == "wait-work" { return .Some("wait-work <handle...> — Wait for worker jobs and return their result record(s) (std/workers).") }

@@ -1053,3 +1053,283 @@ pub fn bump_semver_value(
         _ => base,
     }
 }
+
+priv fn is_semver_wildcard(part: str) -> bool {
+    part == "*" || part == "x" || part == "X"
+}
+
+priv fn parse_semver_component(raw: str, label: str) -> i64 fails { VshError } {
+    let n = std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid semver ${label} '${raw}'", trace: [] },
+        std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "semver ${label} overflow", trace: [] },
+    }
+    if n < 0i64 {
+        fail .RuntimeError { code: 1i64, message: "semver ${label} must be non-negative", trace: [] }
+    }
+    n
+}
+
+/// Parses a full or partial SemVer comparator target such as `1`, `1.2`, `1.2.3`, `v1.2.3-rc.1`, `1.x`, `1.2.*`.
+/// Returns `(major_opt, minor_opt, patch_opt, pre)`. `major_opt == None` represents a full wildcard (`*`/`x`).
+priv fn parse_partial_semver(raw: str) -> (Option<i64>, Option<i64>, Option<i64>, str) fails { VshError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "empty semver comparator", trace: [] }
+    }
+    if is_semver_wildcard(s) || s == "latest" {
+        return (.None, .None, .None, "")
+    }
+    let rest = if s.starts_with("v") || s.starts_with("V") {
+        s[1u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    if is_semver_wildcard(rest) {
+        return (.None, .None, .None, "")
+    }
+
+    // Strip +build
+    let plus_opt: Option<u64> = try { Option.Some(rest.find("+")?) } catch { NotFound { .. } => Option.None }
+    if plus_opt is .Some(ppos) {
+        rest = rest[0u64..ppos].clone()
+    }
+
+    // Split -pre
+    let pre = ""
+    let dash_opt: Option<u64> = try { Option.Some(rest.find("-")?) } catch { NotFound { .. } => Option.None }
+    if dash_opt is .Some(dpos) {
+        pre = rest[(dpos + 1u64)..rest.len()].clone()
+        rest = rest[0u64..dpos].clone()
+    }
+
+    let parts = rest.split(".")
+    if parts.len() == 0u64 || parts.len() > 3u64 {
+        fail .RuntimeError { code: 1i64, message: "invalid semver comparator '${raw}'", trace: [] }
+    }
+    if is_semver_wildcard(parts[0u64]) {
+        return (.None, .None, .None, "")
+    }
+    let maj = parse_semver_component(parts[0u64], "major")?
+    if parts.len() == 1u64 {
+        return (.Some(maj), .None, .None, pre)
+    }
+    if is_semver_wildcard(parts[1u64]) {
+        return (.Some(maj), .None, .None, "")
+    }
+    let min = parse_semver_component(parts[1u64], "minor")?
+    if parts.len() == 2u64 {
+        return (.Some(maj), .Some(min), .None, pre)
+    }
+    if is_semver_wildcard(parts[2u64]) {
+        return (.Some(maj), .Some(min), .None, "")
+    }
+    let pat = parse_semver_component(parts[2u64], "patch")?
+    (.Some(maj), .Some(min), .Some(pat), pre)
+}
+
+priv fn split_range_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !(s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_standalone_range_op(tok: str) -> bool {
+    tok == ">=" || tok == "<=" || tok == ">" || tok == "<" || tok == "!=" || tok == "=" || tok == "==" || tok == "^" || tok == "~"
+}
+
+priv fn semver_matches_comparator(
+    v_maj: i64, v_min: i64, v_pat: i64, v_pre: str,
+    comp: str,
+) -> bool fails { VshError } {
+    let c = comp.trim()
+    if c.is_empty() || is_semver_wildcard(c) || c == "latest" {
+        return true
+    }
+
+    // Caret range: ^X.Y.Z
+    if c.starts_with("^") {
+        let target = c[1u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return true }
+        let min = min_opt ?? 0i64
+        let pat = pat_opt ?? 0i64
+        if compare_semver(v_maj, v_min, v_pat, v_pre, maj, min, pat, pre) < 0i64 {
+            return false
+        }
+        if maj > 0i64 {
+            return compare_semver(v_maj, v_min, v_pat, v_pre, maj + 1i64, 0i64, 0i64, "") < 0i64
+        }
+        if min_opt is .Some(m) {
+            if m > 0i64 {
+                return compare_semver(v_maj, v_min, v_pat, v_pre, 0i64, m + 1i64, 0i64, "") < 0i64
+            }
+            if pat_opt is .Some(p) {
+                return compare_semver(v_maj, v_min, v_pat, v_pre, 0i64, 0i64, p + 1i64, "") < 0i64
+            }
+            return compare_semver(v_maj, v_min, v_pat, v_pre, 0i64, 1i64, 0i64, "") < 0i64
+        }
+        return compare_semver(v_maj, v_min, v_pat, v_pre, 1i64, 0i64, 0i64, "") < 0i64
+    }
+
+    // Tilde range: ~X.Y.Z
+    if c.starts_with("~") {
+        let target = c[1u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return true }
+        let min = min_opt ?? 0i64
+        let pat = pat_opt ?? 0i64
+        if compare_semver(v_maj, v_min, v_pat, v_pre, maj, min, pat, pre) < 0i64 {
+            return false
+        }
+        if min_opt is .Some(m) {
+            return compare_semver(v_maj, v_min, v_pat, v_pre, maj, m + 1i64, 0i64, "") < 0i64
+        }
+        return compare_semver(v_maj, v_min, v_pat, v_pre, maj + 1i64, 0i64, 0i64, "") < 0i64
+    }
+
+    if c.starts_with(">=") {
+        let target = c[2u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return true }
+        return compare_semver(v_maj, v_min, v_pat, v_pre, maj, min_opt ?? 0i64, pat_opt ?? 0i64, pre) >= 0i64
+    }
+
+    if c.starts_with("<=") {
+        let target = c[2u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return true }
+        match (min_opt, pat_opt) {
+            (.None, _) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj + 1i64, 0i64, 0i64, "") < 0i64,
+            (.Some(m), .None) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj, m + 1i64, 0i64, "") < 0i64,
+            (.Some(m), .Some(p)) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj, m, p, pre) <= 0i64,
+        }
+    }
+
+    if c.starts_with("!=") {
+        let target = c[2u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return false }
+        match (min_opt, pat_opt) {
+            (.None, _) => return v_maj != maj,
+            (.Some(m), .None) => return !(v_maj == maj && v_min == m),
+            (.Some(m), .Some(p)) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj, m, p, pre) != 0i64,
+        }
+    }
+
+    if c.starts_with(">") {
+        let target = c[1u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return false }
+        match (min_opt, pat_opt) {
+            (.None, _) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj + 1i64, 0i64, 0i64, "") >= 0i64,
+            (.Some(m), .None) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj, m + 1i64, 0i64, "") >= 0i64,
+            (.Some(m), .Some(p)) => return compare_semver(v_maj, v_min, v_pat, v_pre, maj, m, p, pre) > 0i64,
+        }
+    }
+
+    if c.starts_with("<") {
+        let target = c[1u64..c.len()].clone()
+        let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(target)?
+        let Some(maj) = maj_opt else { return false }
+        return compare_semver(v_maj, v_min, v_pat, v_pre, maj, min_opt ?? 0i64, pat_opt ?? 0i64, pre) < 0i64
+    }
+
+    // Exact or wildcard (=1.2.3, ==1.2.3, 1.2.3, v1.2.3, 1.x, 1.2.*)
+    let exact_target = if c.starts_with("==") {
+        c[2u64..c.len()].clone()
+    } else if c.starts_with("=") {
+        c[1u64..c.len()].clone()
+    } else {
+        c
+    }
+    let (maj_opt, min_opt, pat_opt, pre) = parse_partial_semver(exact_target)?
+    let Some(maj) = maj_opt else { return true }
+    match (min_opt, pat_opt) {
+        (.None, _) => {
+            compare_semver(v_maj, v_min, v_pat, v_pre, maj, 0i64, 0i64, "") >= 0i64
+                && compare_semver(v_maj, v_min, v_pat, v_pre, maj + 1i64, 0i64, 0i64, "") < 0i64
+        },
+        (.Some(m), .None) => {
+            compare_semver(v_maj, v_min, v_pat, v_pre, maj, m, 0i64, "") >= 0i64
+                && compare_semver(v_maj, v_min, v_pat, v_pre, maj, m + 1i64, 0i64, "") < 0i64
+        },
+        (.Some(m), .Some(p)) => compare_semver(v_maj, v_min, v_pat, v_pre, maj, m, p, pre) == 0i64,
+    }
+}
+
+priv fn semver_matches_and_branch(
+    v_maj: i64, v_min: i64, v_pat: i64, v_pre: str,
+    branch: str,
+) -> bool fails { VshError } {
+    let b = branch.trim()
+    if b.is_empty() || is_semver_wildcard(b) || b == "latest" {
+        return true
+    }
+
+    // Support hyphen ranges: "1.2.3 - 2.3.4"
+    let hyphen_parts = b.split(" - ")
+    if hyphen_parts.len() == 2u64 {
+        let lo = hyphen_parts[0u64].trim()
+        let hi = hyphen_parts[1u64].trim()
+        return semver_matches_comparator(v_maj, v_min, v_pat, v_pre, ">=${lo}")?
+            && semver_matches_comparator(v_maj, v_min, v_pat, v_pre, "<=${hi}")?
+    }
+
+    let raw_tokens = split_range_whitespace(b)
+    let comps: Vec<str> = []
+    let i = 0u64
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i].clone()
+        if is_standalone_range_op(tok) && i + 1u64 < raw_tokens.len() {
+            comps.push("${tok}${raw_tokens[i + 1u64]}")
+            i += 2u64
+        } else {
+            comps.push(tok)
+            i += 1u64
+        }
+    }
+
+    for comp in comps {
+        if !semver_matches_comparator(v_maj, v_min, v_pat, v_pre, comp)? {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates whether a SemVer string satisfies a SemVer range expression.
+/// Supports exact versions, `^`, `~`, `>=`, `<=`, `>`, `<`, `!=`, `=`, wildcards (`*`, `1.x`, `1.2.*`),
+/// hyphen ranges (`1.0.0 - 2.0.0`), whitespace-separated AND comparators, and `||` OR branches.
+pub fn semver_satisfies_range(ver_str: str, range_str: str) -> bool fails { VshError } {
+    let parsed = parse_semver_value(ver_str)?
+    let (v_maj, v_min, v_pat, v_pre) = match parsed {
+        .SemVer { major, minor, patch, pre, .. } => (major, minor, patch, pre),
+        _ => fail .RuntimeError { code: 1i64, message: "invalid semver '${ver_str}'", trace: [] },
+    }
+    let trimmed = range_str.trim()
+    if trimmed.is_empty() || is_semver_wildcard(trimmed) || trimmed == "latest" {
+        return true
+    }
+    let branches = trimmed.split("||")
+    for br in branches {
+        let b = br.trim()
+        if b.is_empty() { continue }
+        if semver_matches_and_branch(v_maj, v_min, v_pat, v_pre, b)? {
+            return true
+        }
+    }
+    false
+}

@@ -85,7 +85,7 @@ git log --oneline \
 | `secret[byte]` | Redacted secret byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads bytes; `.clear()` zeroes bytes in place) |
 | `duration` | Time span (e.g. `250ms`, `5s`, `2m`) |
 | `datetime` | Timestamp / calendar date-time |
-| `semver` | Semantic version record `{ major, minor, patch, pre, build, prefix }` supporting `>`, `>=`, `<`, `<=`, `==`, `!=`, `parse-semver`, `emit-semver`, and `bump-semver` |
+| `semver` | Semantic version record `{ major, minor, patch, pre, build, prefix }` supporting `>`, `>=`, `<`, `<=`, `==`, `!=`, `parse-semver`, `emit-semver`, `bump-semver`, and `semver-satisfies` |
 
 ### Composite & Special Types
 | Type | Description |
@@ -396,7 +396,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/toml`:** `parse-toml` / `parse toml`, `emit-toml` / `emit toml`
 - **`std/ini`:** `parse-ini` / `parse ini`, `emit-ini` / `emit ini`
 - **`std/csv`:** `parse-csv` / `parse-tsv` / `emit-csv` / `emit-tsv` (`--no-headers`, `--columns`, `--delimiter`)
-- **`std/semver`:** `parse-semver`, `emit-semver`, `bump-semver`
+- **`std/semver`:** `parse-semver`, `emit-semver`, `bump-semver`, `semver-satisfies` (SemVer range matching: exact, `^`, `~`, `>=`/`<=`/`>`/`<`/`!=`/`=`, wildcards `1.x`/`1.2.*`/`*`, hyphen ranges, AND comparators, and `||` OR branches)
 - **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`), and terminal color capability detection: `is-color-enabled`, `color-mode` (`"none"`, `"8"`, `"16"`, `"256"`, `"truecolor"`), `color-support` (record with `enabled`, `mode`, `level`, `has8`, `has16`, `has256`, `truecolor`), and `set-color-mode` (`"auto"`, `"off"`, `"none"`, `"on"`, `"8"`, `"16"`, `"256"`, `"truecolor"`)
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
 - **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
@@ -428,6 +428,12 @@ A VaelShell module is a directory with a `module.vshm` manifest and one or more 
 export module {
   name: "mod1",
   version: "0.1.0",
+  dep: [
+    { type: "git", url: "https://github.com/acme/helper", version: "^1.0.0" },
+    { type: "github", repo: "acme/tools", version: "~2.1.0", path: "lib/sub" },
+    { type: "path", path: "../localdep", version: ">=0.5.0" },
+    { type: "std", name: "std/json", version: "^0.1.0" }
+  ],
   files: [
     "helpers.vsh",
     "mod.vsh"
@@ -441,6 +447,16 @@ export module {
 }
 ```
 
+### Typed Module Dependencies (`dep` / `deps` / `dependencies`)
+A `module.vshm` manifest may declare dependencies under `dep`, `deps`, or `dependencies`. Each entry is a record with:
+- `type`: `"git"`, `"github"` / `"gh"`, `"path"` / `"local"`, or `"std"` (inferred from `url`/`repo`, `path`, or `name: "std/..."` when omitted).
+- `url` / `repo`: Git repository URL or GitHub `owner/repo` slug (for `type: "github"`/`"gh"`, expands to `https://github.com/<owner>/<repo>.git`).
+- `version`: Optional exact version or SemVer range (`^1.0.0`, `~1.2.0`, `>=1.0.0 <2.0.0`, `^1.0.0 || ^2.0.0`, `1.x`, `*`).
+- `path`: Subpath inside a Git repository (`git`/`github`), or a relative/absolute directory path (`path`/`local`).
+- `name`: Optional module alias (defaults to the `std/*` name or derived from `url`/`repo`/`path`).
+
+When a module is imported, `vsh` validates `std` engine version constraints against the current engine version (`$host.version.SEMVER`), resolves `git`/`github` dependencies to the highest installed SemVer matching `version`, loads `path` dependencies relative to `module.vshm`, and detects circular dependencies.
+
 ### Visibility Rules (Manifest + `export` Keyword)
 - Inside `.vsh` files, `export fn`, `export let`, `export var`, and `export const` mark public symbols; plain `fn`/`let`/`var` stay private to the module (shared across files listed in `files`).
 - If `module.vshm` specifies `functions: [...]` or `vars: [...]`, those lists act as the strict public allowlist (`"*"` exports all functions/vars in `files`).
@@ -452,21 +468,26 @@ Packages are installed into the device modules directory (`$VSH_MODULES_DIR` or 
 ```sh
 vsh pkg add gh:owner/repo@v1.0.0
 vsh pkg add gh:owner/repo@v1.0.0 --path lib/mod1
+vsh pkg install [dir]   # installs all `dep`/`deps` declared in `<dir>/module.vshm` and validates `std` engine ranges
 vsh pkg list
 vsh pkg update [name]
 vsh pkg remove mod1
 vsh pkg sync [dir]      # scans `files` in module.vshm and updates `functions`/`vars` allowlists
 ```
 
-### Importing Modules (Versioned & Selective)
+`vsh pkg add` also inspects the installed module's `module.vshm` and recursively installs any missing `git`/`github` dependencies while validating `std` engine requirements.
+
+### Importing Modules (Versioned, Range-Aware & Selective)
 ```vsh
 import my/mod@v1.0.0                      // imports all exports from v1.0.0
+import my/mod@^1.0.0                      // imports highest installed version satisfying ^1.0.0
 import my/mod                             // imports latest installed version
 import { name, name2 } from my/mod@v1.0.0 // selective import
 import std/ansi                           // std/* always ships with vsh (works in REPL too)
+import std/json@^0.1.0                    // validates current vsh engine SemVer against ^0.1.0
 ```
 
-`import <name>` resolves in order: (1) built-in `std/*` modules, (2) `<modules_dir>/<name>@<ver>/module.vshm` (or latest SemVer `<name>@*`), (3) local `<name>/module.vshm`, and (4) local `.vsh` files.
+`import <name>` resolves in order: (1) built-in `std/*` modules (validating `@<range>` against `$host.version.SEMVER` when specified), (2) `<modules_dir>/<name>@<ver>/module.vshm` (exact match, highest installed SemVer satisfying `@<range>`, or latest SemVer `<name>@*`), (3) local `<name>/module.vshm`, and (4) local `.vsh` files.
 
 ---
 

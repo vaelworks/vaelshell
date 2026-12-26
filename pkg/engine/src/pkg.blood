@@ -9,6 +9,124 @@ pub struct PkgSpec {
     pub subpath: str,
 }
 
+/// Typed dependency entry declared in `module.vshm` (`dep` / `deps` / `dependencies`).
+@derive(Eq)
+pub struct ModuleDep {
+    pub dep_type: str,
+    pub name: str,
+    pub url: str,
+    pub version: str,
+    pub path: str,
+}
+
+priv fn last_path_segment(p: str) -> str {
+    let trimmed = p.trim()
+    let parts = trimmed.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let seg = parts[i].trim()
+        if !seg.is_empty() && seg != "." && seg != ".." {
+            return seg
+        }
+    }
+    "module"
+}
+
+/// Parses typed dependency declarations from a `module.vshm` manifest record
+/// (checks `dep`, `deps`, and `dependencies` fields).
+pub fn parse_manifest_deps(manifest_val: Value) -> Vec<ModuleDep> fails { VshError } {
+    let mrec = match manifest_val {
+        .Record(m) => m,
+        _ => return [],
+    }
+    let deps_val = match mrec.lookup("dep") {
+        .Some(v) => v,
+        .None => match mrec.lookup("deps") {
+            .Some(v) => v,
+            .None => match mrec.lookup("dependencies") {
+                .Some(v) => v,
+                .None => return [],
+            },
+        },
+    }
+    let items = match deps_val {
+        .Null => return [],
+        .Undefined => return [],
+        .List(xs) => xs,
+        other => fail .RuntimeError { code: 1i64, message: "module manifest 'dep'/'deps' must be a list, got ${Value.type_name(other)}", trace: [] },
+    }
+
+    let out: Vec<ModuleDep> = []
+    for item in items {
+        let rm = match item {
+            .Record(m) => m,
+            other => fail .RuntimeError { code: 1i64, message: "each module dependency entry must be a record, got ${Value.type_name(other)}", trace: [] },
+        }
+        let raw_type = match rm.lookup("type") { .Some(v) => Value.to_text(v).trim(), .None => "" }
+        let raw_name = match rm.lookup("name") { .Some(v) => Value.to_text(v).trim(), .None => "" }
+        let raw_url = match rm.lookup("url") { .Some(v) => Value.to_text(v).trim(), .None => "" }
+        let raw_repo = match rm.lookup("repo") { .Some(v) => Value.to_text(v).trim(), .None => "" }
+        let raw_version = match rm.lookup("version") { .Some(v) => Value.to_text(v).trim(), .None => "" }
+        let raw_path = match rm.lookup("path") { .Some(v) => Value.to_text(v).trim(), .None => "" }
+
+        let dep_type = if !raw_type.is_empty() {
+            raw_type.clone()
+        } else if !raw_url.is_empty() || !raw_repo.is_empty() {
+            "git"
+        } else if !raw_path.is_empty() {
+            "path"
+        } else if raw_name.starts_with("std/") {
+            "std"
+        } else {
+            "git"
+        }
+
+        let url = if !raw_url.is_empty() {
+            if (dep_type == "github" || dep_type == "gh")
+                && !raw_url.starts_with("http://")
+                && !raw_url.starts_with("https://")
+                && !raw_url.starts_with("git@")
+            {
+                "https://github.com/${raw_url}.git"
+            } else {
+                raw_url.clone()
+            }
+        } else if !raw_repo.is_empty() {
+            if raw_repo.starts_with("http://") || raw_repo.starts_with("https://") || raw_repo.starts_with("git@") {
+                raw_repo.clone()
+            } else {
+                "https://github.com/${raw_repo}.git"
+            }
+        } else {
+            ""
+        }
+
+        let name = if !raw_name.is_empty() {
+            raw_name.clone()
+        } else if dep_type == "path" || dep_type == "local" {
+            last_path_segment(raw_path)
+        } else if !url.is_empty() {
+            let spec = parse_pkg_spec(url.clone(), raw_path.clone(), "")?
+            spec.name
+        } else if !raw_repo.is_empty() {
+            let spec = parse_pkg_spec("gh:${raw_repo}", raw_path.clone(), "")?
+            spec.name
+        } else {
+            ""
+        }
+
+        out.push(ModuleDep {
+            dep_type: dep_type,
+            name: name,
+            url: url,
+            version: raw_version,
+            path: raw_path,
+        })
+    }
+    out
+}
+
 /// Parses specs like `gh:owner/repo@v1.0.0`, `github:owner/repo@dev`, or full git URLs.
 pub fn parse_pkg_spec(raw: str, subpath: str, name_override: str) -> PkgSpec fails { VshError } {
     let s = raw.trim()
@@ -70,10 +188,10 @@ pub fn resolve_modules_dir(env_vars: Map<str, str>) -> str {
     std.path.join(std.path.join(home, ".vsh"), "modules")
 }
 
-/// Handles `vsh pkg add|list|remove`.
+/// Handles `vsh pkg add|install|list|update|remove|sync`.
 pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("Usage:\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list\n  vsh pkg update [name]\n  vsh pkg remove <name>\n  vsh pkg sync [dir]")
+        std.sys.Stdio.eprintln("Usage:\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg install [dir]\n  vsh pkg list\n  vsh pkg update [name]\n  vsh pkg remove <name>\n  vsh pkg sync [dir]")
         return 2u8
     }
 
@@ -84,6 +202,30 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     let mod_dir = resolve_modules_dir(env_map)
 
     let sub = args[0u64]
+    if sub == "install" {
+        let dir = if args.len() >= 2u64 { args[1u64].clone() } else { "." }
+        let visited: Set<str> = Set.new()
+        let res: Option<u64> = try {
+            Option.Some(install_manifest_deps(dir, mod_dir, mut visited)?)
+        } catch {
+            VshError.RuntimeError { message, .. } => {
+                std.sys.Stdio.eprintln("vsh pkg install: ${message}")
+                Option.None
+            },
+            VshError.ParseError { line, col, message } => {
+                std.sys.Stdio.eprintln("vsh pkg install: parse error at ${line}:${col}: ${message}")
+                Option.None
+            },
+            _ => Option.None,
+        }
+        if res is .Some(cnt) {
+            let msg = "installed ${cnt} dependency(s)\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+        return 1u8
+    }
+
     if sub == "sync" {
         let dir = if args.len() >= 2u64 { args[1u64].clone() } else { "." }
         let res: Option<str> = try {
@@ -265,11 +407,156 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
 
         let msg = "installed ${spec.name} -> ${dest}\n"
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => () }
+
+        // Recursively install any dependencies declared in the installed module's module.vshm
+        let visited: Set<str> = Set.new()
+        let dep_err: Option<str> = try {
+            let _ = install_manifest_deps(dest.clone(), mod_dir, mut visited)?
+            Option.None
+        } catch {
+            VshError.RuntimeError { message, .. } => Option.Some(message),
+            VshError.ParseError { line, col, message } => Option.Some("parse error at ${line}:${col}: ${message}"),
+            _ => Option.Some("dependency installation failed"),
+        }
+        if dep_err is .Some(emsg) {
+            std.sys.Stdio.eprintln("vsh pkg add: ${emsg}")
+            return 1u8
+        }
         return 0u8
     }
 
     std.sys.Stdio.eprintln("vsh pkg: unknown subcommand '${sub}'")
     2u8
+}
+
+priv fn is_concrete_git_ref(ver: str) -> bool {
+    if ver.is_empty() { return false }
+    !ver.contains("^")
+        && !ver.contains("~")
+        && !ver.contains(">")
+        && !ver.contains("<")
+        && !ver.contains("*")
+        && !ver.contains("=")
+        && !ver.contains("|")
+        && !ver.contains(" ")
+}
+
+/// Inspects `<dir>/module.vshm` (if present), validates `std` engine dependencies,
+/// and recursively installs any missing `git`/`github` dependencies into `mod_dir`.
+pub fn install_manifest_deps(
+    dir: str,
+    mod_dir: str,
+    mut visited: Set<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let canon = std.path.normalize(dir)
+    if visited.contains(canon) {
+        return 0u64
+    }
+    let _ = visited.insert(canon.clone())
+
+    let mfile = std.path.join(canon, "module.vshm")
+    let has_m = std.sys.Fs.exists(mfile) catch { std.sys.IoError { .. } => false }
+    if !has_m {
+        return 0u64
+    }
+    let msrc = std.sys.Fs.read_text(mfile) catch {
+        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "cannot read '${mfile}'", trace: [] },
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid UTF-8 in '${mfile}'", trace: [] },
+    }
+    let out = eval_source(msrc, RunOptions.default())?
+    let deps = parse_manifest_deps(out.value)?
+    let installed = 0u64
+
+    for dep in deps {
+        if dep.dep_type == "std" {
+            let std_name = if dep.name.starts_with("std/") {
+                dep.name[4u64..dep.name.len()].clone()
+            } else {
+                dep.name.clone()
+            }
+            if !dep.version.is_empty() && !semver_satisfies_range(engine_semver(), dep.version)? {
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "std/${std_name} requires vsh engine version '${dep.version}', but current engine is '${engine_semver()}'",
+                    trace: [],
+                }
+            }
+            continue
+        }
+        if dep.dep_type == "path" || dep.dep_type == "local" {
+            let dep_dir = std.path.normalize(std.path.join(canon, dep.path))
+            installed += install_manifest_deps(dep_dir, mod_dir, mut visited)?
+            continue
+        }
+        if dep.dep_type == "git" || dep.dep_type == "github" || dep.dep_type == "gh" {
+            if dep.name.is_empty() || dep.url.is_empty() {
+                fail .RuntimeError { code: 1i64, message: "git dependency requires 'url' or 'repo'", trace: [] }
+            }
+            // Check if a matching version is already installed
+            let existing = find_matching_versioned_dir(mod_dir, dep.name, dep.version)?
+            if existing is .Some(ex_dir) {
+                installed += install_manifest_deps(ex_dir, mod_dir, mut visited)?
+                continue
+            }
+
+            let _ = try { std.sys.Fs.make_dir_all(mod_dir)? } catch { std.sys.IoError { .. } => () }
+            let concrete_ref = is_concrete_git_ref(dep.version)
+            let dir_name = if concrete_ref { "${dep.name}@${dep.version}" } else { dep.name.clone() }
+            let dest = std.path.join(mod_dir, dir_name)
+            let clone_target = if dep.path.is_empty() {
+                dest.clone()
+            } else {
+                std.path.join(mod_dir, ".tmp-${dep.name}")
+            }
+
+            let git_args: Vec<str> = ["clone", "--depth", "1"]
+            if concrete_ref {
+                git_args.push("--branch")
+                git_args.push(dep.version.clone())
+            }
+            git_args.push(dep.url.clone())
+            git_args.push(clone_target.clone())
+
+            let clone_ok = try {
+                let g_out = neotales.exec.Command.new("git").args(git_args).output()?
+                g_out.code == 0i32
+            } catch {
+                neotales.exec.ExecError.NotFound { .. } => false,
+                neotales.exec.ExecError.SpawnFailed { .. } => false,
+                neotales.exec.ExecError.NonZeroExit { .. } => false,
+                neotales.exec.ExecError.Timeout { .. } => false,
+                neotales.exec.ExecError.InvalidCommand { .. } => false,
+                neotales.exec.ExecError.IoError { .. } => false,
+                neotales.exec.ExecError.EmptyPipeline => false,
+                neotales.exec.ExecError.Utf8Error { .. } => false,
+            }
+            if !clone_ok {
+                fail .RuntimeError { code: 1i64, message: "git clone failed for dependency '${dep.name}' (${dep.url})", trace: [] }
+            }
+
+            if !dep.path.is_empty() {
+                let src_sub = std.path.join(clone_target, dep.path)
+                let _ = try {
+                    let _ = neotales.exec.Command.new("cp").args(["-r", src_sub, dest.clone()]).output()?
+                    let _ = neotales.exec.Command.new("rm").args(["-rf", clone_target]).output()?
+                    ()
+                } catch {
+                    neotales.exec.ExecError.NotFound { .. } => (),
+                    neotales.exec.ExecError.SpawnFailed { .. } => (),
+                    neotales.exec.ExecError.NonZeroExit { .. } => (),
+                    neotales.exec.ExecError.Timeout { .. } => (),
+                    neotales.exec.ExecError.InvalidCommand { .. } => (),
+                    neotales.exec.ExecError.IoError { .. } => (),
+                    neotales.exec.ExecError.EmptyPipeline => (),
+                    neotales.exec.ExecError.Utf8Error { .. } => (),
+                }
+            }
+
+            installed += 1u64
+            installed += install_manifest_deps(dest, mod_dir, mut visited)?
+        }
+    }
+    installed
 }
 
 /// Scans all `files` listed in `<dir>/module.vshm` for `export fn` and `export let`/`var`/`const`

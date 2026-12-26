@@ -66,6 +66,7 @@ pub struct Evaluator {
     priv mod_priv_funcs: Map<str, Map<str, FnDef>>,
     priv imported_std: Set<str>,
     priv loaded_modules: Map<str, LoadedModule>,
+    priv loading_modules: Set<str>,
     priv aliases: Map<str, str>,
     priv history_items: Vec<str>,
     priv cd_hooks: Vec<CdHook>,
@@ -104,6 +105,30 @@ pub fn check_source(src: str) fails { VshError } {
     check_program(stmts)?
 }
 
+/// Returns the current VaelShell engine SemVer string (matching `$host.version.SEMVER`).
+pub fn engine_semver() -> str {
+    "0.1.0"
+}
+
+priv fn is_known_std_module(mod_name: str) -> bool {
+    mod_name == "json"
+        || mod_name == "yaml"
+        || mod_name == "toml"
+        || mod_name == "ini"
+        || mod_name == "csv"
+        || mod_name == "tsv"
+        || mod_name == "semver"
+        || mod_name == "ansi"
+        || mod_name == "log"
+        || mod_name == "datetime"
+        || mod_name == "paths"
+        || mod_name == "winreg"
+        || mod_name == "workers"
+        || mod_name == "progress"
+        || mod_name == "util"
+        || mod_name == "help"
+}
+
 priv fn build_host_record(host_name: str, prompt: str) -> Value {
     let plat = neotales.os.env.Platform.host()
     let os_name = match plat {
@@ -123,7 +148,7 @@ priv fn build_host_record(host_name: str, prompt: str) -> Value {
         .Unix => "/",
     }
     let ver: Map<str, Value> = Map.new()
-    ver.insert("SEMVER", Value.Str("0.1.0"))
+    ver.insert("SEMVER", Value.Str(engine_semver()))
     ver.insert("MAJOR", Value.Long(0i64))
     ver.insert("MINOR", Value.Long(1i64))
     ver.insert("PATCH", Value.Long(0i64))
@@ -168,6 +193,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         mod_priv_funcs: Map.new(),
         imported_std: Set.new(),
         loaded_modules: Map.new(),
+        loading_modules: Set.new(),
         aliases: Map.new(),
         history_items: [],
         cd_hooks: [],
@@ -741,27 +767,18 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         .ImportStmt { path, version, names, .. } => {
             if path.starts_with("std/") {
                 let mod_name = path[4u64..path.len()].clone()
-                let known_std = mod_name == "json"
-                    || mod_name == "yaml"
-                    || mod_name == "toml"
-                    || mod_name == "ini"
-                    || mod_name == "csv"
-                    || mod_name == "tsv"
-                    || mod_name == "semver"
-                    || mod_name == "ansi"
-                    || mod_name == "log"
-                    || mod_name == "datetime"
-                    || mod_name == "paths"
-                    || mod_name == "winreg"
-                    || mod_name == "workers"
-                    || mod_name == "progress"
-                    || mod_name == "util"
-                    || mod_name == "help"
-                if known_std {
+                if is_known_std_module(mod_name) {
+                    if !version.is_empty() && !semver_satisfies_range(engine_semver(), version)? {
+                        fail .RuntimeError {
+                            code: 1i64,
+                            message: "std/${mod_name} requires vsh engine version '${version}', but current engine is '${engine_semver()}'",
+                            trace: [],
+                        }
+                    }
                     let _ = ev.imported_std.insert(mod_name.clone())
                     ev.loaded_modules.insert("std/${mod_name}", LoadedModule {
                         name: "std/${mod_name}",
-                        version: "0.1.0",
+                        version: engine_semver(),
                         kind: "std",
                         path: "",
                         functions: std_module_functions(mod_name.clone()),
@@ -773,16 +790,42 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             }
             let mod_dir = resolve_modules_dir(ev.env_vars)
 
-            // 1. Check for `module.vshm` manifest (versioned `@ver` or latest SemVer or unversioned)
-            let manifest_dirs: Vec<str> = []
+            // 1. Check for `module.vshm` manifest (version/range-aware when `@ver` is specified)
             if !version.is_empty() {
-                manifest_dirs.push(std.path.join(mod_dir, "${path}@${version}"))
-                manifest_dirs.push(ev.resolve_user_path("${path}@${version}"))
-            } else {
-                // Check latest SemVer `<path>@*` in modules_dir first, then unversioned `<path>`
-                if find_latest_versioned_dir(mod_dir, path) is .Some(latest_dir) {
-                    manifest_dirs.push(latest_dir)
+                if find_matching_versioned_dir(mod_dir, path, version)? is .Some(mdir) {
+                    let mfile = std.path.join(mdir, "module.vshm")
+                    ev.import_module_manifest(mdir, mfile, path, names)?
+                    return .Normal(Value.Void)
                 }
+                let local_ver_dir = ev.resolve_user_path("${path}@${version}")
+                let local_ver_mfile = std.path.join(local_ver_dir, "module.vshm")
+                let local_ver_ex = std.sys.Fs.exists(local_ver_mfile) catch { std.sys.IoError { .. } => false }
+                if local_ver_ex && !check_is_dir(ev.cwd, local_ver_mfile) {
+                    ev.import_module_manifest(local_ver_dir, local_ver_mfile, path, names)?
+                    return .Normal(Value.Void)
+                }
+                let local_dir = ev.resolve_user_path(path)
+                let local_mfile = std.path.join(local_dir, "module.vshm")
+                let local_ex = std.sys.Fs.exists(local_mfile) catch { std.sys.IoError { .. } => false }
+                if local_ex && !check_is_dir(ev.cwd, local_mfile) {
+                    if read_manifest_version_static(local_mfile) is .Some(mver) {
+                        if !mver.is_empty() && semver_satisfies_range(mver, version)? {
+                            ev.import_module_manifest(local_dir, local_mfile, path, names)?
+                            return .Normal(Value.Void)
+                        }
+                    }
+                }
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "import: no installed version of '${path}' satisfies '${version}'",
+                    trace: [],
+                }
+            }
+
+            let manifest_dirs: Vec<str> = []
+            // Check latest SemVer `<path>@*` in modules_dir first, then unversioned `<path>`
+            if find_latest_versioned_dir(mod_dir, path) is .Some(latest_dir) {
+                manifest_dirs.push(latest_dir)
             }
             manifest_dirs.push(std.path.join(mod_dir, path))
             manifest_dirs.push(ev.resolve_user_path(path))
@@ -1827,6 +1870,22 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         let target = target_opt ?? fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver value", trace: [] }
         return bump_semver_value(target, bm, bn, bp, npre, nbld, npfx)?
+    }
+    if name == "semver-satisfies" {
+        let pos_vals: Vec<Value> = []
+        if piped_in is .Some(pv) { pos_vals.push(pv.clone()) }
+        for a in args {
+            match a {
+                .Positional(e) => pos_vals.push(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => pos_vals.push(ev.eval_expr(value, .None)?),
+            }
+        }
+        if pos_vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "semver-satisfies requires (version, range)", trace: [] }
+        }
+        let ver_s = Value.to_text(pos_vals[0u64].clone())
+        let rng_s = Value.to_text(pos_vals[1u64].clone())
+        return Value.Bool(semver_satisfies_range(ver_s, rng_s)?)
     }
     if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
         let fmt = name[6u64..name.len()].clone()
@@ -3768,6 +3827,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "parse-semver"
         || name == "emit-semver"
         || name == "bump-semver"
+        || name == "semver-satisfies"
         || name == "log-debug"
         || name == "log-info"
         || name == "log-success"
@@ -4307,6 +4367,18 @@ priv fn Evaluator.try_value_pipeline_builtin(
             fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver value", trace: [] }
         }
         return .Some(bump_semver_value(val, sv_major, sv_minor, sv_patch, sv_pre, sv_build, sv_prefix)?)
+    }
+
+    if name == "semver-satisfies" {
+        let all_v: Vec<Value> = []
+        if piped_in is .Some(pv) { all_v.push(pv.clone()) }
+        for v in vals { all_v.push(v.clone()) }
+        if all_v.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "semver-satisfies requires <version> <range>", trace: [] }
+        }
+        let ver_s = Value.to_text(all_v[0u64].clone())
+        let rng_s = Value.to_text(all_v[1u64].clone())
+        return .Some(Value.Bool(semver_satisfies_range(ver_s, rng_s)?))
     }
 
     if name == "read-file" {
@@ -4993,10 +5065,29 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
     }
 }
 
-/// Loads a `module.vshm` manifest, executes all listed `files` in a shared private scope,
-/// and exposes exported functions/vars according to Option 2 (manifest allowlist if non-empty,
-/// otherwise `export fn`/`export let`/`export var`/`export const` declarations).
+/// Loads a `module.vshm` manifest, resolves its typed `dep`/`deps` dependencies,
+/// executes all listed `files` in a shared private scope, and exposes exported functions/vars
+/// according to Option 2 (manifest allowlist if non-empty, otherwise `export fn`/`export let`/`export var`/`export const`).
 priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let canon_dir = std.path.normalize(mdir)
+    if ev.loading_modules.contains(canon_dir) {
+        fail .RuntimeError { code: 1i64, message: "import: circular module dependency detected for '${canon_dir}'", trace: [] }
+    }
+    let _ = ev.loading_modules.insert(canon_dir.clone())
+
+    let load_err: Option<VshError> = try {
+        ev.import_module_manifest_inner(mdir, mfile, fallback_name, selected)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    let _ = ev.loading_modules.remove(canon_dir)
+    if load_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -5012,9 +5103,138 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
             _ => (),
         }
     }
-    let mrec = match manifest_val {
+    let mrec = match manifest_val.clone() {
         .Record(m) => m,
         _ => fail .RuntimeError { code: 1i64, message: "import: '${mfile}' must contain 'export module { ... }'", trace: [] },
+    }
+
+    let mod_name = match mrec.lookup("name") {
+        .Some(v) => Value.to_text(v),
+        .None => "",
+    }
+    let mod_version = match mrec.lookup("version") {
+        .Some(v) => Value.to_text(v),
+        .None => "",
+    }
+    let reg_name = if !mod_name.is_empty() { mod_name } else { fallback_name.clone() }
+
+    // Resolve declared typed dependencies (`dep` / `deps` / `dependencies`)
+    let deps = parse_manifest_deps(manifest_val)?
+    let mod_dir = resolve_modules_dir(ev.env_vars)
+    for dep in deps {
+        if dep.dep_type == "std" {
+            let std_name = if dep.name.starts_with("std/") {
+                dep.name[4u64..dep.name.len()].clone()
+            } else {
+                dep.name.clone()
+            }
+            if !is_known_std_module(std_name) {
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "module '${reg_name}' references unknown std module 'std/${std_name}'",
+                    trace: [],
+                }
+            }
+            if !dep.version.is_empty() && !semver_satisfies_range(engine_semver(), dep.version)? {
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "module '${reg_name}' requires std/${std_name} ${dep.version}, but current vsh engine is ${engine_semver()}",
+                    trace: [],
+                }
+            }
+            let _ = ev.imported_std.insert(std_name.clone())
+            ev.loaded_modules.insert("std/${std_name}", LoadedModule {
+                name: "std/${std_name}",
+                version: engine_semver(),
+                kind: "std",
+                path: "",
+                functions: std_module_functions(std_name.clone()),
+                vars: [],
+            })
+            if std_name == "tsv" { let _ = ev.imported_std.insert("csv") }
+        } else if dep.dep_type == "path" || dep.dep_type == "local" {
+            if dep.path.is_empty() {
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "module '${reg_name}' path dependency requires a 'path' field",
+                    trace: [],
+                }
+            }
+            let dep_dir = std.path.normalize(std.path.join(mdir, dep.path))
+            let dep_mfile = std.path.join(dep_dir, "module.vshm")
+            let ex = std.sys.Fs.exists(dep_mfile) catch { std.sys.IoError { .. } => false }
+            if !ex || check_is_dir(ev.cwd, dep_mfile) {
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "module '${reg_name}' path dependency '${dep.path}' missing '${dep_mfile}'",
+                    trace: [],
+                }
+            }
+            if !dep.version.is_empty() {
+                let dver = read_manifest_version_static(dep_mfile) ?? ""
+                if dver.is_empty() || !semver_satisfies_range(dver, dep.version)? {
+                    fail .RuntimeError {
+                        code: 1i64,
+                        message: "module '${reg_name}' requires path dependency '${dep.name}' (${dep.version}), but found version '${dver}'",
+                        trace: [],
+                    }
+                }
+            }
+            ev.import_module_manifest(dep_dir, dep_mfile, dep.name, [])?
+        } else if dep.dep_type == "git" || dep.dep_type == "github" || dep.dep_type == "gh" {
+            if dep.name.is_empty() {
+                fail .RuntimeError {
+                    code: 1i64,
+                    message: "module '${reg_name}' git dependency requires 'name', 'url', or 'repo'",
+                    trace: [],
+                }
+            }
+            let found_dir_opt = find_matching_versioned_dir(mod_dir, dep.name, dep.version)?
+            let found_dir = match found_dir_opt {
+                .Some(d) => d,
+                .None => {
+                    if dep.version.is_empty() {
+                        let unv = std.path.join(mod_dir, dep.name)
+                        let unv_mfile = std.path.join(unv, "module.vshm")
+                        let unv_ex = std.sys.Fs.exists(unv_mfile) catch { std.sys.IoError { .. } => false }
+                        if unv_ex && !check_is_dir(ev.cwd, unv_mfile) {
+                            unv
+                        } else {
+                            fail .RuntimeError {
+                                code: 1i64,
+                                message: "module '${reg_name}' requires dependency '${dep.name}', which is not installed in '${mod_dir}'",
+                                trace: [],
+                            }
+                        }
+                    } else {
+                        fail .RuntimeError {
+                            code: 1i64,
+                            message: "module '${reg_name}' requires dependency '${dep.name}' (${dep.version}), but no matching version is installed in '${mod_dir}'",
+                            trace: [],
+                        }
+                    }
+                },
+            }
+            let dep_mfile = std.path.join(found_dir, "module.vshm")
+            if !dep.version.is_empty() {
+                if read_manifest_version_static(dep_mfile) is .Some(dver) {
+                    if !dver.is_empty() && !semver_satisfies_range(dver, dep.version)? {
+                        fail .RuntimeError {
+                            code: 1i64,
+                            message: "module '${reg_name}' requires dependency '${dep.name}' (${dep.version}), but installed manifest declares '${dver}'",
+                            trace: [],
+                        }
+                    }
+                }
+            }
+            ev.import_module_manifest(found_dir, dep_mfile, dep.name, [])?
+        } else {
+            fail .RuntimeError {
+                code: 1i64,
+                message: "module '${reg_name}' has unknown dependency type '${dep.dep_type}'",
+                trace: [],
+            }
+        }
     }
 
     let files: Vec<str> = match mrec.lookup("files") ?? Value.List([]) {
@@ -5059,15 +5279,6 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     ev.set_script_location(first_file)
     let (imp_fns, imp_vars) = ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected)?
     ev.restore_script_location(prev_file, prev_dir)
-    let mod_name = match mrec.lookup("name") {
-        .Some(v) => Value.to_text(v),
-        .None => "",
-    }
-    let mod_version = match mrec.lookup("version") {
-        .Some(v) => Value.to_text(v),
-        .None => "",
-    }
-    let reg_name = if !mod_name.is_empty() { mod_name } else { fallback_name.clone() }
     ev.loaded_modules.insert(reg_name.clone(), LoadedModule {
         name: reg_name,
         version: mod_version,
@@ -5229,6 +5440,116 @@ priv fn find_latest_versioned_dir(mod_dir: str, mod_path: str) -> Option<str> ne
     }
     if best_name.is_empty() { return .None }
     .Some(std.path.join(search_dir, best_name))
+}
+
+priv fn read_manifest_version_static(mfile: str) -> Option<str> needs { std.sys.Fs } {
+    let msrc = std.sys.Fs.read_text(mfile) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let stmts = parse_program(msrc) catch { _ => return .None }
+    for s in stmts {
+        match s {
+            .ModuleManifest { manifest, .. } => {
+                match manifest {
+                    .RecordLit(entries) => {
+                        for ent in entries {
+                            match ent {
+                                .Field { key, value } => {
+                                    if key == "version" {
+                                        match value {
+                                            .StrLit(vs) => return .Some(vs.clone()),
+                                            .InterpStr(vs) => return .Some(vs.clone()),
+                                            _ => (),
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Finds the highest installed SemVer directory matching `mod_path` and `version_range`
+/// inside `mod_dir` (checking exact `<mod_path>@<version_range>`, scanning `<mod_path>@*`
+/// for the highest SemVer satisfying `version_range`, and falling back to unversioned `<mod_path>`
+/// if its `module.vshm` version satisfies `version_range`).
+pub fn find_matching_versioned_dir(
+    mod_dir: str,
+    mod_path: str,
+    version_range: str,
+) -> Option<str> needs { std.sys.Fs } fails { VshError } {
+    if version_range.is_empty() {
+        return find_latest_versioned_dir(mod_dir, mod_path)
+    }
+
+    // 1. Exact `<mod_dir>/<mod_path>@<version_range>/module.vshm`
+    let exact_dir = std.path.join(mod_dir, "${mod_path}@${version_range}")
+    let exact_mfile = std.path.join(exact_dir, "module.vshm")
+    let exact_ex = std.sys.Fs.exists(exact_mfile) catch { std.sys.IoError { .. } => false }
+    if exact_ex {
+        return .Some(exact_dir)
+    }
+
+    // 2. Scan `<search_dir>` for `<leaf>@<installed_ver>` satisfying `version_range`, picking highest SemVer
+    let parent = std.path.parent(mod_path) catch { NotFound { .. } => "" }
+    let leaf = if parent.is_empty() || parent == "." {
+        mod_path.clone()
+    } else {
+        mod_path[(parent.len() + 1u64)..mod_path.len()].clone()
+    }
+    let search_dir = if parent.is_empty() || parent == "." { mod_dir.clone() } else { std.path.join(mod_dir, parent) }
+    let entries = std.sys.Fs.list(search_dir) catch { std.sys.IoError { .. } => [] }
+    let prefix = "${leaf}@"
+    let best_name = ""
+    let best_ver: Option<Value> = .None
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            let ver_str = e.name[prefix.len()..e.name.len()].clone()
+            let sv_opt: Option<Value> = try { Option.Some(parse_semver_value(ver_str)?) } catch { _ => Option.None }
+            if sv_opt is .Some(sv) {
+                let mfile_cand = std.path.join(std.path.join(search_dir, e.name), "module.vshm")
+                let has_m = std.sys.Fs.exists(mfile_cand) catch { std.sys.IoError { .. } => false }
+                if !has_m { continue }
+                if !semver_satisfies_range(ver_str, version_range)? { continue }
+                let is_newer = match (best_ver.clone(), sv.clone()) {
+                    (.None, _) => true,
+                    (.Some(.SemVer { major: a1, minor: b1, patch: c1, pre: p1, .. }), .SemVer { major: a2, minor: b2, patch: c2, pre: p2, .. }) => {
+                        compare_semver(a2, b2, c2, p2, a1, b1, c1, p1) > 0i64
+                    },
+                    _ => false,
+                }
+                if is_newer {
+                    best_ver = .Some(sv)
+                    best_name = e.name.clone()
+                }
+            }
+        }
+    }
+    if !best_name.is_empty() {
+        return .Some(std.path.join(search_dir, best_name))
+    }
+
+    // 3. Fallback: unversioned `<mod_dir>/<mod_path>/module.vshm` if its manifest version satisfies `version_range`
+    let unv_dir = std.path.join(mod_dir, mod_path)
+    let unv_mfile = std.path.join(unv_dir, "module.vshm")
+    let unv_ex = std.sys.Fs.exists(unv_mfile) catch { std.sys.IoError { .. } => false }
+    if unv_ex {
+        if read_manifest_version_static(unv_mfile) is .Some(mver) {
+            if !mver.is_empty() && semver_satisfies_range(mver, version_range)? {
+                return .Some(unv_dir)
+            }
+        }
+    }
+
+    .None
 }
 
 // --- std/* Module Gating, std/log & std/datetime Helpers ---

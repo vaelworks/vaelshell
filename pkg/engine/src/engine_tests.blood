@@ -1153,3 +1153,146 @@ println "MOD_YAML_NULL:$(is-null $mod_yaml)"
         assert out.stdout.contains("MOD_YAML_NULL:true\n")
     }
 }
+
+test "semver-satisfies range matching" {
+    // Direct API assertions
+    assert semver_satisfies_range("1.2.3", "1.2.3")?
+    assert semver_satisfies_range("v1.2.3", "1.2.3")?
+    assert !semver_satisfies_range("1.2.4", "1.2.3")?
+
+    // Caret ranges (^1.2.3, ^0.2.3, ^0.0.3, partial ^1.2)
+    assert semver_satisfies_range("1.2.3", "^1.2.3")?
+    assert semver_satisfies_range("1.9.4", "^1.2.3")?
+    assert !semver_satisfies_range("2.0.0", "^1.2.3")?
+    assert !semver_satisfies_range("1.2.2", "^1.2.3")?
+
+    assert semver_satisfies_range("0.2.3", "^0.2.3")?
+    assert semver_satisfies_range("0.2.9", "^0.2.3")?
+    assert !semver_satisfies_range("0.3.0", "^0.2.3")?
+
+    assert semver_satisfies_range("0.0.3", "^0.0.3")?
+    assert !semver_satisfies_range("0.0.4", "^0.0.3")?
+
+    // Tilde ranges (~1.2.3, ~1.2, ~1)
+    assert semver_satisfies_range("1.2.3", "~1.2.3")?
+    assert semver_satisfies_range("1.2.9", "~1.2.3")?
+    assert !semver_satisfies_range("1.3.0", "~1.2.3")?
+    assert semver_satisfies_range("1.5.0", "~1")?
+    assert !semver_satisfies_range("2.0.0", "~1")?
+
+    // Compound AND / OR / wildcards / !=
+    assert semver_satisfies_range("1.5.0", ">=1.0.0 <2.0.0")?
+    assert !semver_satisfies_range("2.0.0", ">=1.0.0 <2.0.0")?
+    assert semver_satisfies_range("2.3.1", "^1.0.0 || ^2.0.0")?
+    assert !semver_satisfies_range("3.0.0", "^1.0.0 || ^2.0.0")?
+    assert semver_satisfies_range("1.8.2", "1.x")?
+    assert !semver_satisfies_range("2.0.0", "1.x")?
+    assert semver_satisfies_range("1.2.9", "1.2.*")?
+    assert !semver_satisfies_range("1.3.0", "1.2.*")?
+    assert semver_satisfies_range("9.9.9", "*")?
+    assert semver_satisfies_range("1.4.0", "!=1.5.0")?
+    assert !semver_satisfies_range("1.5.0", "!=1.5.0")?
+
+    // Script-level std/semver exposure (call + command + pipeline + get-module)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+import std/semver
+let a = semver-satisfies("1.4.2", "^1.0.0")
+let b = semver-satisfies "0.3.0" "^0.2.3"
+let c = "2.1.0" | semver-satisfies "^1.0.0 || ^2.0.0"
+let d = semver-satisfies("1.5.0", "!=1.5.0")
+let sm = get-module("std/semver")
+println "$a|$b|$c|$d|$(contains $sm.functions 'semver-satisfies')"
+"#, test_opts())?
+        assert out.stdout == "true|false|true|false|true\n"
+    }
+}
+
+test "module.vshm typed dependencies, SemVer range resolution, and std engine version check" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/mods/helper@1.1.0")?
+        std.sys.write_text("/mods/helper@1.1.0/module.vshm", "export module {\n  name: \"helper\",\n  version: \"1.1.0\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/helper@1.1.0/mod.vsh", "export fn helper-ver() string { \"1.1.0\" }\n")?
+
+        std.sys.Fs.make_dir_all("/mods/helper@1.4.2")?
+        std.sys.write_text("/mods/helper@1.4.2/module.vshm", "export module {\n  name: \"helper\",\n  version: \"1.4.2\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/helper@1.4.2/mod.vsh", "export fn helper-ver() string { \"1.4.2\" }\n")?
+
+        std.sys.Fs.make_dir_all("/mods/helper@2.0.0")?
+        std.sys.write_text("/mods/helper@2.0.0/module.vshm", "export module {\n  name: \"helper\",\n  version: \"2.0.0\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/helper@2.0.0/mod.vsh", "export fn helper-ver() string { \"2.0.0\" }\n")?
+
+        std.sys.Fs.make_dir_all("/mods/localdep")?
+        std.sys.write_text("/mods/localdep/module.vshm", "export module {\n  name: \"localdep\",\n  version: \"0.5.0\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/localdep/mod.vsh", "export fn local-tag() string { \"local-0.5.0\" }\n")?
+
+        std.sys.Fs.make_dir_all("/mods/app")?
+        std.sys.write_text("/mods/app/module.vshm", r#"export module {
+  name: "app",
+  version: "1.0.0",
+  dep: [
+    { type: "git", url: "https://github.com/acme/helper", version: "^1.0.0" },
+    { type: "path", path: "../localdep", version: ">=0.5.0" },
+    { type: "std", name: "std/json", version: "^0.1.0" }
+  ],
+  files: ["mod.vsh"]
+}
+"#)?
+        std.sys.write_text("/mods/app/mod.vsh", r#"export fn app-summary() string {
+  let hv = helper-ver()
+  let lt = local-tag()
+  let j = '{"ok":true}' | parse-json
+  "$hv|$lt|$j.ok"
+}
+"#)?
+
+        std.sys.Fs.make_dir_all("/mods/too_new")?
+        std.sys.write_text("/mods/too_new/module.vshm", r#"export module {
+  name: "too_new",
+  version: "1.0.0",
+  dep: [
+    { type: "std", name: "std/json", version: ">=2.0.0" }
+  ],
+  files: ["mod.vsh"]
+}
+"#)?
+        std.sys.write_text("/mods/too_new/mod.vsh", "export let x := 1\n")?
+
+        // 1. import app resolves helper@1.4.2 (NOT 2.0.0 and NOT 1.1.0), loads localdep, and validates std/json ^0.1.0
+        let app_out = eval_source(r#"
+export VSH_MODULES_DIR := "/mods"
+import app
+let summary = app-summary()
+let hm = get-module("helper")
+println "$summary|$hm.version"
+"#, test_opts())?
+        assert app_out.stdout == "1.4.2|local-0.5.0|true|1.4.2\n"
+
+        // 2. import too_new fails with RuntimeError because engine 0.1.0 does not satisfy >=2.0.0
+        let too_new_failed = try {
+            let _ = eval_source("export VSH_MODULES_DIR := \"/mods\"\nimport too_new\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("0.1.0") && message.contains(">=2.0.0"),
+            _ => false,
+        }
+        assert too_new_failed
+
+        // 3. Direct std engine version check: >=2.0.0 fails, ^0.1.0 succeeds
+        let std_bad_failed = try {
+            let _ = eval_source("import std/json@>=2.0.0\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("std/json") && message.contains(">=2.0.0"),
+            _ => false,
+        }
+        assert std_bad_failed
+
+        let std_ok = eval_source(r#"
+import std/json@^0.1.0
+let r = '{"k":42}' | parse-json
+println "$r.k"
+"#, test_opts())?
+        assert std_ok.stdout == "42\n"
+    }
+}
