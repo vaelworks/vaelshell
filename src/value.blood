@@ -6,8 +6,10 @@ pub enum TypeHint {
     Named(str),
     Nullable(Box<TypeHint>),
     List(Box<TypeHint>),
+    SliceType(Box<TypeHint>),
     RecordMap { key: Box<TypeHint>, val: Box<TypeHint> },
     ResultType { ok: Box<TypeHint>, err: Box<TypeHint> },
+    Union(Vec<TypeHint>),
 }
 
 pub fn TypeHint.display(t: TypeHint) -> str {
@@ -15,14 +17,27 @@ pub fn TypeHint.display(t: TypeHint) -> str {
         .Named(n) => n.clone(),
         .Nullable(inner) => "${TypeHint.display(inner.get())}?",
         .List(inner) => "list[${TypeHint.display(inner.get())}]",
+        .SliceType(inner) => "slice[${TypeHint.display(inner.get())}]",
         .RecordMap { key, val } => "record[${TypeHint.display(key.get())}, ${TypeHint.display(val.get())}]",
         .ResultType { ok, err } => "result[${TypeHint.display(ok.get())}, ${TypeHint.display(err.get())}]",
+        .Union(parts) => {
+            let strs: Vec<str> = []
+            for p in parts { strs.push(TypeHint.display(p.clone())) }
+            std.text.join(strs, " | ")
+        },
     }
 }
 
 pub fn TypeHint.is_nullable(t: TypeHint) -> bool {
     match t {
         .Nullable(_) => true,
+        .Union(parts) => {
+            for p in parts {
+                if TypeHint.is_nullable(p.clone()) { return true }
+                match p { .Named(n) => if n == "null" { return true }, _ => () }
+            }
+            false
+        },
         _ => false,
     }
 }
@@ -38,6 +53,7 @@ pub enum Value {
     Duration(i64),
     DateTime(str),
     List(Vec<Value>),
+    Slice { source_var: str, offset: u64, len: u64 },
     Record(Map<str, Value>),
     ClosureVal { params: Vec<str>, body: Vec<Stmt> },
     FnRef(str),
@@ -59,6 +75,7 @@ pub fn Value.type_name(v: Value) -> str {
         .Duration(_) => "duration",
         .DateTime(_) => "datetime",
         .List(_) => "list",
+        .Slice { .. } => "slice",
         .Record(_) => "record",
         .ClosureVal { .. } => "closure",
         .FnRef(_) => "fn",
@@ -77,6 +94,7 @@ pub fn Value.is_truthy(v: Value) -> bool {
         .Double(f) => f != 0.0,
         .Str(s) => !s.is_empty(),
         .List(xs) => !xs.is_empty(),
+        .Slice { len, .. } => len > 0u64,
         .Record(m) => m.len() > 0u64,
         .Binary(b) => !b.is_empty(),
         .Secret { bytes, .. } => !bytes.is_empty(),
@@ -119,6 +137,7 @@ pub fn Value.to_text(v: Value) -> str {
             }
             "[${std.text.join(parts, ", ")}]"
         },
+        .Slice { source_var, offset, len } => "<slice ${source_var}[${offset}..+${len}]>",
         .Record(m) => {
             let parts: Vec<str> = []
             let keys = m.keys_view()
@@ -195,7 +214,7 @@ pub fn Value.matches_type(v: Value, hint: TypeHint, typedefs: Map<str, Vec<(str,
             if name == "string" {
                 return match v { .Str(_) => true, _ => false }
             }
-            if name == "long" {
+            if name == "long" || name == "int" {
                 return match v { .Long(_) => true, _ => false }
             }
             if name == "double" {
@@ -220,9 +239,12 @@ pub fn Value.matches_type(v: Value, hint: TypeHint, typedefs: Map<str, Vec<(str,
                 return match v { .DateTime(_) => true, _ => false }
             }
             if name == "list" || name == "array" {
-                return match v { .List(_) => true, _ => false }
+                return match v { .List(_) => true, .Slice { .. } => true, _ => false }
             }
-            if name == "record" || name == "object" || name == "map" {
+            if name == "slice" {
+                return match v { .Slice { .. } => true, _ => false }
+            }
+            if name == "record" || name == "object" || name == "map" || name == "ordered_map" {
                 return match v { .Record(_) => true, _ => false }
             }
             if name == "error" {
@@ -254,6 +276,10 @@ pub fn Value.matches_type(v: Value, hint: TypeHint, typedefs: Map<str, Vec<(str,
                     _ => false,
                 }
             }
+            // Generic type parameter (single uppercase letter like T, U, K, V) accepts any value at runtime
+            if name.len() == 1u64 && name.byte(0u64) >= 65u8 && name.byte(0u64) <= 90u8 {
+                return true
+            }
             false
         },
         .List(elem_hint) => {
@@ -266,8 +292,23 @@ pub fn Value.matches_type(v: Value, hint: TypeHint, typedefs: Map<str, Vec<(str,
                     }
                     true
                 },
+                .Slice { .. } => true,
                 _ => false,
             }
+        },
+        .SliceType(_) => {
+            match v {
+                .Slice { .. } => true,
+                _ => false,
+            }
+        },
+        .Union(parts) => {
+            for p in parts {
+                if Value.matches_type(v.clone(), p.clone(), typedefs) {
+                    return true
+                }
+            }
+            false
         },
         .RecordMap { val, .. } => {
             match v {

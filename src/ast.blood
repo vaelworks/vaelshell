@@ -22,6 +22,7 @@ pub struct FnParam {
     pub type_hint: Option<TypeHint>,
     pub default_expr: Option<Expr>,
     pub attrs: Vec<ParamAttr>,
+    pub is_rest: bool,
 }
 
 pub enum RecordEntry {
@@ -127,6 +128,7 @@ pub enum Stmt {
     },
     FnDecl {
         name: str,
+        type_params: Vec<str>,
         params: Vec<FnParam>,
         return_type: Option<TypeHint>,
         body: Vec<Stmt>,

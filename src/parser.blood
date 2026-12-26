@@ -305,6 +305,19 @@ priv fn Parser.parse_var_decl(mut p: Parser, kind: DeclKind) -> Stmt fails { Vsh
 }
 
 priv fn Parser.parse_type_hint(mut p: Parser) -> TypeHint fails { VshError } {
+    let first = p.parse_single_type_hint()?
+    if p.peek().kind != .Pipe {
+        return first
+    }
+    let parts: Vec<TypeHint> = [first]
+    while p.peek().kind == .Pipe {
+        let _ = p.advance()
+        parts.push(p.parse_single_type_hint()?)
+    }
+    TypeHint.Union(parts)
+}
+
+priv fn Parser.parse_single_type_hint(mut p: Parser) -> TypeHint fails { VshError } {
     let tok = p.advance()
     let name = tok.text
     let base: TypeHint = if (name == "list" || name == "array") && p.peek().kind == .LBracket {
@@ -312,7 +325,12 @@ priv fn Parser.parse_type_hint(mut p: Parser) -> TypeHint fails { VshError } {
         let inner = p.parse_type_hint()?
         let _ = p.expect(.RBracket, "expected ']'")?
         TypeHint.List(Box.new(inner))
-    } else if (name == "record" || name == "map") && p.peek().kind == .LBracket {
+    } else if name == "slice" && p.peek().kind == .LBracket {
+        let _ = p.advance()
+        let inner = p.parse_type_hint()?
+        let _ = p.expect(.RBracket, "expected ']'")?
+        TypeHint.SliceType(Box.new(inner))
+    } else if (name == "record" || name == "map" || name == "ordered_map") && p.peek().kind == .LBracket {
         let _ = p.advance()
         let first = p.parse_type_hint()?
         if p.peek().kind == .Comma {
@@ -380,6 +398,17 @@ priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
     if name.text == "builtin" {
         fail .ParseError { line: name.line, col: name.col, message: "'builtin' is reserved and cannot be replaced by a function" }
     }
+    // Optional generic type params: fn append<T, U>(...)
+    let type_params: Vec<str> = []
+    if p.peek().kind == .Lt {
+        let _ = p.advance()
+        while p.peek().kind != .Gt && p.peek().kind != .Eof {
+            let tp = p.expect(.Ident, "expected type parameter name")?
+            type_params.push(tp.text)
+            if p.peek().kind == .Comma { let _ = p.advance() }
+        }
+        let _ = p.expect(.Gt, "expected '>' closing type parameters")?
+    }
     let _ = p.expect(.LParen, "expected '(' after function name")?
     let params: Vec<FnParam> = []
     p.skip_newlines()
@@ -418,6 +447,15 @@ priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
             }
             p.skip_newlines()
         }
+        let is_rest = false
+        if p.peek().kind == .DotDotDot {
+            let _ = p.advance()
+            is_rest = true
+        }
+        // Allow optional leading '$' on parameter name (e.g. fn append<T>($list: list[T]))
+        if p.peek().kind == .Dollar {
+            let _ = p.advance()
+        }
         let pname = p.expect(.Ident, "expected parameter name")?
         let ptype: Option<TypeHint> = .None
         if p.peek().kind == .Colon {
@@ -429,7 +467,7 @@ priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
             let _ = p.advance()
             pdef = .Some(p.parse_expr()?)
         }
-        params.push(FnParam { name: pname.text, type_hint: ptype, default_expr: pdef, attrs: attrs })
+        params.push(FnParam { name: pname.text, type_hint: ptype, default_expr: pdef, attrs: attrs, is_rest: is_rest })
         if p.peek().kind == .Comma {
             let _ = p.advance()
         }
@@ -443,6 +481,7 @@ priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
     let body = p.parse_block()?
     Stmt.FnDecl {
         name: name.text,
+        type_params: type_params,
         params: params,
         return_type: ret,
         body: body,

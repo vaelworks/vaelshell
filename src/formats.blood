@@ -52,6 +52,17 @@ pub fn stringify_json_value(v: Value) -> str {
     w.finish()
 }
 
+pub fn stringify_json_pretty(v: Value, indent: u64) -> str {
+    let compact = stringify_json_value(v)
+    if indent == 0u64 {
+        return compact
+    }
+    let opts = std.json.PrettyOptions { indent: indent, max_output: 0u64 }
+    std.json.format_pretty_with(compact, opts) catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
 priv fn write_json_value(mut w: std.json.Writer, v: Value) {
     match v {
         .Null => w.null(),
@@ -72,6 +83,10 @@ priv fn write_json_value(mut w: std.json.Writer, v: Value) {
             for x in xs {
                 write_json_value(mut w, x.clone())
             }
+            w.end_array()
+        },
+        .Slice { .. } => {
+            w.begin_array()
             w.end_array()
         },
         .Record(m) => {
@@ -317,4 +332,80 @@ priv fn yaml_scalar(v: Value) -> str {
         },
         _ => Value.to_text(v),
     }
+}
+
+// --- INI conversion ---
+
+pub fn parse_ini_value(text: str) -> Value {
+    let root: Map<str, Value> = Map.new()
+    let current_section = ""
+    let sec_map: Map<str, Value> = Map.new()
+    let lines = text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            if !current_section.is_empty() {
+                root.insert(current_section.clone(), Value.Record(sec_map.clone()))
+                sec_map = Map.new()
+            }
+            current_section = line[1u64..(line.len() - 1u64)].clone().trim()
+            continue
+        }
+        let eq_opt: Option<u64> = try { Option.Some(line.find("=")?) } catch { NotFound { .. } => Option.None }
+        if eq_opt is .Some(eq_pos) {
+            let k = line[0u64..eq_pos].clone().trim()
+            let v_raw = line[(eq_pos + 1u64)..line.len()].clone().trim()
+            let v_str = if v_raw.len() >= 2u64 && ((v_raw.starts_with("\"") && v_raw.ends_with("\"")) || (v_raw.starts_with("'") && v_raw.ends_with("'"))) {
+                v_raw[1u64..(v_raw.len() - 1u64)].clone()
+            } else {
+                v_raw
+            }
+            if current_section.is_empty() {
+                root.insert(k, Value.Str(v_str))
+            } else {
+                sec_map.insert(k, Value.Str(v_str))
+            }
+        }
+    }
+    if !current_section.is_empty() {
+        root.insert(current_section, Value.Record(sec_map))
+    }
+    Value.Record(root)
+}
+
+pub fn stringify_ini_value(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    match v {
+        .Record(m) => {
+            let keys = m.keys_view()
+            // Top-level scalars first
+            for k in keys {
+                let val = m.lookup(k) ?? Value.Null
+                match val {
+                    .Record(_) => (),
+                    _ => out.push_str("${k} = ${Value.to_text(val)}\n"),
+                }
+            }
+            // Then [section] tables
+            for k in keys {
+                let val = m.lookup(k) ?? Value.Null
+                match val {
+                    .Record(sm) => {
+                        out.push_str("\n[${k}]\n")
+                        let skeys = sm.keys_view()
+                        for sk in skeys {
+                            let sv = sm.lookup(sk) ?? Value.Null
+                            out.push_str("${sk} = ${Value.to_text(sv)}\n")
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => out.push_str(Value.to_text(v)),
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
 }

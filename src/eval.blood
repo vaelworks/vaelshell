@@ -376,23 +376,40 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 .Index { name, index } => {
                     let idx_v = ev.eval_expr(index, .None)?
                     let cur = ev.lookup_var(name)
-                    let next = match (cur, idx_v) {
+                    match (cur, idx_v) {
+                        (.Slice { source_var, offset, len }, .Long(i)) => {
+                            if i < 0i64 || i.to_u64() >= len {
+                                fail .RuntimeError { code: 1i64, message: "slice index ${i} out of bounds (len ${len})", trace: [] }
+                            }
+                            let backing = ev.lookup_var(source_var)
+                            match backing {
+                                .List(xs) => {
+                                    let real_idx = offset + i.to_u64()
+                                    if real_idx >= xs.len() {
+                                        fail .RuntimeError { code: 1i64, message: "slice backing index ${real_idx} out of bounds", trace: [] }
+                                    }
+                                    let copy = xs.clone()
+                                    copy[real_idx] = val
+                                    ev.assign_var(source_var, Value.List(copy))?
+                                },
+                                _ => fail .RuntimeError { code: 1i64, message: "slice backing variable '${source_var}' is no longer a list", trace: [] },
+                            }
+                        },
                         (.List(xs), .Long(i)) => {
                             if i < 0i64 || i.to_u64() >= xs.len() {
                                 fail .RuntimeError { code: 1i64, message: "list index ${i} out of bounds", trace: [] }
                             }
                             let copy = xs.clone()
                             copy[i.to_u64()] = val
-                            Value.List(copy)
+                            ev.assign_var(name, Value.List(copy))?
                         },
                         (.Record(m), .Str(k)) => {
                             let copy = m.clone()
                             copy.insert(k.clone(), val)
-                            Value.Record(copy)
+                            ev.assign_var(name, Value.Record(copy))?
                         },
-                        _ => fail .RuntimeError { code: 1i64, message: "index assignment requires list[long] or record[string]", trace: [] },
+                        _ => fail .RuntimeError { code: 1i64, message: "index assignment requires list[long], slice[long], or record[string]", trace: [] },
                     }
-                    ev.assign_var(name, next)?
                 },
                 .EnvField(key) => {
                     match val {
@@ -520,13 +537,14 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let it_val = ev.eval_expr(iter, .None)?
             let items: Vec<Value> = match it_val {
                 .List(xs) => xs,
+                .Slice { source_var, offset, len } => ev.materialize_slice(source_var, offset, len),
                 .Str(s) => {
                     let lines = s.lines()
                     let out: Vec<Value> = []
                     for ln in lines { out.push(Value.Str(ln.clone())) }
                     out
                 },
-                _ => fail .RuntimeError { code: 1i64, message: "for-in expects a list, range, or string", trace: [] },
+                _ => fail .RuntimeError { code: 1i64, message: "for-in expects a list, slice, range, or string", trace: [] },
             }
             let idx = 0i64
             let last_v = Value.Void
@@ -650,6 +668,12 @@ priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Valu
                 (.List(xs), .Long(n)) => {
                     if n >= 0i64 && n.to_u64() < xs.len() { xs[n.to_u64()].clone() } else { Value.Undefined }
                 },
+                (.Slice { source_var, offset, len }, .Long(n)) => {
+                    if n >= 0i64 && n.to_u64() < len {
+                        let items = ev.materialize_slice(source_var, offset, len)
+                        if n.to_u64() < items.len() { items[n.to_u64()].clone() } else { Value.Undefined }
+                    } else { Value.Undefined }
+                },
                 (.Record(m), .Str(k)) => m.lookup(k) ?? Value.Undefined,
                 (.Str(s), .Long(n)) => {
                     if n >= 0i64 && n.to_u64() < s.len() { Value.Str(s[n.to_u64()..(n.to_u64() + 1u64)].clone()) } else { Value.Undefined }
@@ -772,15 +796,6 @@ priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Valu
             ev.eval_fn_call_expr(name, args, piped_in, builtin_only)?
         },
         .MethodCall { target, method, args } => {
-            // Builtin format namespaces: json.parse / json.stringify / yaml.* / toml.*
-            match target.get() {
-                .Ident(ns) => {
-                    if ns == "json" || ns == "yaml" || ns == "toml" {
-                        return ev.eval_format_call(ns, method, args)?
-                    }
-                },
-                _ => (),
-            }
             let recv = ev.eval_expr(target.get(), .None)?
             ev.eval_method_call(recv, method, args)?
         },
@@ -1491,6 +1506,106 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Bool(ev.remove_cd_hook(handle))
     }
+    if name == "slice" {
+        if args.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "slice requires (list, offset [, length])", trace: [] }
+        }
+        let src_var = match args[0].clone() {
+            .Positional(.Ident(n)) => n,
+            .Positional(.DollarIdent(n)) => n,
+            _ => fail .RuntimeError { code: 1i64, message: "slice first argument must be a list variable", trace: [] },
+        }
+        let backing = ev.lookup_var(src_var)
+        let total = match backing {
+            .List(xs) => xs.len(),
+            _ => fail .RuntimeError { code: 1i64, message: "slice target '${src_var}' must be a list", trace: [] },
+        }
+        let off_v = match args[1].clone() {
+            .Positional(e) => ev.eval_expr(e, .None)?,
+            .Named { value, .. } => ev.eval_expr(value, .None)?,
+        }
+        let offset = match off_v {
+            .Long(n) => if n < 0i64 { 0u64 } else if n.to_u64() > total { total } else { n.to_u64() },
+            _ => fail .RuntimeError { code: 1i64, message: "slice offset must be an integer", trace: [] },
+        }
+        let slen = if args.len() >= 3u64 {
+            let len_v = match args[2].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+            match len_v {
+                .Long(n) => {
+                    let req = if n < 0i64 { 0u64 } else { n.to_u64() }
+                    let avail = total - offset
+                    if req > avail { avail } else { req }
+                },
+                _ => fail .RuntimeError { code: 1i64, message: "slice length must be an integer", trace: [] },
+            }
+        } else {
+            total - offset
+        }
+        return Value.Slice { source_var: src_var, offset: offset, len: slen }
+    }
+    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" {
+        let txt = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return eval_parse_format(name[6u64..name.len()].clone(), txt)?
+    }
+    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" {
+        let indent = 0u64
+        let target_opt: Option<Value> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    if target_opt.is_none() { target_opt = .Some(ev.eval_expr(e, .None)?) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "indent" {
+                        match v { .Long(n) => if n > 0i64 { indent = n.to_u64() }, _ => () }
+                    } else if target_opt.is_none() {
+                        target_opt = .Some(v)
+                    }
+                },
+            }
+        }
+        let val = target_opt ?? (piped_in ?? Value.Null)
+        return Value.Str(eval_emit_format(name[5u64..name.len()].clone(), val, indent)?)
+    }
+    if name == "append" || name == "prepend" {
+        let target_opt: Option<Value> = piped_in.clone()
+        let item_opt: Option<Value> = .None
+        let idx_opt: Option<i64> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() { target_opt = .Some(v) }
+                    else if item_opt.is_none() { item_opt = .Some(v) }
+                    else if idx_opt.is_none() {
+                        match v { .Long(n) => { idx_opt = .Some(n) }, _ => () }
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "index" {
+                        match v { .Long(n) => { idx_opt = .Some(n) }, _ => () }
+                    } else if item_opt.is_none() {
+                        item_opt = .Some(v)
+                    }
+                },
+            }
+        }
+        let list_v = target_opt ?? Value.List([])
+        let item_v = item_opt ?? Value.Null
+        return list_insert_at(list_v, item_v, idx_opt, name == "prepend")?
+    }
     if name == "ok" {
         let v = if !args.is_empty() {
             match args[0].clone() {
@@ -1861,7 +1976,7 @@ priv fn Evaluator.invoke_user_fn(
         }
     }
 
-    // 2. Apply positional args (respecting explicit @index(N) first, then remaining unbound params)
+    // 2. Apply positional args (respecting @index(N) first, then remaining unbound params, then ...rest)
     let used_pos: Vec<bool> = []
     for _ in 0..positional.len() { used_pos.push(false) }
     for p in fdef.params {
@@ -1879,11 +1994,24 @@ priv fn Evaluator.invoke_user_fn(
     }
     let pos_idx = 0u64
     for i in 0..fdef.params.len() {
+        let p = fdef.params[i].clone()
+        if p.is_rest {
+            let rest_items: Vec<Value> = []
+            while pos_idx < positional.len() {
+                if !used_pos[pos_idx] {
+                    rest_items.push(positional[pos_idx].clone())
+                    used_pos[pos_idx] = true
+                }
+                pos_idx += 1u64
+            }
+            bound.insert(p.name.clone(), Value.List(rest_items))
+            continue
+        }
         while pos_idx < positional.len() && used_pos[pos_idx] {
             pos_idx += 1u64
         }
         if pos_idx >= positional.len() { break }
-        let pname = fdef.params[i].name.clone()
+        let pname = p.name.clone()
         if bound.contains(pname) {
             continue
         }
@@ -2536,6 +2664,7 @@ priv fn value_length(v: Value) -> i64 {
     match v {
         .Str(s) => s.len().to_i64(),
         .List(xs) => xs.len().to_i64(),
+        .Slice { len, .. } => len.to_i64(),
         .Record(m) => m.len().to_i64(),
         .Binary(b) => b.len().to_i64(),
         .Secret { bytes, .. } => bytes.len().to_i64(),
@@ -2684,20 +2813,57 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "history"
         || name == "add-cd-hook"
         || name == "rm-cd-hook"
+        || name == "parse"
+        || name == "emit"
+        || name == "parse-json"
+        || name == "emit-json"
+        || name == "parse-yaml"
+        || name == "emit-yaml"
+        || name == "parse-toml"
+        || name == "emit-toml"
+        || name == "parse-ini"
+        || name == "emit-ini"
+        || name == "append"
+        || name == "prepend"
     if !is_pipe_builtin {
         return .None
     }
 
     let insensitive = false
     let pre_flag = false
+    let indent_opt = 0u64
+    let index_opt: Option<i64> = .None
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
-    for a in args {
-        match a {
+    let ai = 0u64
+    while ai < args.len() {
+        match args[ai].clone() {
             .LongOpt { name: oname, value } => {
                 if oname == "insensitive" { insensitive = true }
                 if oname == "pre" {
                     pre_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if oname == "indent" {
+                    let iv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Long(2i64) }
+                    } else { Value.Long(2i64) }
+                    match iv { .Long(n) => if n > 0i64 { indent_opt = n.to_u64() }, _ => () }
+                }
+                if oname == "index" {
+                    let iv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Long(0i64) }
+                    } else { Value.Long(0i64) }
+                    match iv { .Long(n) => { index_opt = .Some(n) }, _ => () }
                 }
             },
             .ShortFlag { flag, .. } => {
@@ -2713,6 +2879,63 @@ priv fn Evaluator.try_value_pipeline_builtin(
                 vals.push(ev.eval_expr(e, .None)?)
             },
         }
+        ai += 1u64
+    }
+
+    if name == "parse" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "parse requires a format subcommand (json, yaml, toml, ini)", trace: [] }
+        }
+        let fmt = Value.to_text(vals[0].clone())
+        let txt = if vals.len() >= 2u64 {
+            Value.to_text(vals[1].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return .Some(eval_parse_format(fmt, txt)?)
+    }
+
+    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" {
+        let fmt = name[6u64..name.len()].clone()
+        let txt = if !vals.is_empty() {
+            Value.to_text(vals[0].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return .Some(eval_parse_format(fmt, txt)?)
+    }
+
+    if name == "emit" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "emit requires a format subcommand (json, yaml, toml, ini)", trace: [] }
+        }
+        let fmt = Value.to_text(vals[0].clone())
+        let val = if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else { Value.Null }
+        return .Some(Value.Str(eval_emit_format(fmt, val, indent_opt)?))
+    }
+
+    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" {
+        let fmt = name[5u64..name.len()].clone()
+        let val = if !vals.is_empty() {
+            vals[0].clone()
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else { Value.Null }
+        return .Some(Value.Str(eval_emit_format(fmt, val, indent_opt)?))
+    }
+
+    if name == "append" || name == "prepend" {
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+        let item = if piped_in.is_some() && !vals.is_empty() {
+            vals[0].clone()
+        } else if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else { Value.Null }
+        return .Some(list_insert_at(target, item, index_opt, name == "prepend")?)
     }
 
     if name == "length" {
@@ -3059,4 +3282,65 @@ priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
     let raw = buf.to_str() catch { std.Malformed { .. } => "" }
     let lines = raw.lines()
     if !lines.is_empty() { lines[0].clone() } else { "" }
+}
+
+priv fn Evaluator.materialize_slice(ev: Evaluator, source_var: str, offset: u64, len: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    match ev.lookup_var(source_var) {
+        .List(xs) => {
+            let end = offset + len
+            if end > xs.len() { end = xs.len() }
+            let i = offset
+            while i < end {
+                out.push(xs[i].clone())
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn eval_parse_format(fmt: str, text: str) -> Value fails { VshError } {
+    if fmt == "json" { return parse_json_value(text)? }
+    if fmt == "yaml" { return parse_yaml_value(text)? }
+    if fmt == "toml" { return parse_toml_value(text)? }
+    if fmt == "ini" { return parse_ini_value(text) }
+    fail .RuntimeError { code: 1i64, message: "unknown parse format '${fmt}' (expected json, yaml, toml, or ini)", trace: [] }
+}
+
+priv fn eval_emit_format(fmt: str, val: Value, indent: u64) -> str fails { VshError } {
+    if fmt == "json" { return stringify_json_pretty(val, indent) }
+    if fmt == "yaml" { return stringify_yaml_value(val) }
+    if fmt == "toml" { return stringify_toml_value(val) }
+    if fmt == "ini" { return stringify_ini_value(val) }
+    fail .RuntimeError { code: 1i64, message: "unknown emit format '${fmt}' (expected json, yaml, toml, or ini)", trace: [] }
+}
+
+priv fn list_insert_at(target: Value, item: Value, idx_opt: Option<i64>, is_prepend: bool) -> Value fails { VshError } {
+    match target {
+        .List(xs) => {
+            let pos = match idx_opt {
+                .Some(n) => {
+                    if n < 0i64 { 0u64 } else if n.to_u64() > xs.len() { xs.len() } else { n.to_u64() }
+                },
+                .None => if is_prepend { 0u64 } else { xs.len() },
+            }
+            let out: Vec<Value> = []
+            for i in 0..pos {
+                out.push(xs[i].clone())
+            }
+            match item {
+                .List(add_xs) => {
+                    for ax in add_xs { out.push(ax.clone()) }
+                },
+                single => out.push(single.clone()),
+            }
+            for i in pos..xs.len() {
+                out.push(xs[i].clone())
+            }
+            Value.List(out)
+        },
+        _ => fail .RuntimeError { code: 1i64, message: "append/prepend requires a list", trace: [] },
+    }
 }

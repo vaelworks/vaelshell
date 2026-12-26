@@ -89,10 +89,12 @@ git log --oneline \
 ### Composite & Special Types
 | Type | Description |
 | --- | --- |
-| `list[T]` (or `T[]`) | Ordered list; supports slicing `list[0:10]`, `list[:5]`, `list[2:]` |
+| `list[T]` (or `T[]`) | Ordered list; supports slicing `list[0:10]` and live mutable slices via `slice($list, offset [, length])` |
+| `slice[T]` | Live mutable view into a `list`; setting `$s[0] = val` mutates the backing list |
 | `range` | Integer range: half-open `0..10`, inclusive `0..=10` |
-| `record` | Arbitrary JSON-like key/value object `{ key: value }` |
+| `record` / `ordered_map[V]` | Insertion-ordered key/value object `{ key: value }` (all records retain key insertion order by default, including JSON/YAML/TOML/INI) |
 | `map[K, V]` / `record[K, V]` | Typed key-value map (`record[V]` = string-keyed map of `V`) |
+| `T1 \| T2` | Union type hint (e.g. `string \| list[string]`, `T \| list[T]`) |
 | `result[T, error]` | Success (`ok(T)`) or failure (`fail(error)`) value |
 | `error` | Built-in record shape `{ message: string, code: long, trace: list[string] }` |
 | `any` | Dynamic / untyped value |
@@ -191,7 +193,14 @@ Functions support **two call styles** that bind to the exact same parameter list
 - **Command style** (space-separated, at statement/pipeline level): positional args + `--option value` / `--option=value` + short/long `bool` flags (`-b`, `--beta`, `--no-beta`).
 - **Expression style** (`name(...)`, no space before `(`): comma-separated positional and/or named (`option: value`) arguments.
 
-Parameters support **default values** (`param: T = defaultExpr`) and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`), written either vertically or horizontally (no `[]` wrapper needed):
+Parameters support **default values** (`param: T = defaultExpr`), **generic type parameters** (`fn append<T>(...)`), **union type hints** (`string | list[string]`), **spread / rest parameters** (`...param: list[string]`), and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`), written either vertically or horizontally (no `[]` wrapper needed):
+
+```vsh
+fn collect(...items: list[string]) list[string] {
+  $items
+}
+collect("one", "two")
+```
 
 ```vsh
 fn my-func(
@@ -333,7 +342,7 @@ let ok = $count > 0 ? true : false
 ### Collection Mutations & Builtins
 - **Compound & index assignment:** `$list += val`, `$list += ["one", "two"]`, `$list -= val`, `$str += "more"`, `$list[0] = "value"`, `$map["key"] = "value"`.
 - **Builtins (function, method, and pipeline forms):**
-  - Collections & strings: `length`, `first [N]`, `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
+  - Collections & strings: `length`, `first [N]`, `append`, `prepend` (`--index N`), `slice($list, offset [, length])`, `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
   - Predicates: `is-file`, `is-dir`, `is-empty`, `is-null`, `is-undefined`.
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Secrets: `secret(...)`, `unprotect($secret)`.
@@ -368,12 +377,18 @@ let ok = $count > 0 ? true : false
 
 ---
 
-## 8. Data Serialization Builtins
+## 8. Data Serialization (`parse-*` / `emit-*` and `parse` / `emit`)
 
-First-class conversion between `vsh` values (`record`, `map`, `list`, primitives) and structured formats:
-- **JSON:** `json.parse(str)` / `json.stringify(val)`
-- **YAML:** `yaml.parse(str)` / `yaml.stringify(val)`
-- **TOML:** `toml.parse(str)` / `toml.stringify(val)`
+Records are pure data (no methods) and always preserve key insertion order (`ordered_map`). Serialization supports both `kebab-case` functions and `parse`/`emit` subcommands:
+
+- **Parse:** `parse-json` / `parse json`, `parse-yaml` / `parse yaml`, `parse-toml` / `parse toml`, `parse-ini` / `parse ini`
+- **Emit:** `emit-json` / `emit json` (`--indent N`), `emit-yaml` / `emit yaml`, `emit-toml` / `emit toml`, `emit-ini` / `emit ini`
+
+```vsh
+let obj = '{"a":1,"b":2}' | parse-json
+let pretty = $obj | emit-json --indent 4
+let cfg = $ini_text | parse ini
+```
 
 ---
 

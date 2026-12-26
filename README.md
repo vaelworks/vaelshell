@@ -10,7 +10,7 @@ See [docs/spec.md](docs/spec.md) for the full language specification.
 
 ```vsh
 export GREETING := "hello"
-let rec = json.parse('{"name":"ted","my prop":"spaced","count":7}')
+let rec = '{"name":"ted","my prop":"spaced","count":7}' | parse-json
 
 fn greet(
   @index(0)
