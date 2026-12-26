@@ -397,6 +397,8 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
 - **`std/paths`:** Path & `PATH` utilities (`add-path` with optional `--prepend`, `remove-path`, `has-path`, `resolve-path`, `is-absolute-path`, `join-path`, `pop-path`)
 - **`std/winreg`:** Windows Registry utilities (Windows-only; `reg-get`, `reg-set` with optional `--name`/`-n`, `--value`/`-v`, `--type`/`-t`, `reg-delete`, `reg-exists`, `reg-list`, `reg-keys`, `reg-values`)
+- **`std/workers`:** PowerShell-style background jobs and bounded worker queues: `add-work` (`--name`, `--arg`, `--start`), `start-work`, `wait-work` (`--all`), `cancel-work` (`--all`), `remove-work` (`--all`), `get-work-info` (returns job record with `id`, `name`, `state`, `result`, `error`, `exit_code`, `stdout`, `stderr`), and `queue-work` (`--concurrency` / `--workers` / `-c`, default `10`)
+- **`std/progress`** (also available via `import std/ansi`): Live `\r` terminal status updates, progress bars, and spinners: `status-line`, `clear-line`, `progress-bar` (`--width`, `--label`, `--fill`, `--empty`, `--done`), `spinner-frame` (`--style "line"|"dots"|"arrows"`, `--label`), `spinner-update`, and `spinner-done` (`--fail`)
 
 ```vsh
 import std/json

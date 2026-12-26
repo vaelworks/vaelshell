@@ -7,6 +7,7 @@ pub struct RunOptions {
     pub cwd: str = "",
     pub script_file: str = "",
     pub script_args: Vec<str> = [],
+    pub stream_stdout: bool = false,
 }
 
 pub fn RunOptions.default() -> RunOptions {
@@ -17,6 +18,7 @@ pub fn RunOptions.default() -> RunOptions {
         cwd: "",
         script_file: "",
         script_args: [],
+        stream_stdout: false,
     }
 }
 
@@ -28,7 +30,7 @@ pub struct RunOutput {
     pub stderr: str,
 }
 
-priv struct Slot {
+struct Slot {
     kind: DeclKind,
     type_hint: Option<TypeHint>,
     value: Value,
@@ -81,6 +83,10 @@ pub struct Evaluator {
     priv runtime_types: bool,
     priv posix_fallbacks: bool,
     priv ansi_color_override: str,
+    priv stream_stdout: bool,
+    priv capture_depth: u64,
+    priv next_worker_id: i64,
+    priv workers: Vec<WorkerJob>,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -178,6 +184,10 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         runtime_types: opts.runtime_types,
         posix_fallbacks: opts.posix_fallbacks,
         ansi_color_override: "",
+        stream_stdout: opts.stream_stdout,
+        capture_depth: 0u64,
+        next_worker_id: 1i64,
+        workers: [],
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
@@ -267,6 +277,13 @@ priv fn Evaluator.current_color_mode(ev: Evaluator) -> str {
     detect_color_mode(ev.env_vars, ev.ansi_color_override, is_win)
 }
 
+priv fn Evaluator.emit_out(mut ev: Evaluator, s: str) needs { std.sys.Stdio } {
+    ev.stdout_buf.push_str(s)
+    if ev.stream_stdout && ev.capture_depth == 0u64 {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
 priv fn Evaluator.set_last_code(mut ev: Evaluator, code: i64) {
     ev.last_code = code
     ev.env_vars.insert("LAST_EXIT_CODE", "${code}")
@@ -293,17 +310,17 @@ priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
     ev.scopes[0u64] = root_m
 }
 
-priv fn Evaluator.push_scope(mut ev: Evaluator) {
+fn Evaluator.push_scope(mut ev: Evaluator) {
     ev.scopes.push(Map.new())
 }
 
-priv fn Evaluator.pop_scope(mut ev: Evaluator) {
+fn Evaluator.pop_scope(mut ev: Evaluator) {
     if ev.scopes.len() > 1u64 {
         let _: Map<str, Slot> = try { ev.scopes.pop()? } catch { NotFound { .. } => Map.new() }
     }
 }
 
-priv fn Evaluator.define_slot(mut ev: Evaluator, name: str, slot: Slot) {
+fn Evaluator.define_slot(mut ev: Evaluator, name: str, slot: Slot) {
     let top = ev.scopes.len() - 1u64
     let m = ev.scopes[top].clone()
     m.insert(name.clone(), slot.clone())
@@ -367,7 +384,7 @@ priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, val: Value) fails { V
     fail .RuntimeError { code: 1i64, message: "undeclared variable '${name}'", trace: [] }
 }
 
-priv fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     if new_scope {
         ev.push_scope()
     }
@@ -732,6 +749,8 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     || mod_name == "datetime"
                     || mod_name == "paths"
                     || mod_name == "winreg"
+                    || mod_name == "workers"
+                    || mod_name == "progress"
                     || mod_name == "util"
                     || mod_name == "help"
                 if known_std {
@@ -987,7 +1006,9 @@ priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Valu
                 let is_last = i + 1u64 == stages.len()
                 if !is_last {
                     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
+                    ev.capture_depth += 1u64
                     let res = ev.eval_expr(st, cur_in)?
+                    ev.capture_depth -= 1u64
                     let stage_out = std.mem.replace(mut ev.stdout_buf, move saved_out)
                     let stage_text = stage_out.to_str() catch { std.Malformed { .. } => "" }
                     last = match res {
@@ -1293,8 +1314,10 @@ priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { st
 
 priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
+    ev.capture_depth += 1u64
     let stmts = parse_program(inner)?
     let fl = ev.exec_block_stmts(stmts, false)?
+    ev.capture_depth -= 1u64
     let captured = std.mem.replace(mut ev.stdout_buf, move saved_out)
     let cap_text = captured.to_str() catch { std.Malformed { .. } => "" }
     let val = match fl {
@@ -1611,7 +1634,7 @@ priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, 
 
 // --- Builtin & User Function Calls (Expression Style) ---
 
-priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     if name == "builtin" {
         fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
     }
@@ -2054,6 +2077,75 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         ev.ansi_color_override = validate_color_mode_override(raw_mode)?
         return Value.Str(ev.current_color_mode())
     }
+    if name == "status-line" || name == "clear-line" || name == "progress-bar" || name == "spinner-frame" || name == "spinner-update" || name == "spinner-done" {
+        let pvals: Vec<Value> = []
+        let p_width = 30i64
+        let p_label = ""
+        let p_fill = "#"
+        let p_empty = "-"
+        let p_done = false
+        let p_style = "line"
+        let p_fail = false
+        for a in args {
+            match a {
+                .Positional(e) => pvals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "width" {
+                        match v { .Long(n) => { p_width = n }, _ => () }
+                    } else if k == "label" {
+                        p_label = Value.to_text(v)
+                    } else if k == "fill" {
+                        p_fill = Value.to_text(v)
+                    } else if k == "empty" {
+                        p_empty = Value.to_text(v)
+                    } else if k == "done" {
+                        p_done = Value.is_truthy(v)
+                    } else if k == "style" {
+                        p_style = Value.to_text(v)
+                    } else if k == "fail" {
+                        p_fail = Value.is_truthy(v)
+                    } else {
+                        pvals.push(v)
+                    }
+                },
+            }
+        }
+        return ev.eval_progress_builtin(name, pvals, piped_in, p_width, p_label, p_fill, p_empty, p_done, p_style, p_fail)?
+    }
+    if name == "add-work" || name == "start-work" || name == "wait-work" || name == "cancel-work" || name == "remove-work" || name == "get-work-info" || name == "queue-work" {
+        let wvals: Vec<Value> = []
+        let w_name: Option<str> = .None
+        let w_arg: Option<Value> = .None
+        let w_start = false
+        let w_all = false
+        let w_conc: Option<i64> = .None
+        for a in args {
+            match a {
+                .Positional(e) => wvals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "name" || k == "n" {
+                        w_name = .Some(Value.to_text(v))
+                    } else if k == "arg" || k == "a" {
+                        w_arg = .Some(v)
+                    } else if k == "start" || k == "auto-start" {
+                        w_start = Value.is_truthy(v)
+                    } else if k == "all" {
+                        w_all = Value.is_truthy(v)
+                    } else if k == "concurrency" || k == "workers" || k == "c" {
+                        match v {
+                            .Long(n) => { w_conc = .Some(n) },
+                            _ => (),
+                        }
+                    } else {
+                        wvals.push(v)
+                    }
+                },
+            }
+        }
+        return ev.eval_workers_builtin(name, wvals, piped_in, w_name, w_arg, w_start, w_all, w_conc)?
+    }
     if name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
         ev.require_std_mod("paths", name)?
         let prepend_flag = false
@@ -2374,7 +2466,7 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Void
     }
-    if name == "print" || name == "println" {
+    if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         let parts: Vec<str> = []
         for a in args {
             let v = match a {
@@ -2384,8 +2476,13 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             parts.push(Value.to_text(v))
         }
         let joined = std.text.join(parts, " ")
-        ev.stdout_buf.push_str(joined)
-        if name == "println" { ev.stdout_buf.push_str("\n") }
+        if name == "eprint" || name == "eprintln" {
+            ev.stderr_buf.push_str(joined)
+            if name == "eprintln" { ev.stderr_buf.push_str("\n") }
+        } else {
+            ev.emit_out(joined)
+            if name == "println" { ev.emit_out("\n") }
+        }
         return Value.Str(joined)
     }
 
@@ -2764,7 +2861,7 @@ priv fn Evaluator.eval_command(
                             }
                         }
                         if !has_out_redir && !child_out.stdout.is_empty() {
-                            ev.stdout_buf.push_str(child_out.stdout)
+                            ev.emit_out(child_out.stdout)
                         }
                         return ev.apply_output_redirects(Value.Str(child_out.stdout), redirects)?
                     }
@@ -3105,14 +3202,14 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
     }
     if name == "pwd" || name == "cwd" {
         let out = "${ev.cwd}\n"
-        ev.stdout_buf.push_str(out)
+        ev.emit_out(out)
         return .Some(Value.Str(ev.cwd.clone()))
     }
     if name == "cd" {
         let target = if !args.is_empty() { args[0].clone() } else { "" }
         let res = ev.do_cd(target)?
         if target == "-" {
-            ev.stdout_buf.push_str("${ev.cwd}\n")
+            ev.emit_out("${ev.cwd}\n")
         }
         return .Some(res)
     }
@@ -3155,20 +3252,25 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
         ev.set_last_code(if ok { 0i64 } else { 1i64 })
         return .Some(Value.Bool(ok))
     }
-    if name == "print" || name == "println" {
+    if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         let text = if !args.is_empty() {
             std.text.join(args, " ")
         } else if piped_in is .Some(pv) {
             Value.to_text(pv)
         } else { "" }
-        ev.stdout_buf.push_str(text)
-        if name == "println" { ev.stdout_buf.push_str("\n") }
+        if name == "eprint" || name == "eprintln" {
+            ev.stderr_buf.push_str(text)
+            if name == "eprintln" { ev.stderr_buf.push_str("\n") }
+        } else {
+            ev.emit_out(text)
+            if name == "println" { ev.emit_out("\n") }
+        }
         return .Some(Value.Str(text))
     }
     .None
 }
 
-priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs } fails { VshError } {
+priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Stdio } fails { VshError } {
     let stdin_bytes: Vec<u8> = match piped_in {
         .Some(v) => std.bytes.of_str(Value.to_text(v)),
         .None => [],
@@ -3182,7 +3284,7 @@ priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str
         ev.set_last_code(out.code.to_i64())
         let out_txt = out.text()
         let err_txt = out.error_text()
-        if !out_txt.is_empty() { ev.stdout_buf.push_str(out_txt) }
+        if !out_txt.is_empty() { ev.emit_out(out_txt) }
         if !err_txt.is_empty() { ev.stderr_buf.push_str(err_txt) }
         return .Some(Value.Str(out_txt))
     }
@@ -3452,7 +3554,7 @@ priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
     }
 }
 
-priv fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     ev.push_scope()
     for i in 0..params.len() {
         let v = if i < call_vals.len() { call_vals[i].clone() } else { Value.Undefined }
@@ -3548,6 +3650,23 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "reg-list"
         || name == "reg-keys"
         || name == "reg-values"
+        || name == "is-color-enabled"
+        || name == "color-mode"
+        || name == "color-support"
+        || name == "set-color-mode"
+        || name == "status-line"
+        || name == "clear-line"
+        || name == "progress-bar"
+        || name == "spinner-frame"
+        || name == "spinner-update"
+        || name == "spinner-done"
+        || name == "add-work"
+        || name == "start-work"
+        || name == "wait-work"
+        || name == "cancel-work"
+        || name == "remove-work"
+        || name == "get-work-info"
+        || name == "queue-work"
     if !is_pipe_builtin {
         return .None
     }
@@ -3572,6 +3691,17 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let reg_name_opt: Option<str> = .None
     let reg_type_opt: Option<str> = .None
     let reg_value_opt: Option<Value> = .None
+    let worker_arg_opt: Option<Value> = .None
+    let worker_start_flag = false
+    let worker_all_flag = false
+    let worker_conc_opt: Option<i64> = .None
+    let prog_width = 30i64
+    let prog_label = ""
+    let prog_fill = "#"
+    let prog_empty = "-"
+    let prog_done = false
+    let prog_style = "line"
+    let prog_fail = false
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -3717,9 +3847,91 @@ priv fn Evaluator.try_value_pipeline_builtin(
                     else if oname == "type" { reg_type_opt = .Some(Value.to_text(rv)) }
                     else { reg_value_opt = .Some(rv) }
                 }
+                if oname == "arg" {
+                    let av = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Null }
+                    } else { Value.Null }
+                    worker_arg_opt = .Some(av)
+                }
+                if oname == "start" || oname == "auto-start" {
+                    worker_start_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if oname == "all" {
+                    worker_all_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if oname == "concurrency" || oname == "workers" {
+                    let cv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Long(10i64) }
+                    } else { Value.Long(10i64) }
+                    match cv { .Long(n) => { worker_conc_opt = .Some(n) }, _ => () }
+                }
+                if oname == "width" {
+                    let wv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Long(30i64) }
+                    } else { Value.Long(30i64) }
+                    match wv { .Long(n) => { prog_width = n }, _ => () }
+                }
+                if oname == "label" || oname == "fill" || oname == "empty" || oname == "style" {
+                    let sv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    let s = Value.to_text(sv)
+                    if oname == "label" { prog_label = s }
+                    else if oname == "fill" { prog_fill = s }
+                    else if oname == "empty" { prog_empty = s }
+                    else { prog_style = s }
+                }
+                if oname == "done" {
+                    prog_done = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if oname == "fail" {
+                    prog_fail = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
             },
             .ShortFlag { flag, value } => {
                 if flag == "i" { insensitive = true }
+                if flag == "c" {
+                    let cv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Long(10i64) }
+                    } else { Value.Long(10i64) }
+                    match cv { .Long(n) => { worker_conc_opt = .Some(n) }, _ => () }
+                }
+                if flag == "a" {
+                    let av = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Null }
+                    } else { Value.Null }
+                    worker_arg_opt = .Some(av)
+                }
                 if flag == "n" || flag == "t" || flag == "v" {
                     let rv = if value is .Some(ve) {
                         ev.eval_expr(ve, .None)?
@@ -3845,6 +4057,14 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
         ev.ansi_color_override = validate_color_mode_override(raw_mode)?
         return .Some(Value.Str(ev.current_color_mode()))
+    }
+
+    if name == "status-line" || name == "clear-line" || name == "progress-bar" || name == "spinner-frame" || name == "spinner-update" || name == "spinner-done" {
+        return .Some(ev.eval_progress_builtin(name, vals, piped_in, prog_width, prog_label, prog_fill, prog_empty, prog_done, prog_style, prog_fail)?)
+    }
+
+    if name == "add-work" || name == "start-work" || name == "wait-work" || name == "cancel-work" || name == "remove-work" || name == "get-work-info" || name == "queue-work" {
+        return .Some(ev.eval_workers_builtin(name, vals, piped_in, reg_name_opt, worker_arg_opt, worker_start_flag, worker_all_flag, worker_conc_opt)?)
     }
 
     if name == "log-debug" || name == "log-info" || name == "log-success" || name == "log-warn" || name == "log-error" {
@@ -4730,10 +4950,128 @@ priv fn find_latest_versioned_dir(mod_dir: str, mod_path: str) -> Option<str> ne
 
 // --- std/* Module Gating, std/log & std/datetime Helpers ---
 
-priv fn Evaluator.require_std_mod(ev: Evaluator, mod_name: str, cmd: str) fails { VshError } {
+fn Evaluator.require_std_mod(ev: Evaluator, mod_name: str, cmd: str) fails { VshError } {
     if !ev.imported_std.contains(mod_name) {
         fail .RuntimeError { code: 1i64, message: "'${cmd}' requires 'import std/${mod_name}'", trace: [] }
     }
+}
+
+priv fn Evaluator.require_progress_mod(ev: Evaluator, cmd: str) fails { VshError } {
+    if !ev.imported_std.contains("progress") && !ev.imported_std.contains("ansi") {
+        fail .RuntimeError { code: 1i64, message: "${cmd} requires 'import std/progress' or 'import std/ansi'", trace: [] }
+    }
+}
+
+priv fn Evaluator.eval_progress_builtin(
+    mut ev: Evaluator,
+    name: str,
+    vals: Vec<Value>,
+    piped_in: Option<Value>,
+    width: i64,
+    label: str,
+    fill_ch: str,
+    empty_ch: str,
+    done_flag: bool,
+    style: str,
+    fail_flag: bool,
+) -> Value needs { std.sys.Stdio } fails { VshError } {
+    ev.require_progress_mod(name)?
+    let use_ansi = ev.current_color_mode() != "none"
+
+    if name == "status-line" {
+        let text = if !vals.is_empty() {
+            let parts: Vec<str> = []
+            for v in vals { parts.push(Value.to_text(v)) }
+            std.text.join(parts, " ")
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else {
+            ""
+        }
+        ev.emit_out(render_status_line(text, use_ansi))
+        return Value.Str(text)
+    }
+
+    if name == "clear-line" {
+        ev.emit_out(render_clear_line(use_ansi))
+        return Value.Void
+    }
+
+    if name == "progress-bar" {
+        let all_v: Vec<Value> = []
+        if piped_in is .Some(pv) { all_v.push(pv.clone()) }
+        for v in vals { all_v.push(v.clone()) }
+        if all_v.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "progress-bar requires (current, total)", trace: [] }
+        }
+        let current = match all_v[0u64] {
+            .Long(n) => n,
+            other => std.num.parse_i64(Value.to_text(other).trim()) catch {
+                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "progress-bar current must be an integer", trace: [] },
+                std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "progress-bar current overflow", trace: [] },
+            },
+        }
+        let total = match all_v[1u64] {
+            .Long(n) => n,
+            other => std.num.parse_i64(Value.to_text(other).trim()) catch {
+                std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "progress-bar total must be an integer", trace: [] },
+                std.Overflow { .. } => fail .RuntimeError { code: 1i64, message: "progress-bar total overflow", trace: [] },
+            },
+        }
+        let bar = render_progress_bar(current, total, width, label, fill_ch, empty_ch)
+        let line = render_status_line(bar, use_ansi)
+        if done_flag || (total > 0i64 && current >= total) {
+            ev.emit_out("${line}\n")
+        } else {
+            ev.emit_out(line)
+        }
+        return Value.Str(bar)
+    }
+
+    if name == "spinner-frame" || name == "spinner-update" {
+        let tick = if !vals.is_empty() {
+            match vals[0u64] {
+                .Long(n) => n,
+                other => std.num.parse_i64(Value.to_text(other).trim()) catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 0i64,
+                },
+            }
+        } else if piped_in is .Some(pv) {
+            match pv {
+                .Long(n) => n,
+                other => std.num.parse_i64(Value.to_text(other).trim()) catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 0i64,
+                },
+            }
+        } else {
+            0i64
+        }
+        let frame = render_spinner_frame(tick, style, label)
+        if name == "spinner-update" {
+            ev.emit_out(render_status_line(frame, use_ansi))
+        }
+        return Value.Str(frame)
+    }
+
+    if name == "spinner-done" {
+        let lbl = if !vals.is_empty() {
+            let parts: Vec<str> = []
+            for v in vals { parts.push(Value.to_text(v)) }
+            std.text.join(parts, " ")
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else {
+            label
+        }
+        let icon = if fail_flag { "✗" } else { "✓" }
+        let text = if lbl.is_empty() { icon } else { "${icon} ${lbl}" }
+        ev.emit_out("${render_status_line(text, use_ansi)}\n")
+        return Value.Str(text)
+    }
+
+    fail .RuntimeError { code: 1i64, message: "unknown progress builtin '${name}'", trace: [] }
 }
 
 priv fn Evaluator.require_std_format(ev: Evaluator, fmt: str, cmd: str) fails { VshError } {
@@ -4744,7 +5082,7 @@ priv fn Evaluator.require_std_format(ev: Evaluator, fmt: str, cmd: str) fails { 
     }
 }
 
-priv fn Evaluator.emit_log_line(mut ev: Evaluator, level_cmd: str, msg: str, no_color: bool) -> Value {
+priv fn Evaluator.emit_log_line(mut ev: Evaluator, level_cmd: str, msg: str, no_color: bool) -> Value needs { std.sys.Stdio } {
     let tag = if level_cmd == "log-debug" { "DEBUG" }
         else if level_cmd == "log-info" { "INFO" }
         else if level_cmd == "log-success" { "OK" }
@@ -4763,7 +5101,7 @@ priv fn Evaluator.emit_log_line(mut ev: Evaluator, level_cmd: str, msg: str, no_
         let e = esc.to_str() catch { std.Malformed { .. } => "" }
         "${e}[${color}m[${tag}]${e}[0m ${msg}\n"
     }
-    ev.stdout_buf.push_str(line)
+    ev.emit_out(line)
     Value.Str(line)
 }
 

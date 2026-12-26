@@ -295,3 +295,80 @@ pub fn color_support_record(mode: str) -> Value {
     m.insert("truecolor", Value.Bool(is_tc))
     Value.Record(m)
 }
+
+/// Renders a carriage-return status line update (`\r\x1b[2K<text>` when ANSI is enabled, `\r<text>` otherwise).
+pub fn render_status_line(text: str, use_ansi: bool) -> str {
+    if use_ansi {
+        "\r${ansi_esc()}[2K${text}"
+    } else {
+        "\r${text}"
+    }
+}
+
+/// Renders a carriage-return line clear sequence (`\r\x1b[2K` when ANSI is enabled, `\r` otherwise).
+pub fn render_clear_line(use_ansi: bool) -> str {
+    if use_ansi {
+        "\r${ansi_esc()}[2K"
+    } else {
+        "\r"
+    }
+}
+
+/// Renders a formatted progress bar string: `[###---] 50% (5/10) label`.
+pub fn render_progress_bar(current: i64, total: i64, width: i64, label: str, fill_ch: str, empty_ch: str) -> str {
+    let w = if width < 1i64 { 1i64 } else { width }
+    let tot = if total < 0i64 { 0i64 } else { total }
+    let cur = if current < 0i64 {
+        0i64
+    } else if tot > 0i64 && current > tot {
+        tot
+    } else {
+        current
+    }
+    let pct = if tot <= 0i64 { 100i64 } else { (cur * 100i64) / tot }
+    let filled_n = if tot <= 0i64 { w } else { (cur * w) / tot }
+    let clamped_filled = if filled_n < 0i64 {
+        0i64
+    } else if filled_n > w {
+        w
+    } else {
+        filled_n
+    }
+    let empty_n = w - clamped_filled
+    let fch = if fill_ch.is_empty() { "#" } else { fill_ch }
+    let ech = if empty_ch.is_empty() { "-" } else { empty_ch }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("[")
+    for _ in 0..clamped_filled.to_u64() {
+        buf.push_str(fch)
+    }
+    for _ in 0..empty_n.to_u64() {
+        buf.push_str(ech)
+    }
+    buf.push_str("] ${pct}% (${cur}/${tot})")
+    if !label.is_empty() {
+        buf.push_str(" ${label}")
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Renders a single spinner frame for the given `tick`, `style` (`"line"`, `"dots"`/`"braille"`, `"arrows"`), and optional `label`.
+pub fn render_spinner_frame(tick: i64, style: str, label: str) -> str {
+    let st = ascii_lower_fmt(style.trim())
+    let frames: Vec<str> = if st == "dots" || st == "braille" {
+        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    } else if st == "arrows" {
+        ["←", "↖", "↑", "↗", "→", "↘", "↓", "↙"]
+    } else {
+        ["|", "/", "-", "\\"]
+    }
+    let n = frames.len().to_i64()
+    let idx = ((tick % n) + n) % n
+    let ch = frames[idx.to_u64()].clone()
+    if label.is_empty() {
+        ch
+    } else {
+        "${ch} ${label}"
+    }
+}

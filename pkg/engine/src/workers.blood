@@ -1,0 +1,573 @@
+namespace vaelshell.engine
+
+/// Represents a background or queued worker job managed by `std/workers`.
+pub struct WorkerJob {
+    pub id: i64,
+    pub name: str,
+    pub state: str,
+    pub task: Value,
+    pub arg: Option<Value>,
+    pub result: Value,
+    pub error: Value,
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Converts a `WorkerJob` into its VaelShell record representation.
+pub fn worker_job_to_value(job: WorkerJob) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("id", Value.Long(job.id))
+    m.insert("name", Value.Str(job.name.clone()))
+    m.insert("state", Value.Str(job.state.clone()))
+    m.insert("result", job.result.clone())
+    m.insert("error", job.error.clone())
+    m.insert("exit_code", Value.Long(job.exit_code))
+    m.insert("stdout", Value.Str(job.stdout.clone()))
+    m.insert("stderr", Value.Str(job.stderr.clone()))
+    Value.Record(m)
+}
+
+/// Converts a `WorkerJob` into a `queue-work` result record including its 0-based `index`.
+pub fn worker_job_to_queue_value(job: WorkerJob, index: i64) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("index", Value.Long(index))
+    m.insert("id", Value.Long(job.id))
+    m.insert("name", Value.Str(job.name.clone()))
+    m.insert("state", Value.Str(job.state.clone()))
+    m.insert("result", job.result.clone())
+    m.insert("error", job.error.clone())
+    m.insert("exit_code", Value.Long(job.exit_code))
+    m.insert("stdout", Value.Str(job.stdout.clone()))
+    m.insert("stderr", Value.Str(job.stderr.clone()))
+    Value.Record(m)
+}
+
+/// Extracts worker handle IDs from positional values (integers, lists of integers, or job info records).
+priv fn collect_worker_handles(vals: Vec<Value>) -> Vec<i64> fails { VshError } {
+    let ids: Vec<i64> = []
+    for v in vals {
+        match v {
+            .Long(n) => ids.push(n),
+            .List(xs) => {
+                for x in xs {
+                    match x {
+                        .Long(n) => ids.push(n),
+                        .Record(m) => {
+                            if m.lookup("id") is .Some(.Long(n)) {
+                                ids.push(n)
+                            } else {
+                                fail .RuntimeError { code: 1i64, message: "worker handle list elements must be integer job handles", trace: [] }
+                            }
+                        },
+                        _ => fail .RuntimeError { code: 1i64, message: "worker handle list elements must be integer job handles", trace: [] },
+                    }
+                }
+            },
+            .Record(m) => {
+                if m.lookup("id") is .Some(.Long(n)) {
+                    ids.push(n)
+                } else {
+                    fail .RuntimeError { code: 1i64, message: "worker handle must be an integer job handle", trace: [] }
+                }
+            },
+            _ => fail .RuntimeError { code: 1i64, message: "worker handle must be an integer job handle", trace: [] },
+        }
+    }
+    ids
+}
+
+priv fn Evaluator.find_worker_index(ev: Evaluator, id: i64) -> Option<u64> {
+    for i in 0..ev.workers.len() {
+        if ev.workers[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Creates a new isolated child `Evaluator` cloned from the parent session for running a worker job.
+priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
+    Evaluator {
+        scopes: ev.scopes.clone(),
+        funcs: ev.funcs.clone(),
+        mod_priv_funcs: ev.mod_priv_funcs.clone(),
+        imported_std: ev.imported_std.clone(),
+        aliases: ev.aliases.clone(),
+        history_items: [],
+        cd_hooks: [],
+        next_hook_id: 1i64,
+        typedefs: ev.typedefs.clone(),
+        env_vars: ev.env_vars.clone(),
+        globals_map: ev.globals_map.clone(),
+        script_args_val: ev.script_args_val.clone(),
+        host_prompt: ev.host_prompt.clone(),
+        host_name: ev.host_name.clone(),
+        dir_stack: ev.dir_stack.clone(),
+        cwd: ev.cwd.clone(),
+        last_code: 0i64,
+        root_val: ev.root_val.clone(),
+        stdout_buf: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+        runtime_types: ev.runtime_types,
+        posix_fallbacks: ev.posix_fallbacks,
+        ansi_color_override: ev.ansi_color_override.clone(),
+        stream_stdout: false,
+        capture_depth: 0u64,
+        next_worker_id: 1i64,
+        workers: [],
+    }
+}
+
+/// Executes the worker job at `idx` in an isolated child `Evaluator`, capturing result, stdout, stderr, exit_code, and error.
+priv fn Evaluator.execute_worker_at(mut ev: Evaluator, idx: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let job = ev.workers[idx].clone()
+    job.state = "running"
+    ev.workers[idx] = job.clone()
+
+    let actual_task = job.task.clone()
+    let actual_arg = job.arg.clone()
+    if actual_task.clone() is .Record(rm) {
+        if rm.lookup("fn") is .Some(fv) {
+            actual_task = fv
+        } else if rm.lookup("cmd") is .Some(cv) {
+            actual_task = cv
+        } else if rm.lookup("task") is .Some(tv) {
+            actual_task = tv
+        }
+        if actual_arg is .None {
+            if rm.lookup("arg") is .Some(av) {
+                actual_arg = .Some(av)
+            }
+        }
+    }
+
+    let child = ev.spawn_worker_child()
+    let outcome: Result<Value, VshError> = try {
+        let v = match actual_task {
+            .ClosureVal { params, body } => {
+                let call_vals: Vec<Value> = []
+                if actual_arg is .Some(av) {
+                    call_vals.push(av)
+                }
+                child.invoke_closure(params, body, call_vals)?
+            },
+            .FnRef(fname) => {
+                let cargs: Vec<CallArg> = []
+                if actual_arg is .Some(av) {
+                    child.push_scope()
+                    child.define_slot("__worker_arg__", Slot { kind: .Let, type_hint: .None, value: av, assigned: true })
+                    cargs.push(CallArg.Positional(Expr.DollarIdent("__worker_arg__")))
+                    let r = child.eval_fn_call_expr(fname, cargs, .None, false)?
+                    child.pop_scope()
+                    r
+                } else {
+                    child.eval_fn_call_expr(fname, cargs, .None, false)?
+                }
+            },
+            .Str(script_src) => {
+                if actual_arg is .Some(av) {
+                    child.push_scope()
+                    child.define_slot("arg", Slot { kind: .Let, type_hint: .None, value: av, assigned: true })
+                    let stmts = parse_program(script_src)?
+                    let fl = child.exec_block_stmts(stmts, false)?
+                    child.pop_scope()
+                    match fl {
+                        .Normal(val) => val,
+                        .Returning(val) => val,
+                        _ => Value.Void,
+                    }
+                } else {
+                    let stmts = parse_program(script_src)?
+                    let fl = child.exec_block_stmts(stmts, false)?
+                    match fl {
+                        .Normal(val) => val,
+                        .Returning(val) => val,
+                        _ => Value.Void,
+                    }
+                }
+            },
+            other => {
+                fail VshError.RuntimeError {
+                    code: 1i64,
+                    message: "worker task must be a closure, function ref, command string, or record (got ${Value.type_name(other)})",
+                    trace: [],
+                }
+            },
+        }
+        Result.Ok(v)
+    } catch {
+        VshError.ExitSignal { code } => Result.Err(VshError.ExitSignal { code: code }),
+        VshError.LexError { line, col, message } => Result.Err(VshError.LexError { line: line, col: col, message: message }),
+        VshError.ParseError { line, col, message } => Result.Err(VshError.ParseError { line: line, col: col, message: message }),
+        VshError.CheckError { line, col, message } => Result.Err(VshError.CheckError { line: line, col: col, message: message }),
+        VshError.RuntimeError { code, message, trace } => Result.Err(VshError.RuntimeError { code: code, message: message, trace: trace }),
+    }
+
+    let out_s = child.stdout_buf.to_str() catch { std.Malformed { .. } => "" }
+    let err_s = child.stderr_buf.to_str() catch { std.Malformed { .. } => "" }
+    job.stdout = out_s
+    job.stderr = err_s
+
+    match outcome {
+        .Ok(val) => {
+            job.result = val
+            job.error = Value.Null
+            job.exit_code = child.last_code
+            job.state = "completed"
+        },
+        .Err(err) => {
+            match err {
+                .ExitSignal { code } => {
+                    job.result = Value.Void
+                    job.exit_code = code.to_i64()
+                    if code == 0i32 {
+                        job.error = Value.Null
+                        job.state = "completed"
+                    } else {
+                        job.error = Value.ErrorVal { message: "exited with code ${code}", code: code.to_i64(), trace: [] }
+                        job.state = "failed"
+                    }
+                },
+                .LexError { line, col, message } => {
+                    job.result = Value.Null
+                    job.exit_code = 1i64
+                    job.error = Value.ErrorVal { message: "lex error at ${line}:${col}: ${message}", code: 1i64, trace: [] }
+                    job.state = "failed"
+                },
+                .ParseError { line, col, message } => {
+                    job.result = Value.Null
+                    job.exit_code = 1i64
+                    job.error = Value.ErrorVal { message: "parse error at ${line}:${col}: ${message}", code: 1i64, trace: [] }
+                    job.state = "failed"
+                },
+                .CheckError { line, col, message } => {
+                    job.result = Value.Null
+                    job.exit_code = 1i64
+                    job.error = Value.ErrorVal { message: "check error at ${line}:${col}: ${message}", code: 1i64, trace: [] }
+                    job.state = "failed"
+                },
+                .RuntimeError { code, message, trace } => {
+                    let c = if code != 0i64 { code } else { 1i64 }
+                    job.result = Value.Null
+                    job.exit_code = c
+                    job.error = Value.ErrorVal { message: message, code: c, trace: trace }
+                    job.state = "failed"
+                },
+            }
+        },
+    }
+    ev.workers[idx] = job
+}
+
+/// Registers a new worker job and returns its handle ID.
+priv fn Evaluator.worker_add_job(
+    mut ev: Evaluator,
+    task: Value,
+    name_opt: Option<str>,
+    arg_opt: Option<Value>,
+    start_now: bool,
+) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let id = ev.next_worker_id
+    ev.next_worker_id += 1i64
+
+    let rec_name: Option<str> = match task.clone() {
+        .Record(rm) => {
+            if rm.lookup("name") is .Some(nv) {
+                let s = Value.to_text(nv)
+                if !s.is_empty() { .Some(s) } else { .None }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    let job_name = match name_opt {
+        .Some(n) => if !n.is_empty() { n.clone() } else { rec_name ?? "job-${id}" },
+        .None => rec_name ?? "job-${id}",
+    }
+
+    let job = WorkerJob {
+        id: id,
+        name: job_name,
+        state: "pending",
+        task: task.clone(),
+        arg: arg_opt.clone(),
+        result: Value.Null,
+        error: Value.Null,
+        exit_code: 0i64,
+        stdout: "",
+        stderr: "",
+    }
+    ev.workers.push(job)
+    if start_now {
+        if ev.find_worker_index(id) is .Some(idx) {
+            ev.execute_worker_at(idx)
+        }
+    }
+    id
+}
+
+/// Dispatches all 7 `std/workers` builtins for both function-call and command/pipeline invocation forms.
+pub fn Evaluator.eval_workers_builtin(
+    mut ev: Evaluator,
+    name: str,
+    vals: Vec<Value>,
+    piped_in: Option<Value>,
+    name_opt: Option<str>,
+    arg_opt: Option<Value>,
+    start_flag: bool,
+    all_flag: bool,
+    concurrency_opt: Option<i64>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    ev.require_std_mod("workers", name)?
+
+    if name == "add-work" {
+        let task = if !vals.is_empty() {
+            vals[0u64].clone()
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "add-work requires a task (closure, command string, or record)", trace: [] }
+        }
+        let id = ev.worker_add_job(task, name_opt, arg_opt, start_flag)
+        return Value.Long(id)
+    }
+
+    if name == "start-work" {
+        let all_vals: Vec<Value> = []
+        if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
+        for v in vals { all_vals.push(v.clone()) }
+        let started = 0i64
+        if all_flag || all_vals.is_empty() {
+            for i in 0..ev.workers.len() {
+                if ev.workers[i].state == "pending" {
+                    ev.execute_worker_at(i)
+                    started += 1i64
+                }
+            }
+        } else {
+            let ids = collect_worker_handles(all_vals)?
+            for id in ids {
+                if ev.find_worker_index(id) is .Some(idx) {
+                    if ev.workers[idx].state == "pending" {
+                        ev.execute_worker_at(idx)
+                        started += 1i64
+                    }
+                } else {
+                    fail .RuntimeError { code: 1i64, message: "unknown worker handle ${id}", trace: [] }
+                }
+            }
+        }
+        return Value.Long(started)
+    }
+
+    if name == "wait-work" {
+        let all_vals: Vec<Value> = []
+        if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
+        for v in vals { all_vals.push(v.clone()) }
+
+        let is_single = !all_flag && all_vals.len() == 1u64 && match all_vals[0u64] {
+            .List(_) => false,
+            _ => true,
+        }
+
+        let ids: Vec<i64> = if all_flag || all_vals.is_empty() {
+            let out_ids: Vec<i64> = []
+            for j in ev.workers {
+                out_ids.push(j.id)
+            }
+            out_ids
+        } else {
+            collect_worker_handles(all_vals)?
+        }
+
+        let results: Vec<Value> = []
+        for id in ids {
+            if ev.find_worker_index(id) is .Some(idx) {
+                if ev.workers[idx].state == "pending" || ev.workers[idx].state == "running" {
+                    ev.execute_worker_at(idx)
+                }
+                results.push(worker_job_to_value(ev.workers[idx].clone()))
+            } else {
+                fail .RuntimeError { code: 1i64, message: "unknown worker handle ${id}", trace: [] }
+            }
+        }
+        if is_single && !results.is_empty() {
+            return results[0u64].clone()
+        }
+        return Value.List(results)
+    }
+
+    if name == "cancel-work" {
+        let all_vals: Vec<Value> = []
+        if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
+        for v in vals { all_vals.push(v.clone()) }
+        let cancelled = 0i64
+        if all_flag {
+            for i in 0..ev.workers.len() {
+                if ev.workers[i].state == "pending" || ev.workers[i].state == "running" {
+                    let j = ev.workers[i].clone()
+                    j.state = "cancelled"
+                    ev.workers[i] = j
+                    cancelled += 1i64
+                }
+            }
+        } else {
+            let ids = collect_worker_handles(all_vals)?
+            for id in ids {
+                if ev.find_worker_index(id) is .Some(idx) {
+                    if ev.workers[idx].state == "pending" || ev.workers[idx].state == "running" {
+                        let j = ev.workers[idx].clone()
+                        j.state = "cancelled"
+                        ev.workers[idx] = j
+                        cancelled += 1i64
+                    }
+                }
+            }
+        }
+        return Value.Long(cancelled)
+    }
+
+    if name == "remove-work" {
+        let all_vals: Vec<Value> = []
+        if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
+        for v in vals { all_vals.push(v.clone()) }
+        if all_flag {
+            let count = ev.workers.len().to_i64()
+            ev.workers = []
+            return Value.Long(count)
+        }
+        let ids = collect_worker_handles(all_vals)?
+        let kept: Vec<WorkerJob> = []
+        let removed = 0i64
+        for j in ev.workers {
+            let drop_it = false
+            for target_id in ids {
+                if j.id == target_id {
+                    drop_it = true
+                    break
+                }
+            }
+            if drop_it {
+                removed += 1i64
+            } else {
+                kept.push(j.clone())
+            }
+        }
+        ev.workers = kept
+        return Value.Long(removed)
+    }
+
+    if name == "get-work-info" {
+        let all_vals: Vec<Value> = []
+        if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
+        for v in vals { all_vals.push(v.clone()) }
+        if !all_vals.is_empty() {
+            let id = match all_vals[0u64].clone() {
+                .Long(n) => n,
+                .Record(m) => match m.lookup("id") {
+                    .Some(.Long(n)) => n,
+                    _ => fail .RuntimeError { code: 1i64, message: "get-work-info handle must be an integer", trace: [] },
+                },
+                _ => fail .RuntimeError { code: 1i64, message: "get-work-info handle must be an integer", trace: [] },
+            }
+            if ev.find_worker_index(id) is .Some(idx) {
+                return worker_job_to_value(ev.workers[idx].clone())
+            }
+            return Value.Null
+        }
+        let list: Vec<Value> = []
+        for j in ev.workers {
+            list.push(worker_job_to_value(j.clone()))
+        }
+        return Value.List(list)
+    }
+
+    if name == "queue-work" {
+        let items_val: Value = if piped_in is .Some(pv) {
+            pv.clone()
+        } else if !vals.is_empty() {
+            vals[0u64].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "queue-work requires an items list", trace: [] }
+        }
+        let worker_fn_opt: Option<Value> = if piped_in is .Some(_) {
+            if !vals.is_empty() { .Some(vals[0u64].clone()) } else { .None }
+        } else {
+            if vals.len() >= 2u64 { .Some(vals[1u64].clone()) } else { .None }
+        }
+
+        let items = match items_val {
+            .List(xs) => xs,
+            _ => fail .RuntimeError { code: 1i64, message: "queue-work first argument must be a list", trace: [] },
+        }
+
+        let conc = concurrency_opt ?? 10i64
+        if conc < 1i64 { conc = 1i64 }
+        let max_active = conc.to_u64()
+
+        let total = items.len()
+        let results: Vec<Value> = []
+        for _ in 0..total {
+            results.push(Value.Null)
+        }
+
+        let active: Vec<(u64, i64)> = []
+        let next_idx = 0u64
+
+        // Seed up to `concurrency` active jobs from the front of `items`
+        while next_idx < total && active.len() < max_active {
+            let item = items[next_idx].clone()
+            let (task_v, item_arg): (Value, Option<Value>) = match worker_fn_opt.clone() {
+                .Some(wfn) => (wfn, .Some(item)),
+                .None => (item, .None),
+            }
+            let jid = ev.worker_add_job(task_v, .Some("queue-${next_idx}"), item_arg, false)
+            active.push((next_idx, jid))
+            next_idx += 1u64
+        }
+
+        // Drain active slots, immediately backfilling from `items` as each slot completes
+        while !active.is_empty() {
+            let slot = active[0u64]
+            let rest: Vec<(u64, i64)> = []
+            for ai in 1..active.len() {
+                rest.push(active[ai])
+            }
+            active = rest
+
+            let item_idx = slot.0
+            let jid = slot.1
+            if ev.find_worker_index(jid) is .Some(widx) {
+                if ev.workers[widx].state == "pending" || ev.workers[widx].state == "running" {
+                    ev.execute_worker_at(widx)
+                }
+                results[item_idx] = worker_job_to_queue_value(ev.workers[widx].clone(), item_idx.to_i64())
+                // Retire completed job from the active worker table
+                let kept: Vec<WorkerJob> = []
+                for j in ev.workers {
+                    if j.id != jid {
+                        kept.push(j.clone())
+                    }
+                }
+                ev.workers = kept
+            }
+
+            if next_idx < total {
+                let item = items[next_idx].clone()
+                let (task_v, item_arg): (Value, Option<Value>) = match worker_fn_opt.clone() {
+                    .Some(wfn) => (wfn, .Some(item)),
+                    .None => (item, .None),
+                }
+                let new_jid = ev.worker_add_job(task_v, .Some("queue-${next_idx}"), item_arg, false)
+                active.push((next_idx, new_jid))
+                next_idx += 1u64
+            }
+        }
+
+        return Value.List(results)
+    }
+
+    fail .RuntimeError { code: 1i64, message: "unknown std/workers builtin '${name}'", trace: [] }
+}

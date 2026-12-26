@@ -2,7 +2,9 @@ namespace vaelshell.repl
 
 /// Runs an interactive VaelShell REPL session reading lines from `std.sys.Stdio`.
 pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let ev = vaelshell.engine.Evaluator.new(opts)
+    let repl_opts = opts.clone()
+    repl_opts.stream_stdout = true
+    let ev = vaelshell.engine.Evaluator.new(repl_opts)
     let exit_code = 0u8
     let running = true
 
@@ -52,7 +54,9 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
             if !running { break }
             if eval_res is .Some(out) {
                 if !out.stdout.is_empty() {
-                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))? } catch { std.sys.IoError { .. } => () }
+                    if !repl_opts.stream_stdout {
+                        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))? } catch { std.sys.IoError { .. } => () }
+                    }
                 } else {
                     match out.value {
                         .Void => (),

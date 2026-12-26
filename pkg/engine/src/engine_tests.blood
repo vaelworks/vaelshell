@@ -902,3 +902,118 @@ test "path-based command execution and cross-platform shebang with optional UTF-
         assert out2.stdout == "bom:bom-arg:/work/scripts/bom-hello\n"
     }
 }
+
+test "std/workers lifecycle, stdout/stderr capture, and bounded queue-work" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Without `import std/workers`, add-work fails cleanly
+        let ungated = eval_source("res := try { add-work({ |_| 1 }) }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert ungated.stdout == "true\n"
+
+        let out = eval_source(r#"
+import std/workers
+
+// 1. Add jobs (closure + script string with stdout & stderr + cancellable job)
+let h1 = add-work { |x| println "worker-out-$x"; $x * 2 } --name "doubler" --arg 21
+let h2 = add-work 'println "before-err"; eprintln "worker-stderr-line"' --name "err-job"
+let h3 = add-work { |_| "never-run" } --name "cancel-me"
+
+// Before starting, h1 is pending
+let pre1 = get-work-info($h1)
+
+// Start h1 explicitly and inspect via wait-work (single handle -> record) and get-work-info
+let started1 = start-work($h1)
+let w1 = wait-work($h1)
+let g1 = get-work-info($h1)
+
+// Wait on h2 (auto-starts pending job) and inspect stdout + stderr via wait-work and get-work-info
+let w2 = wait-work($h2)
+let g2 = get-work-info($h2)
+
+// Multi-handle wait-work returns a list of records in requested order
+let multi = wait-work($h1, $h2)
+let multi_len = length($multi)
+
+// Cancel h3 while still pending
+let cancelled = cancel-work($h3)
+let g3 = get-work-info($h3)
+
+// Remove h3 and verify get-work-info returns null
+let removed = remove-work($h3)
+let g3_after = get-work-info($h3)
+
+// Bounded queue-work over 15 items with default concurrency (10)
+let items = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+let q_default = queue-work $items { |n| println "item-$n"; $n * 10 }
+let q_default_len = length($q_default)
+var q_default_ok = true
+for i in 0..15 {
+    let r = $q_default[$i]
+    let expected = ($i + 1) * 10
+    if ($r.index != $i || $r.result != $expected || $r.state != "completed") {
+        q_default_ok = false
+    }
+}
+
+// Bounded queue-work over 15 items with custom --concurrency 3
+let q_c3 = queue-work $items { |n| println "c3-$n"; $n + 100 } --concurrency 3
+let q_c3_len = length($q_c3)
+var q_c3_ok = true
+for i in 0..15 {
+    let r = $q_c3[$i]
+    let expected = ($i + 1) + 100
+    if ($r.index != $i || $r.result != $expected || $r.state != "completed") {
+        q_c3_ok = false
+    }
+}
+
+let has_missing_err_w2 = $w2.stderr == "worker-stderr-line\n"
+let has_missing_err_g2 = $g2.stderr == "worker-stderr-line\n"
+let w1_out_ok = $w1.stdout == "worker-out-21\n"
+let g1_out_ok = $g1.stdout == "worker-out-21\n"
+let w2_out_ok = $w2.stdout == "before-err\n"
+let g2_out_ok = $g2.stdout == "before-err\n"
+let qd0_out_ok = $q_default[0].stdout == "item-1\n"
+let qc14_out_ok = $q_c3[14].stdout == "c3-15\n"
+
+println "$pre1.state|$pre1.name|$started1|$w1.state|$w1.result|$w1_out_ok|$w1.stderr|$g1_out_ok|$g1.stderr|$w2_out_ok|$has_missing_err_w2|$g2_out_ok|$has_missing_err_g2|$multi_len|$cancelled|$g3.state|$removed|$(is-null $g3_after)|$q_default_len|$q_default_ok|$q_c3_len|$q_c3_ok|$qd0_out_ok|$qc14_out_ok"
+"#, test_opts())?
+        assert out.stdout == "pending|doubler|1|completed|42|true||true||true|true|true|true|2|1|cancelled|1|true|15|true|15|true|true|true\n"
+    }
+}
+
+test "std/progress status-line, progress-bar, spinner, and carriage-return output" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Without `import std/progress` or `import std/ansi`, progress-bar fails cleanly
+        let ungated = eval_source("res := try { progress-bar(1, 10) }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert ungated.stdout == "true\n"
+
+        let out = eval_source(r#"
+import std/progress
+import std/ansi
+
+// Disable ANSI so status-line emits plain \r without ESC[2K for deterministic checking
+let m_off = set-color-mode("off")
+
+let f0 = spinner-frame(0, style: "line", label: "spin")
+let f1 = spinner-frame 1 --style "dots" --label "load"
+let sl = status-line("Working...")
+let p1 = progress-bar 5 10 --width 10 --label "half"
+let p2 = progress-bar(10, 10, width: 10, label: "done")
+let su = spinner-update 2 --style "line" --label "tick"
+let sd_ok = spinner-done("Finished")
+let sd_fail = spinner-done "Failed" --fail
+print "\rraw-cr"
+
+println "|CHECK:$f0|$f1|$sl|$p1|$p2|$su|$sd_ok|$sd_fail"
+"#, test_opts())?
+
+        assert out.stdout.contains("\rWorking...")
+        assert out.stdout.contains("\r[#####-----] 50% (5/10) half")
+        assert out.stdout.contains("\r[##########] 100% (10/10) done\n")
+        assert out.stdout.contains("\r- tick")
+        assert out.stdout.contains("\r✓ Finished\n")
+        assert out.stdout.contains("\r✗ Failed\n")
+        assert out.stdout.contains("\rraw-cr")
+        assert out.stdout.contains("|CHECK:| spin|⠙ load|Working...|[#####-----] 50% (5/10) half|[##########] 100% (10/10) done|- tick|✓ Finished|✗ Failed\n")
+    }
+}
