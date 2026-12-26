@@ -721,6 +721,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     || mod_name == "log"
                     || mod_name == "datetime"
                     || mod_name == "paths"
+                    || mod_name == "winreg"
                     || mod_name == "util"
                     || mod_name == "help"
                 if known_std {
@@ -2033,6 +2034,27 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return ev.eval_paths_op(name, vals, prepend_flag)?
     }
+    if name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
+        ev.require_std_mod("winreg", name)?
+        let reg_name_opt: Option<str> = .None
+        let reg_type_opt: Option<str> = .None
+        let reg_value_opt: Option<Value> = .None
+        let vals: Vec<Value> = []
+        if piped_in is .Some(pv) { vals.push(pv.clone()) }
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "name" || k == "n" { reg_name_opt = .Some(Value.to_text(v)) }
+                    else if k == "type" || k == "t" { reg_type_opt = .Some(Value.to_text(v)) }
+                    else if k == "value" || k == "v" { reg_value_opt = .Some(v) }
+                    else { vals.push(v) }
+                },
+            }
+        }
+        return eval_winreg_op(name, vals, reg_name_opt, reg_type_opt, reg_value_opt)?
+    }
     if name == "ok" {
         let v = if !args.is_empty() {
             match args[0].clone() {
@@ -2111,6 +2133,9 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             }
         } else { "" }
         return Value.Bool(check_is_dir(ev.cwd, p))
+    }
+    if name == "is-elevated" {
+        return Value.Bool(ev.check_is_elevated())
     }
     if name == "is-empty" {
         let v = if !args.is_empty() {
@@ -3240,6 +3265,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "unprotect"
         || name == "is-file"
         || name == "is-dir"
+        || name == "is-elevated"
         || name == "is-empty"
         || name == "is-null"
         || name == "is-undefined"
@@ -3295,6 +3321,13 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "append"
         || name == "prepend"
         || name == "format-table"
+        || name == "reg-get"
+        || name == "reg-set"
+        || name == "reg-delete"
+        || name == "reg-exists"
+        || name == "reg-list"
+        || name == "reg-keys"
+        || name == "reg-values"
     if !is_pipe_builtin {
         return .None
     }
@@ -3316,6 +3349,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let sv_pre: Option<str> = .None
     let sv_build: Option<str> = .None
     let sv_prefix: Option<str> = .None
+    let reg_name_opt: Option<str> = .None
+    let reg_type_opt: Option<str> = .None
+    let reg_value_opt: Option<Value> = .None
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -3448,9 +3484,35 @@ priv fn Evaluator.try_value_pipeline_builtin(
                     } else { Value.Long(0i64) }
                     match iv { .Long(n) => { index_opt = .Some(n) }, _ => () }
                 }
+                if oname == "name" || oname == "type" || oname == "value" {
+                    let rv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    if oname == "name" { reg_name_opt = .Some(Value.to_text(rv)) }
+                    else if oname == "type" { reg_type_opt = .Some(Value.to_text(rv)) }
+                    else { reg_value_opt = .Some(rv) }
+                }
             },
-            .ShortFlag { flag, .. } => {
+            .ShortFlag { flag, value } => {
                 if flag == "i" { insensitive = true }
+                if flag == "n" || flag == "t" || flag == "v" {
+                    let rv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    if flag == "n" { reg_name_opt = .Some(Value.to_text(rv)) }
+                    else if flag == "t" { reg_type_opt = .Some(Value.to_text(rv)) }
+                    else { reg_value_opt = .Some(rv) }
+                }
             },
             .Positional(e) => {
                 let vn: Option<str> = match e.clone() {
@@ -3471,6 +3533,14 @@ priv fn Evaluator.try_value_pipeline_builtin(
         if piped_in is .Some(pv) { all_v.push(pv.clone()) }
         for v in vals { all_v.push(v.clone()) }
         return .Some(ev.eval_paths_op(name, all_v, prepend_path_flag)?)
+    }
+
+    if name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
+        ev.require_std_mod("winreg", name)?
+        let all_v: Vec<Value> = []
+        if piped_in is .Some(pv) { all_v.push(pv.clone()) }
+        for v in vals { all_v.push(v.clone()) }
+        return .Some(eval_winreg_op(name, all_v, reg_name_opt, reg_type_opt, reg_value_opt)?)
     }
 
     if is_ansi_named_style(name) {
@@ -3741,6 +3811,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         let p = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
         let ok = check_is_dir(ev.cwd, p)
         ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "is-elevated" {
+        let ok = ev.check_is_elevated()
+        ev.set_last_code(if ok { 0i64 } else { 1i64 })
         return .Some(Value.Bool(ok))
     }
 
@@ -4601,4 +4677,48 @@ priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, pr
     }
 
     Value.Undefined
+}
+
+priv fn run_elevated_probe(program: str, cmd_args: Vec<str>) -> Option<neotales.exec.Output> needs { std.sys.Process } {
+    let cmd = neotales.exec.Command.new(program).args(cmd_args)
+    try {
+        Option.Some(cmd.output()?)
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => Option.None,
+        neotales.exec.ExecError.SpawnFailed { .. } => Option.None,
+        neotales.exec.ExecError.NonZeroExit { .. } => Option.None,
+        neotales.exec.ExecError.Timeout { .. } => Option.None,
+        neotales.exec.ExecError.IoError { .. } => Option.None,
+        neotales.exec.ExecError.InvalidCommand { .. } => Option.None,
+        neotales.exec.ExecError.EmptyPipeline => Option.None,
+        neotales.exec.ExecError.Utf8Error { .. } => Option.None,
+    }
+}
+
+priv fn Evaluator.check_is_elevated(ev: Evaluator) -> bool needs { std.sys.Process } {
+    let plat = neotales.os.env.Platform.host()
+    if plat == .Windows {
+        if run_elevated_probe("net", ["session"]) is .Some(out) {
+            return out.code.to_i64() == 0i64
+        }
+        if run_elevated_probe("fltmc", []) is .Some(out) {
+            return out.code.to_i64() == 0i64
+        }
+        return false
+    }
+    if run_elevated_probe("id", ["-u"]) is .Some(out) {
+        if out.code.to_i64() == 0i64 {
+            let uid_str = out.text().trim()
+            if !uid_str.is_empty() {
+                return uid_str == "0"
+            }
+        }
+    }
+    if ev.env_vars.lookup("EUID") is .Some(euid) {
+        return euid.trim() == "0"
+    }
+    if ev.env_vars.lookup("UID") is .Some(uid) {
+        return uid.trim() == "0"
+    }
+    false
 }

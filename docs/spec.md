@@ -345,7 +345,7 @@ let ok = $count > 0 ? true : false
 - **Compound & index assignment:** `$list += val`, `$list += ["one", "two"]`, `$list -= val`, `$str += "more"`, `$list[0] = "value"`, `$map["key"] = "value"`.
 - **Builtins (function, method, and pipeline forms):**
   - Collections & strings: `length`, `first [N]`, `append`, `prepend` (`--index N`), `slice($list, offset [, length])`, `format-table` (`--columns { "Header": "field" }` or `["field1", "field2"]`), `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
-  - Predicates: `is-file`, `is-dir`, `is-empty`, `is-null`, `is-undefined`.
+  - Predicates: `is-file`, `is-dir`, `is-elevated` (checks admin/root elevation across Linux, macOS, and Windows), `is-empty`, `is-null`, `is-undefined`.
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Secrets: `secret(...)`, `unprotect($secret)`.
   - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
@@ -395,6 +395,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
 - **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
 - **`std/paths`:** Path & `PATH` utilities (`add-path` with optional `--prepend`, `remove-path`, `has-path`, `resolve-path`, `is-absolute-path`, `join-path`, `pop-path`)
+- **`std/winreg`:** Windows Registry utilities (Windows-only; `reg-get`, `reg-set` with optional `--name`/`-n`, `--value`/`-v`, `--type`/`-t`, `reg-delete`, `reg-exists`, `reg-list`, `reg-keys`, `reg-values`)
 
 ```vsh
 import std/json

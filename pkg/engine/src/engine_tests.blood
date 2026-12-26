@@ -692,3 +692,124 @@ println "$SCRIPT_DIR|$SCRIPT_FILE|$mod_dir|$mod_file|$h1|$starts_first|$h2|$res_
         assert out.stdout == "/work/scripts|/work/scripts/main.vsh|/mods/phelper|/mods/phelper/mod.vsh|true|true|false|/work/scripts/main.vsh|true|false|/work/scripts/sub/data.json|/work/scripts/sub\n"
     }
 }
+
+test "global is-elevated builtin across call, command, and builtin: forms" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let root_out = eval_source(r#"
+export EUID := "0"
+let a = is-elevated()
+let b = is-elevated
+let code_root = $LAST_EXIT_CODE
+let c = builtin:is-elevated
+println "$a|$b|$c|$code_root"
+"#, test_opts())?
+        assert root_out.stdout == "true|true|true|0\n"
+
+        let user_out = eval_source(r#"
+export EUID := "1000"
+let a = is-elevated()
+let b = is-elevated
+let code_user = $LAST_EXIT_CODE
+let c = builtin:is-elevated
+println "$a|$b|$c|$code_user"
+"#, test_opts())?
+        assert user_out.stdout == "false|false|false|1\n"
+    }
+}
+
+test "std/winreg gating, platform guard, and reg query parser" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Without `import std/winreg`, reg-exists fails with gating error
+        let ungated = eval_source("res := try { reg-exists \"HKCU\\\\Software\" }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert ungated.stdout == "true\n"
+
+        // With `import std/winreg`, non-Windows platform fails cleanly with platform error
+        if neotales.os.env.Platform.host() != .Windows {
+            let plat_err = eval_source(r#"
+import std/winreg
+try {
+  reg-exists "HKCU\Software"
+} catch (err) {
+  println "$err.message"
+}
+"#, test_opts())?
+            assert plat_err.stdout.contains("only supported on Windows")
+        }
+
+        // Direct unit tests for parse_reg_value_data
+        let v_sz = parse_reg_value_data("REG_SZ", "hello world")
+        assert Value.to_text(v_sz) == "hello world"
+
+        let v_dw = parse_reg_value_data("REG_DWORD", "0x2a")
+        let dw_ok = match v_dw { .Long(n) => n == 42i64, _ => false }
+        assert dw_ok
+
+        let v_msz = parse_reg_value_data("REG_MULTI_SZ", "alpha\\0beta\\0")
+        let msz_ok = match v_msz {
+            .List(xs) => xs.len() == 2u64 && Value.to_text(xs[0u64].clone()) == "alpha" && Value.to_text(xs[1u64].clone()) == "beta",
+            _ => false,
+        }
+        assert msz_ok
+
+        // Direct unit tests for parse_reg_query_output
+        let sample = std.text.join([
+            "HKEY_CURRENT_USER\\Software\\VaelTest",
+            "    (Default)    REG_SZ    default-val",
+            "    Count    REG_DWORD    0x2a",
+            "    Empty    REG_SZ    ",
+            "    Tags    REG_MULTI_SZ    one\\0two\\0",
+            "",
+            "HKEY_CURRENT_USER\\Software\\VaelTest\\SubA",
+            "HKEY_CURRENT_USER\\Software\\VaelTest\\SubB",
+        ], "\r\n")
+        let parsed = parse_reg_query_output(sample)
+        let parsed_ok = match parsed {
+            .Record(rm) => {
+                let keys_ok = match rm.lookup("keys") {
+                    .Some(.List(ks)) => ks.len() == 2u64
+                        && Value.to_text(ks[0u64].clone()) == "HKEY_CURRENT_USER\\Software\\VaelTest\\SubA"
+                        && Value.to_text(ks[1u64].clone()) == "HKEY_CURRENT_USER\\Software\\VaelTest\\SubB",
+                    _ => false,
+                }
+                let vals_ok = match rm.lookup("values") {
+                    .Some(.List(vs)) => {
+                        if vs.len() != 4u64 {
+                            false
+                        } else {
+                            let e0 = match vs[0u64].clone() {
+                                .Record(m) => Value.to_text(m.lookup("name") ?? Value.Null) == "(Default)"
+                                    && Value.to_text(m.lookup("value") ?? Value.Null) == "default-val",
+                                _ => false,
+                            }
+                            let e1 = match vs[1u64].clone() {
+                                .Record(m) => {
+                                    let is_count = Value.to_text(m.lookup("name") ?? Value.Null) == "Count"
+                                    let is_42 = match m.lookup("value") { .Some(.Long(n)) => n == 42i64, _ => false }
+                                    is_count && is_42
+                                },
+                                _ => false,
+                            }
+                            let e2 = match vs[2u64].clone() {
+                                .Record(m) => Value.to_text(m.lookup("name") ?? Value.Null) == "Empty"
+                                    && Value.to_text(m.lookup("value") ?? Value.Null) == "",
+                                _ => false,
+                            }
+                            let e3 = match vs[3u64].clone() {
+                                .Record(m) => match m.lookup("value") {
+                                    .Some(.List(xs)) => xs.len() == 2u64 && Value.to_text(xs[0u64].clone()) == "one" && Value.to_text(xs[1u64].clone()) == "two",
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                            e0 && e1 && e2 && e3
+                        }
+                    },
+                    _ => false,
+                }
+                keys_ok && vals_ok
+            },
+            _ => false,
+        }
+        assert parsed_ok
+    }
+}

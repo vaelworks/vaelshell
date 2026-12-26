@@ -1,0 +1,334 @@
+namespace vaelshell.engine
+
+priv fn strip_cr(line: str) -> str {
+    if !line.is_empty() && line.byte(line.len() - 1u64) == 13u8 {
+        return line[0u64..(line.len() - 1u64)].clone()
+    }
+    line.clone()
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn split_on_nul_byte(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn parse_hex_i64(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let acc = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_i64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_i64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_i64()
+        } else {
+            return .None
+        }
+        acc = acc * 16i64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses a raw Windows registry value string according to its registry type
+/// (`REG_DWORD`, `REG_QWORD`, `REG_MULTI_SZ`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_BINARY`, etc.).
+pub fn parse_reg_value_data(reg_type: str, raw: str) -> Value {
+    if reg_type == "REG_DWORD" || reg_type == "REG_QWORD" {
+        let t = raw.trim()
+        if t.starts_with("0x") || t.starts_with("0X") {
+            let hex_part = t[2u64..t.len()].clone()
+            if parse_hex_i64(hex_part) is .Some(n) {
+                return Value.Long(n)
+            }
+            return Value.Str(raw.clone())
+        }
+        let parsed: Option<i64> = try {
+            Option.Some(std.num.parse_i64(t)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(n) {
+            return Value.Long(n)
+        }
+        return Value.Str(raw.clone())
+    }
+
+    if reg_type == "REG_MULTI_SZ" {
+        let parts: Vec<str> = if raw.contains("\\0") {
+            raw.split("\\0")
+        } else if has_nul_byte(raw) {
+            split_on_nul_byte(raw)
+        } else if !raw.is_empty() {
+            [raw.clone()]
+        } else {
+            []
+        }
+        let end = parts.len()
+        while end > 0u64 && parts[end - 1u64].is_empty() {
+            end -= 1u64
+        }
+        let items: Vec<Value> = []
+        for i in 0..end {
+            items.push(Value.Str(parts[i].clone()))
+        }
+        return Value.List(items)
+    }
+
+    Value.Str(raw.clone())
+}
+
+/// Parses `reg query` stdout into a VaelShell record `{ keys: list[string], values: list[record] }`.
+pub fn parse_reg_query_output(stdout: str) -> Value {
+    let keys: Vec<Value> = []
+    let values: Vec<Value> = []
+    let seen_root = false
+
+    for raw_ln in stdout.lines() {
+        let ln = strip_cr(raw_ln)
+        let trimmed = ln.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if ln.starts_with("HKEY_") {
+            if !seen_root {
+                seen_root = true
+            } else {
+                keys.push(Value.Str(trimmed))
+            }
+            continue
+        }
+        if ln.starts_with("    ") {
+            let rest = ln[4u64..ln.len()].clone()
+            let parts = rest.split("    ")
+            if parts.len() >= 2u64 {
+                let vname = parts[0u64].trim()
+                let vtype = parts[1u64].trim()
+                if !vtype.is_empty() {
+                    let raw_data = if parts.len() >= 3u64 {
+                        let tail: Vec<str> = []
+                        for pi in 2..parts.len() {
+                            tail.push(parts[pi].clone())
+                        }
+                        std.text.join(tail, "    ")
+                    } else {
+                        ""
+                    }
+                    let rec: Map<str, Value> = Map.new()
+                    rec.insert("name", Value.Str(vname))
+                    rec.insert("type", Value.Str(vtype.clone()))
+                    rec.insert("value", parse_reg_value_data(vtype, raw_data))
+                    values.push(Value.Record(rec))
+                }
+            }
+        }
+    }
+
+    let out: Map<str, Value> = Map.new()
+    out.insert("keys", Value.List(keys))
+    out.insert("values", Value.List(values))
+    Value.Record(out)
+}
+
+priv fn run_reg_cmd(op: str, reg_args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process } fails { VshError } {
+    let cmd = neotales.exec.Command.new("reg").args(reg_args)
+    try {
+        cmd.output()?
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => fail .RuntimeError { code: 127i64, message: "std/winreg: ${op}: 'reg' command not found", trace: [] },
+        neotales.exec.ExecError.SpawnFailed { message, .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${message}", trace: [] },
+        neotales.exec.ExecError.NonZeroExit { code, .. } => fail .RuntimeError { code: code.to_i64(), message: "std/winreg: ${op} failed", trace: [] },
+        neotales.exec.ExecError.Timeout { .. } => fail .RuntimeError { code: 124i64, message: "std/winreg: ${op}: timed out", trace: [] },
+        neotales.exec.ExecError.IoError { message, .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${message}", trace: [] },
+        neotales.exec.ExecError.InvalidCommand { reason, .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${reason}", trace: [] },
+        neotales.exec.ExecError.EmptyPipeline => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: empty pipeline", trace: [] },
+        neotales.exec.ExecError.Utf8Error { .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: invalid UTF-8 output", trace: [] },
+    }
+}
+
+/// Evaluates a `std/winreg` builtin operation (`reg-get`, `reg-set`, `reg-delete`,
+/// `reg-exists`, `reg-list`, `reg-keys`, `reg-values`) via Windows `reg.exe`.
+pub fn eval_winreg_op(
+    op: str,
+    vals: Vec<Value>,
+    name_opt: Option<str>,
+    type_opt: Option<str>,
+    value_opt: Option<Value>,
+) -> Value needs { std.sys.Process } fails { VshError } {
+    if neotales.os.env.Platform.host() != .Windows {
+        fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} is only supported on Windows", trace: [] }
+    }
+
+    if vals.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} requires a registry key path", trace: [] }
+    }
+    let key = Value.to_text(vals[0u64].clone())
+
+    if op == "reg-get" {
+        let vname = if name_opt is .Some(n) {
+            n.clone()
+        } else if vals.len() >= 2u64 {
+            Value.to_text(vals[1u64].clone())
+        } else {
+            ""
+        }
+        let args: Vec<str> = ["query", key]
+        if vname.is_empty() {
+            args.push("/ve")
+        } else {
+            args.push("/v")
+            args.push(vname)
+        }
+        let out = run_reg_cmd(op, args)?
+        if out.code.to_i64() != 0i64 {
+            return Value.Null
+        }
+        let parsed = parse_reg_query_output(out.text())
+        if parsed is .Record(rm) {
+            if rm.lookup("values") is .Some(.List(items)) {
+                if !items.is_empty() {
+                    if items[0u64].clone() is .Record(entry) {
+                        return entry.lookup("value") ?? Value.Null
+                    }
+                }
+            }
+        }
+        return Value.Null
+    }
+
+    if op == "reg-set" {
+        let vname = ""
+        let val_v_opt: Option<Value> = value_opt.clone()
+        if name_opt is .Some(n) {
+            vname = n.clone()
+            if val_v_opt.is_none() && vals.len() >= 2u64 {
+                val_v_opt = .Some(vals[1u64].clone())
+            }
+        } else {
+            if vals.len() >= 2u64 {
+                vname = Value.to_text(vals[1u64].clone())
+            }
+            if val_v_opt.is_none() && vals.len() >= 3u64 {
+                val_v_opt = .Some(vals[2u64].clone())
+            }
+        }
+        let val_v = match val_v_opt {
+            .Some(v) => v,
+            .None => fail .RuntimeError { code: 1i64, message: "std/winreg: reg-set requires a value", trace: [] },
+        }
+        let reg_type = if type_opt is .Some(t) && !t.is_empty() {
+            t.clone()
+        } else {
+            match val_v {
+                .Long(_) => "REG_DWORD",
+                .List(_) => "REG_MULTI_SZ",
+                _ => "REG_SZ",
+            }
+        }
+        let data_str = match val_v {
+            .List(xs) => {
+                let parts: Vec<str> = []
+                for x in xs { parts.push(Value.to_text(x.clone())) }
+                std.text.join(parts, "\\0")
+            },
+            other => Value.to_text(other),
+        }
+        let args: Vec<str> = ["add", key]
+        if vname.is_empty() {
+            args.push("/ve")
+        } else {
+            args.push("/v")
+            args.push(vname)
+        }
+        args.push("/t")
+        args.push(reg_type)
+        args.push("/d")
+        args.push(data_str)
+        args.push("/f")
+        let out = run_reg_cmd(op, args)?
+        if out.code.to_i64() != 0i64 {
+            let err_msg = out.error_text().trim()
+            let msg = if err_msg.is_empty() { "std/winreg: reg-set failed" } else { "std/winreg: reg-set: ${err_msg}" }
+            fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
+        }
+        return Value.Void
+    }
+
+    if op == "reg-delete" {
+        let vname = if name_opt is .Some(n) {
+            n.clone()
+        } else if vals.len() >= 2u64 {
+            Value.to_text(vals[1u64].clone())
+        } else {
+            ""
+        }
+        let args: Vec<str> = ["delete", key]
+        if !vname.is_empty() {
+            args.push("/v")
+            args.push(vname)
+        }
+        args.push("/f")
+        let out = run_reg_cmd(op, args)?
+        if out.code.to_i64() != 0i64 {
+            let err_msg = out.error_text().trim()
+            let msg = if err_msg.is_empty() { "std/winreg: reg-delete failed" } else { "std/winreg: reg-delete: ${err_msg}" }
+            fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
+        }
+        return Value.Void
+    }
+
+    if op == "reg-exists" {
+        let vname = if name_opt is .Some(n) {
+            n.clone()
+        } else if vals.len() >= 2u64 {
+            Value.to_text(vals[1u64].clone())
+        } else {
+            ""
+        }
+        let args: Vec<str> = ["query", key]
+        if !vname.is_empty() {
+            args.push("/v")
+            args.push(vname)
+        }
+        let out = run_reg_cmd(op, args)?
+        return Value.Bool(out.code.to_i64() == 0i64)
+    }
+
+    if op == "reg-list" || op == "reg-keys" || op == "reg-values" {
+        let out = run_reg_cmd(op, ["query", key])?
+        if out.code.to_i64() != 0i64 {
+            let err_msg = out.error_text().trim()
+            let msg = if err_msg.is_empty() { "std/winreg: ${op} failed" } else { "std/winreg: ${op}: ${err_msg}" }
+            fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
+        }
+        let parsed = parse_reg_query_output(out.text())
+        if op == "reg-list" {
+            return parsed
+        }
+        if parsed is .Record(rm) {
+            if op == "reg-keys" {
+                return rm.lookup("keys") ?? Value.List([])
+            }
+            return rm.lookup("values") ?? Value.List([])
+        }
+        return Value.List([])
+    }
+
+    Value.Undefined
+}
