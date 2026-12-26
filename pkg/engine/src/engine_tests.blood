@@ -813,3 +813,92 @@ try {
         assert parsed_ok
     }
 }
+
+test "std/ansi color capability detection and set-color-mode" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Without `import std/ansi`, color-mode fails cleanly
+        let ungated = eval_source("res := try { color-mode() }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert ungated.stdout == "true\n"
+
+        let out = eval_source(r#"
+import std/ansi
+
+// Reset relevant env vars to test each detection path cleanly
+unset FORCE_COLOR
+unset CLICOLOR_FORCE
+unset NO_COLOR
+unset CLICOLOR
+unset COLORTERM
+unset WT_SESSION
+unset TERM_PROGRAM
+unset TERM
+unset GITHUB_ACTIONS
+unset CI
+
+// TERM=dumb -> none
+export TERM := "dumb"
+let m_dumb = color-mode()
+let e_dumb = is-color-enabled()
+
+// TERM=vt100 -> 8
+export TERM := "vt100"
+let m_vt100 = color-mode()
+
+// TERM=xterm-256color -> 256
+export TERM := "xterm-256color"
+let m_256 = color-mode()
+let s_256 = color-support()
+
+// COLORTERM=truecolor -> truecolor
+export COLORTERM := "truecolor"
+let m_tc = color-mode()
+let s_tc = color-support()
+
+// NO_COLOR disables color even with COLORTERM=truecolor
+export NO_COLOR := "1"
+let m_nocolor = color-mode()
+
+// FORCE_COLOR=2 overrides NO_COLOR -> 256
+export FORCE_COLOR := "2"
+let m_force2 = color-mode()
+
+// set-color-mode overrides and auto restores env detection
+let ov_off = set-color-mode("off")
+let after_off = is-color-enabled()
+let ov_tc = set-color-mode("truecolor")
+let ov_auto = set-color-mode("auto")
+let bad_mode = try { set-color-mode("not-a-mode") }
+
+println "$m_dumb|$e_dumb|$m_vt100|$m_256|$s_256.enabled,$s_256.mode,$s_256.level,$s_256.has8,$s_256.has16,$s_256.has256,$s_256.truecolor|$m_tc|$s_tc.level,$s_tc.truecolor|$m_nocolor|$m_force2|$ov_off|$after_off|$ov_tc|$ov_auto|$(bad_mode.is_err())"
+"#, test_opts())?
+        assert out.stdout == "none|false|8|256|true,256,2,true,true,true,false|truecolor|3,true|none|256|none|false|truecolor|256|true\n"
+    }
+}
+
+test "path-based command execution and cross-platform shebang with optional UTF-8 BOM" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/scripts")?
+        std.sys.write_text("/work/scripts/hello", "#!/usr/bin/env vsh\nprintln \"hi:$$($$args[0]):$$SCRIPT_FILE\"\n")?
+
+        let bom_buf = std.bytes.Bytes.new()
+        bom_buf.push_byte(239u8)
+        bom_buf.push_byte(187u8)
+        bom_buf.push_byte(191u8)
+        bom_buf.push_str("#!/usr/bin/env vsh\nprintln \"bom:$$($$args[0]):$$SCRIPT_FILE\"\n")
+        std.sys.write_text("/work/scripts/bom-hello", bom_buf.to_str()?)?
+
+        let opts = RunOptions {
+            runtime_types: true,
+            posix_fallbacks: true,
+            cwd: "/work",
+            script_file: "",
+            script_args: [],
+        }
+
+        let out1 = eval_source("./scripts/hello my-arg\n", opts.clone())?
+        assert out1.stdout == "hi:my-arg:/work/scripts/hello\n"
+
+        let out2 = eval_source("./scripts/bom-hello bom-arg\n", opts)?
+        assert out2.stdout == "bom:bom-arg:/work/scripts/bom-hello\n"
+    }
+}

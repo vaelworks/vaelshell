@@ -145,3 +145,153 @@ pub fn apply_ansi_named_style(name: str, text: str) -> str fails { VshError } {
     }
     ansi_wrap(ansi_color_code(name, false)?, text)
 }
+
+/// Validates and normalizes a `set-color-mode` argument.
+/// Returns `""` for `"auto"` or one of `"none"`, `"8"`, `"16"`, `"256"`, `"truecolor"`.
+pub fn validate_color_mode_override(raw: str) -> str fails { VshError } {
+    let m = ascii_lower_fmt(raw.trim())
+    if m == "auto" { return "" }
+    if m == "off" || m == "none" || m == "0" || m == "false" { return "none" }
+    if m == "8" || m == "ansi8" { return "8" }
+    if m == "16" || m == "ansi16" || m == "on" || m == "true" || m == "basic" { return "16" }
+    if m == "256" || m == "ansi256" { return "256" }
+    if m == "truecolor" || m == "24bit" || m == "rgb" { return "truecolor" }
+    fail .RuntimeError { code: 1i64, message: "unknown color mode '${raw}' (expected auto, off, none, on, 8, 16, 256, or truecolor)", trace: [] }
+}
+
+/// Detects terminal color capability from environment variables and an optional explicit override.
+/// Returns one of: `"none"`, `"8"`, `"16"`, `"256"`, `"truecolor"`.
+pub fn detect_color_mode(env_vars: Map<str, str>, override_mode: str, is_windows: bool) -> str {
+    let ov = ascii_lower_fmt(override_mode.trim())
+    if !ov.is_empty() && ov != "auto" {
+        if ov == "off" || ov == "none" || ov == "0" || ov == "false" { return "none" }
+        if ov == "8" || ov == "ansi8" { return "8" }
+        if ov == "16" || ov == "ansi16" || ov == "on" || ov == "true" || ov == "basic" { return "16" }
+        if ov == "256" || ov == "ansi256" { return "256" }
+        if ov == "truecolor" || ov == "24bit" || ov == "rgb" { return "truecolor" }
+    }
+
+    let colorterm = ascii_lower_fmt((env_vars.lookup("COLORTERM") ?? "").trim())
+    let colorterm_tc = colorterm.contains("truecolor") || colorterm.contains("24bit")
+
+    let force_color = ascii_lower_fmt((env_vars.lookup("FORCE_COLOR") ?? "").trim())
+    if !force_color.is_empty() {
+        if force_color == "0" || force_color == "false" || force_color == "none" || force_color == "off" {
+            return "none"
+        }
+        if force_color == "1" { return "16" }
+        if force_color == "2" { return "256" }
+        if force_color == "3" || force_color == "truecolor" || force_color == "24bit" { return "truecolor" }
+        return if colorterm_tc { "truecolor" } else { "16" }
+    }
+
+    let clicolor_force = (env_vars.lookup("CLICOLOR_FORCE") ?? "").trim()
+    if !clicolor_force.is_empty() && clicolor_force != "0" {
+        return if colorterm_tc { "truecolor" } else { "16" }
+    }
+
+    let no_color = env_vars.lookup("NO_COLOR") ?? ""
+    if !no_color.is_empty() {
+        return "none"
+    }
+
+    let clicolor = (env_vars.lookup("CLICOLOR") ?? "").trim()
+    if clicolor == "0" {
+        return "none"
+    }
+
+    let term = ascii_lower_fmt((env_vars.lookup("TERM") ?? "").trim())
+    if term == "dumb" {
+        return "none"
+    }
+
+    if colorterm_tc {
+        return "truecolor"
+    }
+
+    let wt_session = (env_vars.lookup("WT_SESSION") ?? "").trim()
+    if !wt_session.is_empty() {
+        return "truecolor"
+    }
+
+    let term_program = ascii_lower_fmt((env_vars.lookup("TERM_PROGRAM") ?? "").trim())
+    if term_program == "iterm.app"
+        || term_program == "wezterm"
+        || term_program == "ghostty"
+        || term_program == "alacritty"
+        || term_program == "vscode"
+        || term_program == "hyper"
+        || term_program == "kitty"
+    {
+        return "truecolor"
+    }
+
+    if !term.is_empty() {
+        if term.contains("truecolor") || term.contains("24bit") || term.contains("direct") {
+            return "truecolor"
+        }
+        if term.contains("256color") || term.contains("256") {
+            return "256"
+        }
+        if term.contains("8color") || term == "vt100" {
+            return "8"
+        }
+        if term.contains("16color")
+            || term.contains("xterm")
+            || term.contains("screen")
+            || term.contains("tmux")
+            || term.contains("rxvt")
+            || term.contains("ansi")
+            || term.contains("linux")
+            || term.contains("color")
+        {
+            return "16"
+        }
+    }
+
+    let gh_actions = (env_vars.lookup("GITHUB_ACTIONS") ?? "").trim()
+    if !gh_actions.is_empty() {
+        return "truecolor"
+    }
+
+    let ci = (env_vars.lookup("CI") ?? "").trim()
+    if !ci.is_empty() {
+        return "256"
+    }
+
+    if is_windows {
+        let ansicon = (env_vars.lookup("ANSICON") ?? "").trim()
+        let conemu = (env_vars.lookup("ConEmuANSI") ?? "").trim()
+        if !ansicon.is_empty() || conemu == "ON" {
+            return "16"
+        }
+    }
+
+    "none"
+}
+
+/// Builds a color capability record (`enabled`, `mode`, `level`, `has8`, `has16`, `has256`, `truecolor`).
+pub fn color_support_record(mode: str) -> Value {
+    let level = if mode == "truecolor" {
+        3i64
+    } else if mode == "256" {
+        2i64
+    } else if mode == "16" || mode == "8" {
+        1i64
+    } else {
+        0i64
+    }
+    let has8 = mode == "8" || mode == "16" || mode == "256" || mode == "truecolor"
+    let has16 = mode == "16" || mode == "256" || mode == "truecolor"
+    let has256 = mode == "256" || mode == "truecolor"
+    let is_tc = mode == "truecolor"
+    let m: Map<str, Value> = Map.new()
+    m.insert("enabled", Value.Bool(mode != "none"))
+    m.insert("mode", Value.Str(mode.clone()))
+    m.insert("level", Value.Long(level))
+    m.insert("has8", Value.Bool(has8))
+    m.insert("has16", Value.Bool(has16))
+    m.insert("has256", Value.Bool(has256))
+    m.insert("truecolor", Value.Bool(is_tc))
+    Value.Record(m)
+}

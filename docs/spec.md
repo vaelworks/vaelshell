@@ -378,6 +378,7 @@ let ok = $count > 0 ? true : false
 - **Logical chaining:** `&&` (run next on exit 0), `||` (run next on non-zero), `!` (negate exit status)
 - **Builtins:** `test`, `[ ... ]`, `true`, `false`, `cd`, `pwd`, `pushd`, `popd`, `dotenv`, `exit`
 - **Redirections:** `>`, `>>`, `<`, `2>`, `2>>`, `&>`, `&>>`, `2>&1`, `1>&2`, `<<<` (here-string), `<<EOF` / `<<'EOF'` (here-doc)
+- **Path-based commands & cross-platform `#!` shebangs:** Scripts can be invoked directly by path (`./path/to/script my-arg`, `../script`, `~/bin/script`, `/abs/script`, `dir/script.vsh`). Leading UTF-8 BOMs (`0xEF 0xBB 0xBF`) before `#!` are skipped automatically. Scripts with a VaelShell shebang (`#!/usr/bin/env vsh`, `#!/usr/bin/vsh`, etc.) execute directly in a child VaelShell evaluator across Linux, macOS, and Windows; scripts targeting other interpreters (e.g., `#!/usr/bin/env python3`, `#!/bin/bash`) automatically resolve their shebang on Windows or when direct `execve` fails on Unix.
 
 ---
 
@@ -391,7 +392,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/ini`:** `parse-ini` / `parse ini`, `emit-ini` / `emit ini`
 - **`std/csv`:** `parse-csv` / `parse-tsv` / `emit-csv` / `emit-tsv` (`--no-headers`, `--columns`, `--delimiter`)
 - **`std/semver`:** `parse-semver`, `emit-semver`, `bump-semver`
-- **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), and `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`)
+- **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`), and terminal color capability detection: `is-color-enabled`, `color-mode` (`"none"`, `"8"`, `"16"`, `"256"`, `"truecolor"`), `color-support` (record with `enabled`, `mode`, `level`, `has8`, `has16`, `has256`, `truecolor`), and `set-color-mode` (`"auto"`, `"off"`, `"none"`, `"on"`, `"8"`, `"16"`, `"256"`, `"truecolor"`)
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
 - **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
 - **`std/paths`:** Path & `PATH` utilities (`add-path` with optional `--prepend`, `remove-path`, `has-path`, `resolve-path`, `is-absolute-path`, `join-path`, `pop-path`)

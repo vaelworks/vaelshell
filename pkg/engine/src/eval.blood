@@ -80,6 +80,7 @@ pub struct Evaluator {
     priv stderr_buf: std.bytes.Bytes,
     priv runtime_types: bool,
     priv posix_fallbacks: bool,
+    priv ansi_color_override: str,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -176,6 +177,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         stderr_buf: std.bytes.Bytes.new(),
         runtime_types: opts.runtime_types,
         posix_fallbacks: opts.posix_fallbacks,
+        ansi_color_override: "",
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
@@ -219,7 +221,10 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
 
 pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let ev = Evaluator.new(opts)
+    eval_stmts_with_evaluator(stmts, mut ev)?
+}
 
+priv fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let final_val = Value.Void
     let exit_code = 0i32
     let exec_res: Option<VshError> = try {
@@ -255,6 +260,11 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
         stdout: out_s,
         stderr: err_s,
     }
+}
+
+priv fn Evaluator.current_color_mode(ev: Evaluator) -> str {
+    let is_win = neotales.os.env.Platform.host() == .Windows
+    detect_color_mode(ev.env_vars, ev.ansi_color_override, is_win)
 }
 
 priv fn Evaluator.set_last_code(mut ev: Evaluator, code: i64) {
@@ -2017,6 +2027,33 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Str(buf.to_str() catch { std.Malformed { .. } => "" })
     }
+    if name == "is-color-enabled" {
+        ev.require_std_mod("ansi", name)?
+        return Value.Bool(ev.current_color_mode() != "none")
+    }
+    if name == "color-mode" {
+        ev.require_std_mod("ansi", name)?
+        return Value.Str(ev.current_color_mode())
+    }
+    if name == "color-support" {
+        ev.require_std_mod("ansi", name)?
+        return color_support_record(ev.current_color_mode())
+    }
+    if name == "set-color-mode" {
+        ev.require_std_mod("ansi", name)?
+        let raw_mode = if !args.is_empty() {
+            match args[0u64].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else {
+            fail .RuntimeError { code: 1i64, message: "set-color-mode requires 1 string argument", trace: [] }
+        }
+        ev.ansi_color_override = validate_color_mode_override(raw_mode)?
+        return Value.Str(ev.current_color_mode())
+    }
     if name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
         ev.require_std_mod("paths", name)?
         let prepend_flag = false
@@ -2650,7 +2687,13 @@ priv fn Evaluator.eval_command(
         }
     }
 
-    // 3. External executable via neotales.exec.Command
+    // 3. External executable via neotales.exec.Command (with ~/ expansion and cross-platform #! shebang support)
+    let exec_target = if eff_name.starts_with("~/") {
+        ev.resolve_user_path(eff_name)
+    } else {
+        eff_name.clone()
+    }
+
     let stdin_bytes: Option<Vec<u8>> = match piped_in {
         .Some(v) => .Some(std.bytes.of_str(Value.to_text(v))),
         .None => .None,
@@ -2672,48 +2715,91 @@ priv fn Evaluator.eval_command(
         }
     }
 
-    let cmd = neotales.exec.Command.new(eff_name).args(flat_args.clone()).env_clear()
-    let ekeys = ev.env_vars.keys_view()
-    for k in ekeys {
-        if ev.env_vars.lookup(k) is .Some(v) {
-            cmd = cmd.env(k, v)
+    let shebang_info: Option<(str, Vec<str>, str)> = .None
+    if exec_target.contains("/") || exec_target.contains("\\") {
+        let script_path = ev.resolve_user_path(exec_target)
+        if check_is_file(ev.cwd, script_path) {
+            let script_src_opt: Option<str> = try {
+                Option.Some(std.sys.Fs.read_text(script_path)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            }
+            if script_src_opt is .Some(script_src) {
+                if parse_shebang(script_src) is .Some(sb) {
+                    let actual_interp = sb.0
+                    let interp_args = sb.1
+                    if is_vsh_interpreter(actual_interp) {
+                        let child_opts = RunOptions {
+                            runtime_types: ev.runtime_types,
+                            posix_fallbacks: ev.posix_fallbacks,
+                            cwd: ev.cwd.clone(),
+                            script_file: script_path.clone(),
+                            script_args: flat_args.clone(),
+                        }
+                        let child_ev = Evaluator.new(child_opts)
+                        let ekeys = ev.env_vars.keys_view()
+                        for k in ekeys {
+                            if ev.env_vars.lookup(k) is .Some(v) {
+                                child_ev.env_vars.insert(k.clone(), v.clone())
+                            }
+                        }
+                        for ov in env_overrides {
+                            child_ev.env_vars.insert(ov.0.clone(), ov.1.clone())
+                        }
+                        child_ev.env_vars.insert("PWD", ev.cwd.clone())
+                        child_ev.env_vars.insert("CWD", ev.cwd.clone())
+                        child_ev.env_vars.insert("LAST_EXIT_CODE", "0")
+                        let stmts = parse_program(script_src)?
+                        check_program(stmts)?
+                        let child_out = eval_stmts_with_evaluator(stmts, mut child_ev)?
+                        ev.set_last_code(child_out.code.to_i64())
+                        if !child_out.stderr.is_empty() {
+                            ev.stderr_buf.push_str(child_out.stderr)
+                        }
+                        let has_out_redir = false
+                        for r in redirects {
+                            if r.kind == .StdoutTrunc || r.kind == .StdoutAppend || r.kind == .BothTrunc || r.kind == .BothAppend {
+                                has_out_redir = true
+                            }
+                        }
+                        if !has_out_redir && !child_out.stdout.is_empty() {
+                            ev.stdout_buf.push_str(child_out.stdout)
+                        }
+                        return ev.apply_output_redirects(Value.Str(child_out.stdout), redirects)?
+                    }
+                    shebang_info = .Some((actual_interp, interp_args, script_path))
+                }
+            }
         }
     }
-    for ov in env_overrides {
-        cmd = cmd.env(ov.0, ov.1)
-    }
-    if !ev.cwd.is_empty() && ev.cwd != "." {
-        cmd = cmd.cwd(ev.cwd)
-    }
-    if stdin_bytes is .Some(sb) {
-        cmd = cmd.stdin_bytes(sb)
+
+    let is_win = neotales.os.env.Platform.host() == .Windows
+    let spawn_bin = exec_target.clone()
+    let spawn_args = flat_args.clone()
+    let retry_shebang = false
+    if shebang_info is .Some(sb) {
+        if is_win {
+            spawn_bin = sb.0.clone()
+            let rewritten: Vec<str> = []
+            for ia in sb.1 { rewritten.push(ia.clone()) }
+            rewritten.push(sb.2.clone())
+            for fa in flat_args { rewritten.push(fa.clone()) }
+            spawn_args = rewritten
+        } else {
+            retry_shebang = true
+        }
     }
 
-    let ext_out: Option<neotales.exec.Output> = try {
-        Option.Some(cmd.output()?)
-    } catch {
-        neotales.exec.ExecError.NotFound { .. } => Option.None,
-        neotales.exec.ExecError.SpawnFailed { message, .. } => {
-            fail .RuntimeError { code: 126i64, message: message, trace: [] }
-        },
-        neotales.exec.ExecError.NonZeroExit { code, .. } => {
-            fail .RuntimeError { code: code.to_i64(), message: "command exited non-zero", trace: [] }
-        },
-        neotales.exec.ExecError.Timeout { .. } => {
-            fail .RuntimeError { code: 124i64, message: "command timed out", trace: [] }
-        },
-        neotales.exec.ExecError.IoError { message, .. } => {
-            fail .RuntimeError { code: 126i64, message: message, trace: [] }
-        },
-        neotales.exec.ExecError.InvalidCommand { reason, .. } => {
-            fail .RuntimeError { code: 126i64, message: reason, trace: [] }
-        },
-        neotales.exec.ExecError.EmptyPipeline => {
-            fail .RuntimeError { code: 126i64, message: "empty pipeline", trace: [] }
-        },
-        neotales.exec.ExecError.Utf8Error { .. } => {
-            fail .RuntimeError { code: 126i64, message: "invalid UTF-8 in command output", trace: [] }
-        },
+    let ext_out: Option<neotales.exec.Output> = ev.run_external_command(spawn_bin, spawn_args, env_overrides.clone(), stdin_bytes.clone(), retry_shebang)?
+    if ext_out is .None && retry_shebang {
+        if shebang_info is .Some(sb) {
+            let rewritten: Vec<str> = []
+            for ia in sb.1 { rewritten.push(ia.clone()) }
+            rewritten.push(sb.2.clone())
+            for fa in flat_args { rewritten.push(fa.clone()) }
+            ext_out = ev.run_external_command(sb.0.clone(), rewritten, env_overrides.clone(), stdin_bytes.clone(), false)?
+        }
     }
 
     if ext_out is .Some(out) {
@@ -2736,6 +2822,140 @@ priv fn Evaluator.eval_command(
     // 5. Not found -> exit code 127
     ev.last_code = 127i64
     fail .RuntimeError { code: 127i64, message: "command not found: '${eff_name}'", trace: [] }
+}
+
+priv fn Evaluator.run_external_command(
+    ev: Evaluator,
+    bin: str,
+    args: Vec<str>,
+    env_overrides: Vec<(str, str)>,
+    stdin_bytes: Option<Vec<u8>>,
+    allow_spawn_fallback: bool,
+) -> Option<neotales.exec.Output> needs { std.sys.Process } fails { VshError } {
+    let cmd = neotales.exec.Command.new(bin).args(args).env_clear()
+    let ekeys = ev.env_vars.keys_view()
+    for k in ekeys {
+        if ev.env_vars.lookup(k) is .Some(v) {
+            cmd = cmd.env(k, v)
+        }
+    }
+    for ov in env_overrides {
+        cmd = cmd.env(ov.0, ov.1)
+    }
+    if !ev.cwd.is_empty() && ev.cwd != "." {
+        cmd = cmd.cwd(ev.cwd)
+    }
+    if stdin_bytes is .Some(sb) {
+        cmd = cmd.stdin_bytes(sb)
+    }
+
+    try {
+        Option.Some(cmd.output()?)
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => Option.None,
+        neotales.exec.ExecError.SpawnFailed { message, .. } => {
+            if allow_spawn_fallback {
+                Option.None
+            } else {
+                fail .RuntimeError { code: 126i64, message: message, trace: [] }
+            }
+        },
+        neotales.exec.ExecError.NonZeroExit { code, .. } => {
+            fail .RuntimeError { code: code.to_i64(), message: "command exited non-zero", trace: [] }
+        },
+        neotales.exec.ExecError.Timeout { .. } => {
+            fail .RuntimeError { code: 124i64, message: "command timed out", trace: [] }
+        },
+        neotales.exec.ExecError.IoError { message, .. } => {
+            if allow_spawn_fallback {
+                Option.None
+            } else {
+                fail .RuntimeError { code: 126i64, message: message, trace: [] }
+            }
+        },
+        neotales.exec.ExecError.InvalidCommand { reason, .. } => {
+            fail .RuntimeError { code: 126i64, message: reason, trace: [] }
+        },
+        neotales.exec.ExecError.EmptyPipeline => {
+            fail .RuntimeError { code: 126i64, message: "empty pipeline", trace: [] }
+        },
+        neotales.exec.ExecError.Utf8Error { .. } => {
+            fail .RuntimeError { code: 126i64, message: "invalid UTF-8 in command output", trace: [] }
+        },
+    }
+}
+
+priv fn parse_shebang(src: str) -> Option<(str, Vec<str>)> {
+    let len = src.len()
+    let i = 0u64
+    if len >= 3u64 && src.byte(0u64) == 239u8 && src.byte(1u64) == 187u8 && src.byte(2u64) == 191u8 {
+        i = 3u64
+    }
+    if i + 1u64 >= len || src.byte(i) != 35u8 || src.byte(i + 1u64) != 33u8 {
+        return .None
+    }
+    let start = i + 2u64
+    let end = start
+    while end < len && src.byte(end) != 10u8 {
+        end += 1u64
+    }
+    if end > start && src.byte(end - 1u64) == 13u8 {
+        end -= 1u64
+    }
+    let line = src[start..end].trim()
+    if line.is_empty() {
+        return .None
+    }
+    let toks: Vec<str> = []
+    let pos = 0u64
+    let llen = line.len()
+    while pos < llen {
+        while pos < llen && (line.byte(pos) == 32u8 || line.byte(pos) == 9u8) {
+            pos += 1u64
+        }
+        let tstart = pos
+        while pos < llen && line.byte(pos) != 32u8 && line.byte(pos) != 9u8 {
+            pos += 1u64
+        }
+        if pos > tstart {
+            toks.push(line[tstart..pos].clone())
+        }
+    }
+    if toks.is_empty() {
+        return .None
+    }
+    let interp = toks[0u64].clone()
+    let rest: Vec<str> = []
+    let idx = 1u64
+    while idx < toks.len() {
+        rest.push(toks[idx].clone())
+        idx += 1u64
+    }
+    if (interp == "env" || interp.ends_with("/env") || interp.ends_with("\\env")) && !rest.is_empty() {
+        let ridx = 0u64
+        if rest[0u64] == "-S" && rest.len() > 1u64 {
+            ridx = 1u64
+        }
+        let actual_interp = rest[ridx].clone()
+        let actual_args: Vec<str> = []
+        let k = ridx + 1u64
+        while k < rest.len() {
+            actual_args.push(rest[k].clone())
+            k += 1u64
+        }
+        return .Some((actual_interp, actual_args))
+    }
+    .Some((interp, rest))
+}
+
+priv fn is_vsh_interpreter(interp: str) -> bool {
+    let low = ascii_lower_fmt(interp)
+    low == "vsh"
+        || low == "vsh.exe"
+        || low.ends_with("/vsh")
+        || low.ends_with("\\vsh")
+        || low.ends_with("/vsh.exe")
+        || low.ends_with("\\vsh.exe")
 }
 
 priv fn Evaluator.dispatch_cmd_to_user_fn(
@@ -3597,6 +3817,34 @@ priv fn Evaluator.try_value_pipeline_builtin(
     if name == "emit-code" {
         ev.require_std_mod("ansi", name)?
         return .Some(Value.Str(ansi_codes.to_str() catch { std.Malformed { .. } => "" }))
+    }
+
+    if name == "is-color-enabled" {
+        ev.require_std_mod("ansi", name)?
+        return .Some(Value.Bool(ev.current_color_mode() != "none"))
+    }
+
+    if name == "color-mode" {
+        ev.require_std_mod("ansi", name)?
+        return .Some(Value.Str(ev.current_color_mode()))
+    }
+
+    if name == "color-support" {
+        ev.require_std_mod("ansi", name)?
+        return .Some(color_support_record(ev.current_color_mode()))
+    }
+
+    if name == "set-color-mode" {
+        ev.require_std_mod("ansi", name)?
+        let raw_mode = if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else {
+            fail .RuntimeError { code: 1i64, message: "set-color-mode requires 1 string argument", trace: [] }
+        }
+        ev.ansi_color_override = validate_color_mode_override(raw_mode)?
+        return .Some(Value.Str(ev.current_color_mode()))
     }
 
     if name == "log-debug" || name == "log-info" || name == "log-success" || name == "log-warn" || name == "log-error" {

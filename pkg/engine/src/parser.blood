@@ -764,8 +764,26 @@ priv fn Parser.parse_pipeline(mut p: Parser) -> Expr fails { VshError } {
 /// or an ordinary expression.
 priv fn Parser.parse_command_or_expr(mut p: Parser) -> Expr fails { VshError } {
     // Check for per-command env prefix: "Key=Val" cmd ...
-    if p.peek().kind == .StrDouble && p.peek().text.contains("=") && p.peek_at(1u64).kind == .Ident {
-        return p.parse_command()?
+    if p.peek().kind == .StrDouble && p.peek().text.contains("=") {
+        let k1 = p.peek_at(1u64).kind
+        if k1 == .Ident || k1 == .Dot || k1 == .DotDot || k1 == .Slash || k1 == .Tilde {
+            return p.parse_command()?
+        }
+    }
+
+    // Path-prefixed command invocations: ./script, ../script, ~/bin/script, /abs/script
+    let pk = p.peek().kind
+    if pk == .Dot || pk == .DotDot || pk == .Tilde {
+        let nx = p.peek_at(1u64)
+        if !nx.preceded_by_space && nx.kind == .Slash {
+            return p.parse_command()?
+        }
+    }
+    if pk == .Slash {
+        let nx = p.peek_at(1u64)
+        if !nx.preceded_by_space && (nx.kind == .Ident || nx.kind == .Dot || nx.kind == .DotDot) {
+            return p.parse_command()?
+        }
     }
 
     // Treat bare `true` / `false` at command/statement level as commands so `false` sets exit code 1
@@ -826,6 +844,16 @@ priv fn is_cmd_terminator(kind: TokenKind) -> bool {
     kind == .Newline || kind == .Semi || kind == .Pipe || kind == .AmpAmp || kind == .PipePipe || kind == .RBrace || kind == .RParen || kind == .Eof
 }
 
+priv fn is_cmd_name_part(kind: TokenKind) -> bool {
+    kind == .Ident
+        || kind == .Slash
+        || kind == .Dot
+        || kind == .DotDot
+        || kind == .Minus
+        || kind == .IntLit
+        || kind == .Tilde
+}
+
 priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
     let env_overrides: Vec<(str, str)> = []
     while p.peek().kind == .StrDouble && p.peek().text.contains("=") && p.peek_at(1u64).kind != .Eof && !is_cmd_terminator(p.peek_at(1u64).kind) {
@@ -847,7 +875,12 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
         let id = p.advance()
         "-${id.text}"
     } else {
-        p.advance().text
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(p.advance().text)
+        while !p.peek().preceded_by_space && !is_cmd_terminator(p.peek().kind) && is_cmd_name_part(p.peek().kind) {
+            buf.push_str(p.advance().text)
+        }
+        buf.to_str() catch { std.Malformed { .. } => "" }
     }
     let args: Vec<CmdArg> = []
     let redirects: Vec<Redirect> = []

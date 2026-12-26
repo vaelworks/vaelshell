@@ -53,7 +53,7 @@ blood build vaelshell.cli.main -o ./vsh
 
 ## Milestones & TODO
 
-- **Milestone 1 (done):** `.vsh` script runner, static checker (`vsh check`), interpreter, global predicates (including `is-elevated`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver`, `ansi`, `log`, `datetime`, `paths`, `winreg`), `pkg/posix`, `module.vshm` + `vsh pkg`.
+- **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), interpreter, global predicates (including `is-elevated`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver`, `ansi` including color capability detection, `log`, `datetime`, `paths`, `winreg`), `pkg/posix`, `module.vshm` + `vsh pkg`.
 - **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`), completion, job control.
 - **Milestone 3 (TODO):**
   - Auto-generated `--help` docs from `@desc` / `@alias` / `@index` attributes.
