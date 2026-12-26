@@ -4,7 +4,7 @@ Lock {
       name: "neotales.args"
       url: "https://github.com/neotales/blood.git"
       version: "0.1.0"
-      commit: "03fcfeca5cf7470b41689e4c3a31b8b99a1a3ccd"
+      commit: "f661a2ce7e871235f7d653eef3cc3525fb4de134"
       hash: "blake3:77f4f8c1c612df346f441d49a16fb45f2b1e967af199c52f5c076130c8872e82"
       path: "lib/args"
     }
@@ -12,8 +12,8 @@ Lock {
       name: "neotales.dotenv"
       url: "https://github.com/neotales/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.0"
-      commit: "03fcfeca5cf7470b41689e4c3a31b8b99a1a3ccd"
+      ref: "refs/tags/v0.0.1"
+      commit: "f661a2ce7e871235f7d653eef3cc3525fb4de134"
       hash: "blake3:e5b7b46242fb724268b8c923754478825d08bae7ca6b43a7124ba5089d299a59"
       path: "lib/dotenv"
       caps: [.Env, .Fs, .Random]
@@ -22,8 +22,8 @@ Lock {
       name: "neotales.exec"
       url: "https://github.com/neotales/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.0"
-      commit: "03fcfeca5cf7470b41689e4c3a31b8b99a1a3ccd"
+      ref: "refs/tags/v0.0.1"
+      commit: "f661a2ce7e871235f7d653eef3cc3525fb4de134"
       hash: "blake3:933db428d92f87189b424f0adfa808dbc70090f1dba1d6f8ed7505edcb8b2d8b"
       path: "lib/exec"
       deps: ["neotales.args"]
@@ -33,8 +33,8 @@ Lock {
       name: "neotales.os.env"
       url: "https://github.com/neotales/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.0"
-      commit: "03fcfeca5cf7470b41689e4c3a31b8b99a1a3ccd"
+      ref: "refs/tags/v0.0.1"
+      commit: "f661a2ce7e871235f7d653eef3cc3525fb4de134"
       hash: "blake3:16c2b4ced66ca4f8d3de74cdf6756957190062d1163dd41530c591d7763f0ca3"
       path: "lib/os/env"
       caps: [.Env]
