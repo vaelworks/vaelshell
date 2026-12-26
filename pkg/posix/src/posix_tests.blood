@@ -1,5 +1,42 @@
 namespace vaelshell.posix
 
+priv layer MockPosixProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "missing-cmd" {
+            fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+        }
+        if cmd.program == "noisy" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "hello-out\n",
+                stderr: "hello-err\n",
+            }
+        }
+        if cmd.program == "dump-env" {
+            let lines: Vec<str> = match cmd.env {
+                .Some(es) => es,
+                .None => [],
+            }
+            lines.sort()
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "${std.text.join(lines, "\n")}\n",
+                stderr: "",
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
 test "posix echo cat mkdir touch cp mv ls stat head tail wc grep basename dirname" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w")?
@@ -44,5 +81,211 @@ test "posix echo cat mkdir touch cp mv ls stat head tail wc grep basename dirnam
 
         assert cmd_rm(ctx.clone(), ["-rf", "a"]).is_ok()
         assert !std.sys.Fs.exists("/w/a")?
+    }
+}
+
+test "posix tee truncate append and stdout passthrough" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ctx1 = PosixContext { cwd: "/w", stdin: std.bytes.of_str("line1\n"), path_env: "", env_vars: Map.new() }
+        let out1 = cmd_tee(ctx1, ["out.txt", "copy.txt"])
+        assert out1.is_ok()
+        assert out1.text() == "line1\n"
+        assert std.sys.Fs.read_text("/w/out.txt")? == "line1\n"
+        assert std.sys.Fs.read_text("/w/copy.txt")? == "line1\n"
+
+        let ctx2 = PosixContext { cwd: "/w", stdin: std.bytes.of_str("line2\n"), path_env: "", env_vars: Map.new() }
+        let out2 = cmd_tee(ctx2, ["-a", "out.txt"])
+        assert out2.is_ok()
+        assert out2.text() == "line2\n"
+        assert std.sys.Fs.read_text("/w/out.txt")? == "line1\nline2\n"
+
+        let ctx3 = PosixContext { cwd: "/w", stdin: std.bytes.of_str("fresh\n"), path_env: "", env_vars: Map.new() }
+        let out3 = cmd_tee(ctx3, ["out.txt"])
+        assert out3.is_ok()
+        assert std.sys.Fs.read_text("/w/out.txt")? == "fresh\n"
+    }
+}
+
+test "posix env listing -i -u KEY=VAL and command exec" {
+    provide { MockPosixProcess } {
+        let env_map: Map<str, str> = Map.new()
+        env_map.insert("B_KEY", "two")
+        env_map.insert("A_KEY", "one")
+        env_map.insert("DROP_ME", "gone")
+        let ctx = PosixContext { cwd: "/w", stdin: [], path_env: "", env_vars: env_map }
+
+        let listed = cmd_env(ctx.clone(), [])
+        assert listed.is_ok()
+        assert listed.text() == "A_KEY=one\nB_KEY=two\nDROP_ME=gone\n"
+
+        let mod1 = cmd_env(ctx.clone(), ["-u", "DROP_ME", "C_KEY=three"])
+        assert mod1.is_ok()
+        assert mod1.text() == "A_KEY=one\nB_KEY=two\nC_KEY=three\n"
+
+        let clean = cmd_env(ctx.clone(), ["-i", "ONLY=yes"])
+        assert clean.is_ok()
+        assert clean.text() == "ONLY=yes\n"
+
+        let ran = cmd_env(ctx.clone(), ["-i", "X=1", "Y=2", "dump-env"])
+        assert ran.is_ok()
+        assert ran.text() == "X=1\nY=2\n"
+    }
+}
+
+test "posix sort alpha reverse numeric unique fold-case and key" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ctx = PosixContext { cwd: "/w", stdin: std.bytes.of_str("banana\napple\ncherry\napple\n"), path_env: "", env_vars: Map.new() }
+
+        assert cmd_sort(ctx.clone(), []).text() == "apple\napple\nbanana\ncherry\n"
+        assert cmd_sort(ctx.clone(), ["-r"]).text() == "cherry\nbanana\napple\napple\n"
+        assert cmd_sort(ctx.clone(), ["-u"]).text() == "apple\nbanana\ncherry\n"
+
+        let num_ctx = PosixContext { cwd: "/w", stdin: std.bytes.of_str("10\n2\n30\n-5\n2\n"), path_env: "", env_vars: Map.new() }
+        assert cmd_sort(num_ctx.clone(), ["-n"]).text() == "-5\n2\n2\n10\n30\n"
+        assert cmd_sort(num_ctx, ["-nru"]).text() == "30\n10\n2\n-5\n"
+
+        let case_ctx = PosixContext { cwd: "/w", stdin: std.bytes.of_str("b\nA\nc\n"), path_env: "", env_vars: Map.new() }
+        assert cmd_sort(case_ctx, ["-f"]).text() == "A\nb\nc\n"
+
+        let key_ctx = PosixContext { cwd: "/w", stdin: std.bytes.of_str("alice 30\nbob 5\ncara 12\n"), path_env: "", env_vars: Map.new() }
+        assert cmd_sort(key_ctx, ["-n", "-k", "2"]).text() == "bob 5\ncara 12\nalice 30\n"
+    }
+}
+
+test "posix join whitespace and custom delimiter" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "1 alice\n2 bob\n3 cara\n")?
+        std.sys.write_text("/w/b.txt", "1 admin\n3 user\n")?
+        let ctx = PosixContext.new("/w")
+
+        let j1 = cmd_join(ctx.clone(), ["a.txt", "b.txt"])
+        assert j1.is_ok()
+        assert j1.text() == "1 alice admin\n3 cara user\n"
+
+        std.sys.write_text("/w/c1.csv", "a,10\nb,20\n")?
+        std.sys.write_text("/w/c2.csv", "A,x\nb,y\n")?
+        let j2 = cmd_join(ctx.clone(), ["-t", ",", "-i", "c1.csv", "c2.csv"])
+        assert j2.is_ok()
+        assert j2.text() == "a,10,x\nb,20,y\n"
+    }
+}
+
+test "posix tr ranges classes delete squeeze complement" {
+    let mk = PosixContext { cwd: ".", stdin: std.bytes.of_str("hello world 123"), path_env: "", env_vars: Map.new() }
+    assert cmd_tr(mk.clone(), ["a-z", "A-Z"]).text() == "HELLO WORLD 123"
+    assert cmd_tr(mk.clone(), ["[:lower:]", "[:upper:]"]).text() == "HELLO WORLD 123"
+    assert cmd_tr(mk.clone(), ["-d", "[:digit:]"]).text() == "hello world "
+    assert cmd_tr(mk, ["-cd", "[:digit:]"]).text() == "123"
+
+    let sq = PosixContext { cwd: ".", stdin: std.bytes.of_str("a   b\t\tc"), path_env: "", env_vars: Map.new() }
+    assert cmd_tr(sq, ["-s", " "]).text() == "a b\t\tc"
+}
+
+test "posix rmdir empty non-empty and parents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/empty")?
+        std.sys.Fs.make_dir_all("/w/nonempty")?
+        std.sys.write_text("/w/nonempty/file.txt", "hi")?
+        std.sys.Fs.make_dir_all("/w/p1/p2/p3")?
+        let ctx = PosixContext.new("/w")
+
+        assert cmd_rmdir(ctx.clone(), ["empty"]).is_ok()
+        assert !std.sys.Fs.exists("/w/empty")?
+
+        let fail_ne = cmd_rmdir(ctx.clone(), ["nonempty"])
+        assert !fail_ne.is_ok()
+        assert fail_ne.code == 1i32
+        assert std.sys.Fs.exists("/w/nonempty")?
+
+        assert cmd_rmdir(ctx.clone(), ["--ignore-fail-on-non-empty", "nonempty"]).is_ok()
+        assert std.sys.Fs.exists("/w/nonempty")?
+
+        assert cmd_rmdir(ctx.clone(), ["-p", "p1/p2/p3"]).is_ok()
+        assert !std.sys.Fs.exists("/w/p1")?
+        assert std.sys.Fs.exists("/w")?
+    }
+}
+
+test "posix ln symbolic and force" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/target1.txt", "one")?
+        std.sys.write_text("/w/target2.txt", "two")?
+        let ctx = PosixContext.new("/w")
+
+        assert cmd_ln(ctx.clone(), ["-s", "target1.txt", "link.txt"]).is_ok()
+        assert std.sys.Fs.read_link("/w/link.txt")? == "target1.txt"
+
+        let dup = cmd_ln(ctx.clone(), ["-s", "target2.txt", "link.txt"])
+        assert !dup.is_ok()
+
+        assert cmd_ln(ctx.clone(), ["-sf", "target2.txt", "link.txt"]).is_ok()
+        assert std.sys.Fs.read_link("/w/link.txt")? == "target2.txt"
+    }
+}
+
+test "posix printf formats escapes and arg recycling" {
+    assert cmd_printf(["%s=%05d\\n", "id", "42"]).text() == "id=00042\n"
+    assert cmd_printf(["[%-6s]", "hi"]).text() == "[hi    ]"
+    assert cmd_printf(["%x %X %o", "255", "255", "8"]).text() == "ff FF 10"
+    assert cmd_printf(["%.2f", "3.14159"]).text() == "3.14"
+    assert cmd_printf(["[%s]", "a", "b", "c"]).text() == "[a][b][c]"
+    assert cmd_printf(["100%%"]).text() == "100%"
+}
+
+test "posix nohup missing operand and nohup.out append" {
+    provide { std.sys.MemFs, MockPosixProcess } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ctx = PosixContext.new("/w")
+
+        let miss = cmd_nohup(ctx.clone(), [])
+        assert !miss.is_ok()
+        assert miss.code == 125i32
+
+        let r1 = cmd_nohup(ctx.clone(), ["noisy"])
+        assert r1.is_ok()
+        assert std.sys.Fs.read_text("/w/nohup.out")? == "hello-out\nhello-err\n"
+
+        let r2 = cmd_nohup(ctx.clone(), ["noisy"])
+        assert r2.is_ok()
+        assert std.sys.Fs.read_text("/w/nohup.out")? == "hello-out\nhello-err\nhello-out\nhello-err\n"
+    }
+}
+
+test "posix sleep zero fractional and invalid duration" {
+    provide { std.sys.Clock.Fixed } {
+        assert cmd_sleep(["0"]).is_ok()
+        assert cmd_sleep(["0.001"]).is_ok()
+        assert cmd_sleep(["0.001s", "0m"]).is_ok()
+        assert !cmd_sleep([]).is_ok()
+        assert !cmd_sleep(["not-a-number"]).is_ok()
+        assert !cmd_sleep(["-1"]).is_ok()
+    }
+}
+
+test "posix dispatch and is_posix_builtin cover all 10 new utilities" {
+    provide { std.sys.MemFs, MockPosixProcess, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ctx = PosixContext.new("/w")
+        assert is_posix_builtin("tee")
+        assert is_posix_builtin("env")
+        assert is_posix_builtin("sort")
+        assert is_posix_builtin("join")
+        assert is_posix_builtin("tr")
+        assert is_posix_builtin("rmdir")
+        assert is_posix_builtin("ln")
+        assert is_posix_builtin("printf")
+        assert is_posix_builtin("nohup")
+        assert is_posix_builtin("sleep")
+        assert !is_posix_builtin("not-a-real-posix-cmd")
+
+        let p = dispatch(ctx.clone(), "printf", ["%s", "ok"])
+        assert p is .Some(out) && out.text() == "ok"
+
+        let s = run_builtin(ctx, "sleep", ["0"])
+        assert s is .Some(out) && out.is_ok()
     }
 }

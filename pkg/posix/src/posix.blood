@@ -5,10 +5,11 @@ pub struct PosixContext {
     pub cwd: str = ".",
     pub stdin: Vec<u8> = [],
     pub path_env: str = "",
+    pub env_vars: Map<str, str> = Map.new(),
 }
 
 pub fn PosixContext.new(cwd: str) -> PosixContext {
-    PosixContext { cwd: cwd.clone(), stdin: [], path_env: "" }
+    PosixContext { cwd: cwd.clone(), stdin: [], path_env: "", env_vars: Map.new() }
 }
 
 /// Output returned by a portable POSIX utility.
@@ -43,9 +44,39 @@ pub fn PosixOutput.error_text(out: PosixOutput) -> str {
     std.text.from_utf8_lossy(out.stderr)
 }
 
+/// Returns `true` if `name` is a supported portable POSIX utility in `vaelshell.posix`.
+pub fn is_posix_builtin(name: str) -> bool {
+    name == "echo"
+        || name == "cat"
+        || name == "mkdir"
+        || name == "touch"
+        || name == "rm"
+        || name == "cp"
+        || name == "mv"
+        || name == "ls"
+        || name == "stat"
+        || name == "head"
+        || name == "tail"
+        || name == "wc"
+        || name == "grep"
+        || name == "basename"
+        || name == "dirname"
+        || name == "which"
+        || name == "tee"
+        || name == "env"
+        || name == "sort"
+        || name == "join"
+        || name == "tr"
+        || name == "rmdir"
+        || name == "ln"
+        || name == "printf"
+        || name == "nohup"
+        || name == "sleep"
+}
+
 /// Dispatches a portable POSIX utility by name. Returns `.None` if `name` is not
 /// a supported utility in `vaelshell.posix`.
-pub fn dispatch(ctx: PosixContext, name: str, args: Vec<str>) -> Option<PosixOutput> needs { std.sys.Fs } {
+pub fn dispatch(ctx: PosixContext, name: str, args: Vec<str>) -> Option<PosixOutput> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if name == "echo" { return .Some(cmd_echo(args)) }
     if name == "cat" { return .Some(cmd_cat(ctx, args)) }
     if name == "mkdir" { return .Some(cmd_mkdir(ctx, args)) }
@@ -62,7 +93,22 @@ pub fn dispatch(ctx: PosixContext, name: str, args: Vec<str>) -> Option<PosixOut
     if name == "basename" { return .Some(cmd_basename(args)) }
     if name == "dirname" { return .Some(cmd_dirname(args)) }
     if name == "which" { return .Some(cmd_which(ctx, args)) }
+    if name == "tee" { return .Some(cmd_tee(ctx, args)) }
+    if name == "env" { return .Some(cmd_env(ctx, args)) }
+    if name == "sort" { return .Some(cmd_sort(ctx, args)) }
+    if name == "join" { return .Some(cmd_join(ctx, args)) }
+    if name == "tr" { return .Some(cmd_tr(ctx, args)) }
+    if name == "rmdir" { return .Some(cmd_rmdir(ctx, args)) }
+    if name == "ln" { return .Some(cmd_ln(ctx, args)) }
+    if name == "printf" { return .Some(cmd_printf(args)) }
+    if name == "nohup" { return .Some(cmd_nohup(ctx, args)) }
+    if name == "sleep" { return .Some(cmd_sleep(args)) }
     .None
+}
+
+/// Alias for `dispatch` to run a portable POSIX builtin by name.
+pub fn run_builtin(ctx: PosixContext, name: str, args: Vec<str>) -> Option<PosixOutput> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    dispatch(ctx, name, args)
 }
 
 priv fn resolve(cwd: str, path: str) -> str {

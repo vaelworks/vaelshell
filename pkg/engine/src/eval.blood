@@ -93,7 +93,7 @@ pub struct Evaluator {
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
-pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let stmts = parse_program(src)?
     check_program(stmts)?
     eval_stmts_root(stmts, opts)?
@@ -238,7 +238,7 @@ pub fn Evaluator.prompt(ev: Evaluator) -> str {
 }
 
 /// Evaluates one chunk of source inside a persistent `Evaluator` session (preserving variables, functions, cwd, env, and history).
-pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     ev.stdout_buf.clear()
     ev.stderr_buf.clear()
     let stmts = parse_program(src)?
@@ -258,12 +258,12 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
     }
 }
 
-pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let ev = Evaluator.new(opts)
     eval_stmts_with_evaluator(stmts, mut ev)?
 }
 
-priv fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let final_val = Value.Void
     let exit_code = 0i32
     let exec_res: Option<VshError> = try {
@@ -413,7 +413,7 @@ priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, val: Value) fails { V
     fail .RuntimeError { code: 1i64, message: "undeclared variable '${name}'", trace: [] }
 }
 
-fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     if new_scope {
         ev.push_scope()
     }
@@ -446,7 +446,7 @@ fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bo
     .Normal(last_val)
 }
 
-priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
             if init is .Some(expr) {
@@ -900,7 +900,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
     }
 }
 
-priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     match expr {
         .StrLit(s) => Value.Str(s.clone()),
         .InterpStr(raw) => Value.Str(ev.interpolate_str(raw)?),
@@ -1269,7 +1269,7 @@ priv fn cmp_str(op: str, a: str, b: str) -> bool {
     a >= b
 }
 
-priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let out = std.bytes.Bytes.new()
     let len = raw.len()
     let i = 0u64
@@ -1375,7 +1375,7 @@ priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { st
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
     ev.capture_depth += 1u64
     let stmts = parse_program(inner)?
@@ -1406,7 +1406,7 @@ priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs {
     text[0u64..end].clone()
 }
 
-priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     // Parse NAME [op word] where op is one of :-, -, :=, =, :+, +, :?, ?
     let len = inner.len()
     let i = 0u64
@@ -1606,7 +1606,7 @@ priv fn Evaluator.resolve_interp_path(ev: Evaluator, path: str) -> Value {
 
 // --- Format & method builtins ---
 
-priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     if args.is_empty() {
         fail .RuntimeError { code: 1i64, message: "${ns}.${method} expects 1 argument", trace: [] }
     }
@@ -1629,7 +1629,7 @@ priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args
     fail .RuntimeError { code: 1i64, message: "unknown method '${ns}.${method}'", trace: [] }
 }
 
-priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     if method == "len" || method == "length" {
         return Value.Long(value_length(recv))
     }
@@ -1697,7 +1697,7 @@ priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, 
 
 // --- Builtin & User Function Calls (Expression Style) ---
 
-fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     if name == "builtin" {
         fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
     }
@@ -2749,7 +2749,7 @@ priv fn Evaluator.invoke_user_fn(
     named: Map<str, Value>,
     raw_args: Vec<Value>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     ev.push_scope()
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: Value.List(raw_args.clone()), assigned: true })
 
@@ -2906,7 +2906,7 @@ priv fn Evaluator.eval_command(
     redirects: Vec<Redirect>,
     piped_in: Option<Value>,
     builtin_only: bool,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     ev.set_last_code(0i64)
     ev.history_items.push(name.clone())
 
@@ -3275,7 +3275,7 @@ priv fn Evaluator.dispatch_cmd_to_user_fn(
     fdef: FnDef,
     args: Vec<CmdArg>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let positional: Vec<Value> = []
     let named: Map<str, Value> = Map.new()
     let raw_args: Vec<Value> = []
@@ -3366,7 +3366,7 @@ priv fn resolve_alias(params: Vec<FnParam>, short_flag: str) -> Option<str> {
     .None
 }
 
-priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let wrote_file = false
     for r in redirects {
         if r.kind == .StdoutTrunc || r.kind == .BothTrunc {
@@ -3397,7 +3397,7 @@ priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirect
     val.clone()
 }
 
-priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     if name == "true" {
         ev.set_last_code(0i64)
         return .Some(Value.Bool(true))
@@ -3485,7 +3485,7 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
     .None
 }
 
-priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let stdin_bytes: Vec<u8> = match piped_in {
         .Some(v) => std.bytes.of_str(Value.to_text(v)),
         .None => [],
@@ -3494,6 +3494,7 @@ priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str
         cwd: ev.cwd.clone(),
         stdin: stdin_bytes,
         path_env: ev.env_vars.lookup("PATH") ?? "",
+        env_vars: ev.env_vars.clone(),
     }
     if vaelshell.posix.dispatch(ctx, name, args) is .Some(out) {
         ev.set_last_code(out.code.to_i64())
@@ -3536,7 +3537,7 @@ priv fn resolve_path(cwd: str, path: str) -> str {
     std.path.normalize(std.path.join(cwd, path))
 }
 
-priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let dest = if target.is_empty() {
         ev.env_vars.lookup("HOME") ?? "."
     } else if target == "-" {
@@ -3548,12 +3549,12 @@ priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys
     ev.change_dir_with_hooks(resolved, "cd", false)?
 }
 
-priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let resolved = ev.resolve_user_path(target)
     ev.change_dir_with_hooks(resolved, "pushd", true)?
 }
 
-priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     if ev.dir_stack.is_empty() {
         ev.last_code = 1i64
         fail .RuntimeError { code: 1i64, message: "popd: directory stack empty", trace: [] }
@@ -3588,7 +3589,7 @@ priv fn Evaluator.remove_cd_hook(mut ev: Evaluator, handle: i64) -> bool {
     removed
 }
 
-priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     match cb {
         .ClosureVal { params, body } => ev.invoke_closure(params, body, call_vals)?,
         .FnRef(fname) => {
@@ -3602,7 +3603,7 @@ priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<V
     }
 }
 
-priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let old = ev.cwd.clone()
     let target = initial_target.clone()
 
@@ -3769,7 +3770,7 @@ priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
     }
 }
 
-fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     ev.push_scope()
     for i in 0..params.len() {
         let v = if i < call_vals.len() { call_vals[i].clone() } else { Value.Undefined }
@@ -3789,7 +3790,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     name: str,
     args: Vec<CmdArg>,
     piped_in: Option<Value>,
-) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let is_pipe_builtin = name == "length"
         || name == "first"
         || name == "contains"
@@ -5068,7 +5069,7 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
 /// Loads a `module.vshm` manifest, resolves its typed `dep`/`deps` dependencies,
 /// executes all listed `files` in a shared private scope, and exposes exported functions/vars
 /// according to Option 2 (manifest allowlist if non-empty, otherwise `export fn`/`export let`/`export var`/`export const`).
-priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let canon_dir = std.path.normalize(mdir)
     if ev.loading_modules.contains(canon_dir) {
         fail .RuntimeError { code: 1i64, message: "import: circular module dependency detected for '${canon_dir}'", trace: [] }
@@ -5087,7 +5088,7 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     }
 }
 
-priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -5295,7 +5296,7 @@ priv fn Evaluator.import_module_stmts(
     allow_fns: Vec<str>,
     allow_vars: Vec<str>,
     selected: Vec<str>,
-) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let keyword_exported_vars: Vec<str> = []
     let keyword_exported_fns: Vec<str> = []
     let all_mod_vars: Vec<str> = []

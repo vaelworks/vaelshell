@@ -1,7 +1,7 @@
 namespace vaelshell.repl
 
 /// Runs an interactive VaelShell REPL session reading lines from `std.sys.Stdio`.
-pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let repl_opts = opts.clone()
     repl_opts.stream_stdout = true
     let ev = vaelshell.engine.Evaluator.new(repl_opts)

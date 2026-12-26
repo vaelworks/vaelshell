@@ -187,7 +187,7 @@ Inside commands and double-quoted strings, variables use `$` (`$x`, `${x}`, `${e
 When a command/call statement executes `name ...`:
 1. **Functions in scope** (user-defined `fn` and builtin functions).
 2. **External executable on `PATH`** (or explicit path), launched directly via `neotales.exec`.
-3. **Optional POSIX fallback builtins** (`echo`, `cat`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `which`, `printf`, `sleep`) — **disabled by default on Unix, enabled by default on Windows**, and toggleable via CLI/runtime flag.
+3. **Optional POSIX fallback builtins** (`echo`, `cat`, `mkdir`, `touch`, `rm`, `cp`, `mv`, `ls`, `stat`, `head`, `tail`, `wc`, `grep`, `basename`, `dirname`, `which`, `tee`, `env`, `sort`, `join`, `tr`, `rmdir`, `ln`, `printf`, `nohup`, `sleep`) — **disabled by default on Unix, enabled by default on Windows**, and toggleable via CLI/runtime flag.
 4. **Error** (`code: 127`, command not found).
 
 ### Function Declarations, Call Styles, Options & Attributes

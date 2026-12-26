@@ -1,0 +1,1313 @@
+namespace vaelshell.posix
+
+priv fn extra_resolve(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() || cwd == "." {
+        return std.path.normalize(path.clone())
+    }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn extra_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn extra_basename(p: str) -> str {
+    let parts = p.split("/")
+    let idx = parts.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if !parts[idx].is_empty() {
+            return parts[idx].clone()
+        }
+    }
+    p.clone()
+}
+
+priv fn extra_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { buf.push_byte(b + 32u8) } else { buf.push_byte(b) }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn exit_to_code(status: std.sys.Exit) -> i32 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => 1i32,
+    }
+}
+
+priv fn append_bytes_to_file(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let existing: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(existing.view_of())
+    buf.push_bytes(data.view_of())
+    let combined = std.bytes.Bytes.into_vec(move buf)
+    try {
+        std.sys.Fs.write(path, combined)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `tee [-a|--append] [FILE ...]`
+/// Writes `ctx.stdin` to each specified file (truncating by default, or appending with `-a`)
+/// and returns `ctx.stdin` unchanged on stdout.
+pub fn cmd_tee(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let append = false
+    let files: Vec<str> = []
+    let parsing_flags = true
+    for a in args {
+        if parsing_flags {
+            if a == "--" { parsing_flags = false; continue }
+            if a == "-a" || a == "--append" { append = true; continue }
+        }
+        files.push(a.clone())
+    }
+    for f in files {
+        if f == "-" { continue }
+        let p = extra_resolve(ctx.cwd, f)
+        let ok = if append {
+            append_bytes_to_file(p, ctx.stdin.clone())
+        } else {
+            try {
+                std.sys.Fs.write(p, ctx.stdin.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if !ok {
+            return PosixOutput.err(1i32, "tee: ${f}: failed to write")
+        }
+    }
+    PosixOutput { code: 0i32, stdout: ctx.stdin.clone(), stderr: [] }
+}
+
+/// `env [-i] [-u NAME]... [NAME=VALUE]... [COMMAND [ARG...]]`
+/// Prints sorted `KEY=VALUE` lines when no command is given, or runs `COMMAND`
+/// with the modified environment via `std.sys.Process`.
+pub fn cmd_env(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Process } {
+    let env_map = ctx.env_vars.clone()
+    let i = 0u64
+    let parsing_flags = true
+    while i < args.len() {
+        let a = args[i]
+        if parsing_flags {
+            if a == "--" {
+                i += 1u64
+                parsing_flags = false
+                continue
+            }
+            if a == "-i" || a == "-" || a == "--ignore-environment" {
+                env_map = Map.new()
+                i += 1u64
+                continue
+            }
+            if a == "-u" {
+                if i + 1u64 >= args.len() {
+                    return PosixOutput.err(125i32, "env: option requires an argument -- 'u'")
+                }
+                let _ = env_map.remove(args[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--unset=") {
+                let key = a[8u64..a.len()].clone()
+                let _ = env_map.remove(key)
+                i += 1u64
+                continue
+            }
+            if a.starts_with("-u") && a.len() > 2u64 {
+                let key = a[2u64..a.len()].clone()
+                let _ = env_map.remove(key)
+                i += 1u64
+                continue
+            }
+            if a.starts_with("-") && a.len() > 1u64 {
+                return PosixOutput.err(125i32, "env: invalid option -- '${a}'")
+            }
+            parsing_flags = false
+        }
+        // Check for KEY=VALUE assignment
+        let eq_pos = find_byte(a, 61u8)
+        if eq_pos is .Some(pos) && pos > 0u64 {
+            let k = a[0u64..pos].clone()
+            let v = a[(pos + 1u64)..a.len()].clone()
+            env_map.insert(k, v)
+            i += 1u64
+            continue
+        }
+        break
+    }
+
+    if i >= args.len() {
+        let keys = env_map.keys()
+        keys.sort()
+        let out = std.bytes.Bytes.new()
+        for k in keys {
+            if env_map.lookup(k) is .Some(v) {
+                out.push_str("${k}=${v}\n")
+            }
+        }
+        return PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+    }
+
+    let program = args[i].clone()
+    let cmd = std.sys.command(program.clone())
+    let j = i + 1u64
+    while j < args.len() {
+        std.sys.arg(mut cmd, args[j])
+        j += 1u64
+    }
+    if !ctx.cwd.is_empty() && ctx.cwd != "." {
+        std.sys.in_dir(mut cmd, ctx.cwd)
+    }
+    let env_entries: Vec<str> = []
+    let keys = env_map.keys()
+    for k in keys {
+        if env_map.lookup(k) is .Some(v) {
+            env_entries.push("${k}=${v}")
+        }
+    }
+    cmd.env = Option.Some(env_entries)
+
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let code = if kind == std.sys.IoKind.Denied { 126i32 } else { 127i32 }
+            return PosixOutput.err(code, "env: '${program}': ${kind.message()}")
+        },
+    }
+    let Some(res) = out_opt else {
+        return PosixOutput.err(127i32, "env: '${program}': failed to execute")
+    }
+    PosixOutput {
+        code: exit_to_code(res.status),
+        stdout: std.bytes.of_str(res.stdout),
+        stderr: std.bytes.of_str(res.stderr),
+    }
+}
+
+priv fn find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+/// `sort [-r] [-n] [-u] [-f] [-k FIELD] [FILE ...]`
+/// Sorts lines from file argument(s) or `ctx.stdin`.
+pub fn cmd_sort(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let reverse = false
+    let numeric = false
+    let unique = false
+    let fold_case = false
+    let key_field = 0u64
+    let files: Vec<str> = []
+    let i = 0u64
+    let parsing_flags = true
+    while i < args.len() {
+        let a = args[i]
+        if parsing_flags {
+            if a == "--" { parsing_flags = false; i += 1u64; continue }
+            if a == "-k" {
+                if i + 1u64 >= args.len() {
+                    return PosixOutput.err(2i32, "sort: option requires an argument -- 'k'")
+                }
+                let parsed = parse_sort_key_field(args[i + 1u64])
+                let Some(kf) = parsed else {
+                    return PosixOutput.err(2i32, "sort: invalid key specification '${args[i + 1u64]}'")
+                }
+                key_field = kf
+                i += 2u64
+                continue
+            }
+            if a.starts_with("-k") && a.len() > 2u64 {
+                let spec = a[2u64..a.len()].clone()
+                let parsed = parse_sort_key_field(spec)
+                let Some(kf) = parsed else {
+                    return PosixOutput.err(2i32, "sort: invalid key specification '${spec}'")
+                }
+                key_field = kf
+                i += 1u64
+                continue
+            }
+            if a.starts_with("-") && a.len() > 1u64 {
+                let valid = true
+                for j in 1..a.len() {
+                    let c = a.byte(j)
+                    if c != 114u8 && c != 110u8 && c != 117u8 && c != 102u8 {
+                        valid = false
+                        break
+                    }
+                }
+                if valid {
+                    for j in 1..a.len() {
+                        let c = a.byte(j)
+                        if c == 114u8 { reverse = true }
+                        if c == 110u8 { numeric = true }
+                        if c == 117u8 { unique = true }
+                        if c == 102u8 { fold_case = true }
+                    }
+                    i += 1u64
+                    continue
+                }
+                return PosixOutput.err(2i32, "sort: invalid option -- '${a}'")
+            }
+        }
+        files.push(a.clone())
+        i += 1u64
+    }
+
+    let lines: Vec<str> = []
+    if files.is_empty() {
+        let txt = std.text.from_utf8_lossy(ctx.stdin)
+        for ln in txt.lines() { lines.push(ln.clone()) }
+    } else {
+        for f in files {
+            if f == "-" {
+                let txt = std.text.from_utf8_lossy(ctx.stdin)
+                for ln in txt.lines() { lines.push(ln.clone()) }
+            } else {
+                let p = extra_resolve(ctx.cwd, f)
+                let txt_opt: Option<str> = try {
+                    Option.Some(std.sys.Fs.read_text(p)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                    std.Malformed { .. } => Option.None,
+                }
+                let Some(txt) = txt_opt else {
+                    return PosixOutput.err(2i32, "sort: cannot read: ${f}: No such file or unreadable")
+                }
+                for ln in txt.lines() { lines.push(ln.clone()) }
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return PosixOutput.ok_empty()
+    }
+
+    let sorted = sort_merge(lines, reverse, numeric, fold_case, key_field)
+    let out = std.bytes.Bytes.new()
+    let prev_written = false
+    let prev_line = ""
+    for ln in sorted {
+        if unique && prev_written {
+            if sort_cmp(prev_line, ln, false, numeric, fold_case, key_field) == 0i32 {
+                continue
+            }
+        }
+        out.push_str("${ln}\n")
+        prev_line = ln.clone()
+        prev_written = true
+    }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+priv fn parse_sort_key_field(spec: str) -> Option<u64> {
+    let end = 0u64
+    while end < spec.len() {
+        let b = spec.byte(end)
+        if b >= 48u8 && b <= 57u8 { end += 1u64 } else { break }
+    }
+    if end == 0u64 { return .None }
+    let num_str = spec[0u64..end].clone()
+    let n = std.num.parse_u64(num_str) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n == 0u64 { return .None }
+    .Some(n)
+}
+
+priv fn split_whitespace_fields(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let i = 0u64
+    while i < line.len() {
+        while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+            i += 1u64
+        }
+        if i >= line.len() { break }
+        let start = i
+        while i < line.len() && line.byte(i) != 32u8 && line.byte(i) != 9u8 {
+            i += 1u64
+        }
+        fields.push(line[start..i].clone())
+    }
+    fields
+}
+
+priv fn sort_extract_key(line: str, key_field: u64) -> str {
+    if key_field == 0u64 { return line.clone() }
+    let fields = split_whitespace_fields(line)
+    let idx = key_field - 1u64
+    if idx < fields.len() { fields[idx].clone() } else { "" }
+}
+
+priv fn parse_leading_number(s: str) -> f64 {
+    let t = s.trim()
+    if t.is_empty() { return 0.0 }
+    let end = 0u64
+    if t.byte(0u64) == 45u8 || t.byte(0u64) == 43u8 { end = 1u64 }
+    let seen_dot = false
+    let seen_digit = false
+    while end < t.len() {
+        let b = t.byte(end)
+        if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            end += 1u64
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit { return 0.0 }
+    std.num.parse_f64(t[0u64..end].clone()) catch { std.Malformed { .. } => 0.0 }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
+    0i32
+}
+
+priv fn sort_cmp(a: str, b: str, reverse: bool, numeric: bool, fold_case: bool, key_field: u64) -> i32 {
+    let ka = sort_extract_key(a, key_field)
+    let kb = sort_extract_key(b, key_field)
+    let c = if numeric {
+        let na = parse_leading_number(ka)
+        let nb = parse_leading_number(kb)
+        if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+    } else if fold_case {
+        cmp_str_lex(extra_ascii_lower(ka), extra_ascii_lower(kb))
+    } else {
+        cmp_str_lex(ka, kb)
+    }
+    if reverse { -c } else { c }
+}
+
+priv fn sort_merge(items: Vec<str>, reverse: bool, numeric: bool, fold_case: bool, key_field: u64) -> Vec<str> {
+    if items.len() <= 1u64 { return items.clone() }
+    let mid = items.len() / 2u64
+    let left_in: Vec<str> = []
+    let right_in: Vec<str> = []
+    for i in 0..mid { left_in.push(items[i].clone()) }
+    for i in mid..items.len() { right_in.push(items[i].clone()) }
+    let left = sort_merge(left_in, reverse, numeric, fold_case, key_field)
+    let right = sort_merge(right_in, reverse, numeric, fold_case, key_field)
+    let res: Vec<str> = []
+    let li = 0u64
+    let ri = 0u64
+    while li < left.len() && ri < right.len() {
+        let c = sort_cmp(left[li], right[ri], reverse, numeric, fold_case, key_field)
+        if c <= 0i32 {
+            res.push(left[li].clone())
+            li += 1u64
+        } else {
+            res.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() { res.push(left[li].clone()); li += 1u64 }
+    while ri < right.len() { res.push(right[ri].clone()); ri += 1u64 }
+    res
+}
+
+/// `join [-t CHAR] [-1 FIELD] [-2 FIELD] [-i] FILE1 FILE2`
+/// Relational join of two files on a common field (1-based, default field 1, default whitespace).
+pub fn cmd_join(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let delim = ""
+    let field1 = 1u64
+    let field2 = 1u64
+    let ignore_case = false
+    let files: Vec<str> = []
+    let i = 0u64
+    let parsing_flags = true
+    while i < args.len() {
+        let a = args[i]
+        if parsing_flags {
+            if a == "--" { parsing_flags = false; i += 1u64; continue }
+            if a == "-i" { ignore_case = true; i += 1u64; continue }
+            if a == "-t" {
+                if i + 1u64 >= args.len() {
+                    return PosixOutput.err(1i32, "join: option requires an argument -- 't'")
+                }
+                delim = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a.starts_with("-t") && a.len() > 2u64 {
+                delim = a[2u64..a.len()].clone()
+                i += 1u64
+                continue
+            }
+            if a == "-1" {
+                if i + 1u64 >= args.len() {
+                    return PosixOutput.err(1i32, "join: option requires an argument -- '1'")
+                }
+                let n = std.num.parse_u64(args[i + 1u64]) catch {
+                    std.Malformed { .. } => return PosixOutput.err(1i32, "join: invalid field number '${args[i + 1u64]}'"),
+                    std.Overflow { .. } => return PosixOutput.err(1i32, "join: invalid field number '${args[i + 1u64]}'"),
+                }
+                if n == 0u64 { return PosixOutput.err(1i32, "join: invalid field number '0'") }
+                field1 = n
+                i += 2u64
+                continue
+            }
+            if a == "-2" {
+                if i + 1u64 >= args.len() {
+                    return PosixOutput.err(1i32, "join: option requires an argument -- '2'")
+                }
+                let n = std.num.parse_u64(args[i + 1u64]) catch {
+                    std.Malformed { .. } => return PosixOutput.err(1i32, "join: invalid field number '${args[i + 1u64]}'"),
+                    std.Overflow { .. } => return PosixOutput.err(1i32, "join: invalid field number '${args[i + 1u64]}'"),
+                }
+                if n == 0u64 { return PosixOutput.err(1i32, "join: invalid field number '0'") }
+                field2 = n
+                i += 2u64
+                continue
+            }
+        }
+        files.push(a.clone())
+        i += 1u64
+    }
+
+    if files.len() < 2u64 {
+        return PosixOutput.err(1i32, "join: missing operand")
+    }
+    let txt1_opt = read_file_or_stdin(ctx.clone(), files[0u64])
+    let Some(txt1) = txt1_opt else {
+        return PosixOutput.err(1i32, "join: ${files[0u64]}: No such file or unreadable")
+    }
+    let txt2_opt = read_file_or_stdin(ctx, files[1u64])
+    let Some(txt2) = txt2_opt else {
+        return PosixOutput.err(1i32, "join: ${files[1u64]}: No such file or unreadable")
+    }
+
+    let out_delim = if delim.is_empty() { " " } else { delim.clone() }
+    let idx1 = field1 - 1u64
+    let idx2 = field2 - 1u64
+
+    // Index file2 rows by their join key
+    let f2_rows: Vec<Vec<str>> = []
+    let f2_keys: Vec<str> = []
+    for ln in txt2.lines() {
+        let fields = split_join_fields(ln, delim)
+        let k = if idx2 < fields.len() { fields[idx2].clone() } else { "" }
+        let cmp_k = if ignore_case { extra_ascii_lower(k) } else { k }
+        f2_rows.push(fields)
+        f2_keys.push(cmp_k)
+    }
+
+    let out = std.bytes.Bytes.new()
+    for ln in txt1.lines() {
+        let fields1 = split_join_fields(ln, delim)
+        if idx1 >= fields1.len() { continue }
+        let raw_key = fields1[idx1].clone()
+        let cmp_k1 = if ignore_case { extra_ascii_lower(raw_key) } else { raw_key.clone() }
+        for r in 0..f2_rows.len() {
+            if f2_keys[r] == cmp_k1 {
+                let parts: Vec<str> = []
+                parts.push(raw_key.clone())
+                for c1 in 0..fields1.len() {
+                    if c1 != idx1 { parts.push(fields1[c1].clone()) }
+                }
+                let fields2 = f2_rows[r]
+                for c2 in 0..fields2.len() {
+                    if c2 != idx2 { parts.push(fields2[c2].clone()) }
+                }
+                out.push_str("${std.text.join(parts, out_delim)}\n")
+            }
+        }
+    }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+priv fn read_file_or_stdin(ctx: PosixContext, file: str) -> Option<str> needs { std.sys.Fs } {
+    if file == "-" {
+        return .Some(std.text.from_utf8_lossy(ctx.stdin))
+    }
+    let p = extra_resolve(ctx.cwd, file)
+    try {
+        Option.Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn split_join_fields(line: str, delim: str) -> Vec<str> {
+    if delim.is_empty() {
+        return split_whitespace_fields(line)
+    }
+    line.split(delim)
+}
+
+/// `tr [-c|-C] [-d] [-s] SET1 [SET2]`
+/// Translates, squeezes, and/or deletes characters from `ctx.stdin`.
+pub fn cmd_tr(ctx: PosixContext, args: Vec<str>) -> PosixOutput {
+    let delete_mode = false
+    let squeeze_mode = false
+    let complement = false
+    let operands: Vec<str> = []
+    let parsing_flags = true
+    for a in args {
+        if parsing_flags {
+            if a == "--" { parsing_flags = false; continue }
+            if a.starts_with("-") && a.len() > 1u64 {
+                let valid = true
+                for j in 1..a.len() {
+                    let c = a.byte(j)
+                    if c != 100u8 && c != 115u8 && c != 99u8 && c != 67u8 {
+                        valid = false
+                        break
+                    }
+                }
+                if valid {
+                    for j in 1..a.len() {
+                        let c = a.byte(j)
+                        if c == 100u8 { delete_mode = true }
+                        if c == 115u8 { squeeze_mode = true }
+                        if c == 99u8 || c == 67u8 { complement = true }
+                    }
+                    continue
+                }
+                return PosixOutput.err(1i32, "tr: invalid option -- '${a}'")
+            }
+        }
+        operands.push(a.clone())
+    }
+
+    if operands.is_empty() {
+        return PosixOutput.err(1i32, "tr: missing operand")
+    }
+    let set1_raw = tr_expand_set(operands[0u64])
+    let set1 = if complement { tr_complement_set(set1_raw) } else { set1_raw }
+
+    if delete_mode {
+        let squeeze_set: Vec<u8> = if squeeze_mode && operands.len() >= 2u64 {
+            tr_expand_set(operands[1u64])
+        } else {
+            []
+        }
+        let out = std.bytes.Bytes.new()
+        let has_prev = false
+        let prev = 0u8
+        for b in ctx.stdin {
+            if bytes_contains(set1, b) { continue }
+            if squeeze_mode && bytes_contains(squeeze_set, b) && has_prev && prev == b {
+                continue
+            }
+            out.push_byte(b)
+            prev = b
+            has_prev = true
+        }
+        return PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+    }
+
+    if operands.len() == 1u64 {
+        if !squeeze_mode {
+            return PosixOutput.err(1i32, "tr: missing operand after '${operands[0u64]}'")
+        }
+        let out = std.bytes.Bytes.new()
+        let has_prev = false
+        let prev = 0u8
+        for b in ctx.stdin {
+            if bytes_contains(set1, b) && has_prev && prev == b {
+                continue
+            }
+            out.push_byte(b)
+            prev = b
+            has_prev = true
+        }
+        return PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+    }
+
+    let set2 = tr_expand_set(operands[1u64])
+    if set2.is_empty() {
+        return PosixOutput.err(1i32, "tr: when not truncating set1, string2 must be non-empty")
+    }
+
+    let out = std.bytes.Bytes.new()
+    let has_prev = false
+    let prev = 0u8
+    for b in ctx.stdin {
+        let mapped = b
+        let idx = bytes_last_index(set1, b)
+        if idx is .Some(pos) {
+            let s2_idx = if pos < set2.len() { pos } else { set2.len() - 1u64 }
+            mapped = set2[s2_idx]
+        }
+        if squeeze_mode && bytes_contains(set2, mapped) && has_prev && prev == mapped {
+            continue
+        }
+        out.push_byte(mapped)
+        prev = mapped
+        has_prev = true
+    }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+priv fn bytes_contains(xs: Vec<u8>, target: u8) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn bytes_last_index(xs: Vec<u8>, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..xs.len() {
+        if xs[i] == target { found = .Some(i) }
+    }
+    found
+}
+
+priv fn tr_complement_set(xs: Vec<u8>) -> Vec<u8> {
+    let res: Vec<u8> = []
+    for n in 0u64..256u64 {
+        let b = n.to_u8()
+        if !bytes_contains(xs, b) {
+            res.push(b)
+        }
+    }
+    res
+}
+
+priv fn tr_push_class(mut out: Vec<u8>, cls: str) -> bool {
+    if cls == "lower" {
+        for n in 97u64..123u64 { out.push(n.to_u8()) }
+        return true
+    }
+    if cls == "upper" {
+        for n in 65u64..91u64 { out.push(n.to_u8()) }
+        return true
+    }
+    if cls == "digit" {
+        for n in 48u64..58u64 { out.push(n.to_u8()) }
+        return true
+    }
+    if cls == "alpha" {
+        for n in 65u64..91u64 { out.push(n.to_u8()) }
+        for n in 97u64..123u64 { out.push(n.to_u8()) }
+        return true
+    }
+    if cls == "alnum" {
+        for n in 48u64..58u64 { out.push(n.to_u8()) }
+        for n in 65u64..91u64 { out.push(n.to_u8()) }
+        for n in 97u64..123u64 { out.push(n.to_u8()) }
+        return true
+    }
+    if cls == "space" {
+        out.push(9u8)
+        out.push(10u8)
+        out.push(11u8)
+        out.push(12u8)
+        out.push(13u8)
+        out.push(32u8)
+        return true
+    }
+    if cls == "blank" {
+        out.push(9u8)
+        out.push(32u8)
+        return true
+    }
+    if cls == "xdigit" {
+        for n in 48u64..58u64 { out.push(n.to_u8()) }
+        for n in 65u64..71u64 { out.push(n.to_u8()) }
+        for n in 97u64..103u64 { out.push(n.to_u8()) }
+        return true
+    }
+    if cls == "punct" {
+        for n in 33u64..48u64 { out.push(n.to_u8()) }
+        for n in 58u64..65u64 { out.push(n.to_u8()) }
+        for n in 91u64..97u64 { out.push(n.to_u8()) }
+        for n in 123u64..127u64 { out.push(n.to_u8()) }
+        return true
+    }
+    false
+}
+
+priv fn tr_decode_one(s: str, pos: u64) -> (u8, u64) {
+    let b = s.byte(pos)
+    if b == 92u8 && pos + 1u64 < s.len() {
+        let nx = s.byte(pos + 1u64)
+        if nx == 110u8 { return (10u8, pos + 2u64) }
+        if nx == 116u8 { return (9u8, pos + 2u64) }
+        if nx == 114u8 { return (13u8, pos + 2u64) }
+        if nx == 92u8 { return (92u8, pos + 2u64) }
+        if nx == 97u8 { return (7u8, pos + 2u64) }
+        if nx == 98u8 { return (8u8, pos + 2u64) }
+        if nx == 102u8 { return (12u8, pos + 2u64) }
+        if nx == 118u8 { return (11u8, pos + 2u64) }
+        if nx == 48u8 { return (0u8, pos + 2u64) }
+        return (nx, pos + 2u64)
+    }
+    (b, pos + 1u64)
+}
+
+priv fn tr_expand_set(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        // Check POSIX character class [:name:]
+        if i + 4u64 < s.len() && s.byte(i) == 91u8 && s.byte(i + 1u64) == 58u8 {
+            let end = i + 2u64
+            let found_close = false
+            while end + 1u64 < s.len() {
+                if s.byte(end) == 58u8 && s.byte(end + 1u64) == 93u8 {
+                    found_close = true
+                    break
+                }
+                end += 1u64
+            }
+            if found_close {
+                let cls = s[(i + 2u64)..end].clone()
+                if tr_push_class(mut out, cls) {
+                    i = end + 2u64
+                    continue
+                }
+            }
+        }
+
+        let (c1, next1) = tr_decode_one(s, i)
+        if next1 + 1u64 < s.len() && s.byte(next1) == 45u8 {
+            let (c2, next2) = tr_decode_one(s, next1 + 1u64)
+            if c1 <= c2 {
+                let cur = c1.to_u64()
+                let lim = c2.to_u64()
+                while cur <= lim {
+                    out.push(cur.to_u8())
+                    cur += 1u64
+                }
+                i = next2
+                continue
+            }
+        }
+        out.push(c1)
+        i = next1
+    }
+    out
+}
+
+/// `rmdir [-p|--parents] [--ignore-fail-on-non-empty] DIR ...`
+/// Removes empty directories; fails with exit 1 if a target is non-empty or not a directory.
+pub fn cmd_rmdir(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs } {
+    let parents = false
+    let ignore_non_empty = false
+    let dirs: Vec<str> = []
+    let parsing_flags = true
+    for a in args {
+        if parsing_flags {
+            if a == "--" { parsing_flags = false; continue }
+            if a == "-p" || a == "--parents" { parents = true; continue }
+            if a == "--ignore-fail-on-non-empty" { ignore_non_empty = true; continue }
+        }
+        dirs.push(a.clone())
+    }
+    if dirs.is_empty() {
+        return PosixOutput.err(1i32, "rmdir: missing operand")
+    }
+    for raw in dirs {
+        if parents {
+            let cur = raw.clone()
+            while !cur.is_empty() && cur != "." && cur != "/" {
+                let p = extra_resolve(ctx.cwd, cur)
+                if remove_single_empty_dir(p, ignore_non_empty) is .Some(err) {
+                    return PosixOutput.err(1i32, "rmdir: failed to remove '${cur}': ${err}")
+                }
+                let next_parent = std.path.parent(cur) catch { NotFound { .. } => "" }
+                if next_parent == cur || next_parent == "." || next_parent == "/" || next_parent.is_empty() {
+                    break
+                }
+                cur = next_parent
+            }
+        } else {
+            let p = extra_resolve(ctx.cwd, raw)
+            if remove_single_empty_dir(p, ignore_non_empty) is .Some(err) {
+                return PosixOutput.err(1i32, "rmdir: failed to remove '${raw}': ${err}")
+            }
+        }
+    }
+    PosixOutput.ok_empty()
+}
+
+priv fn remove_single_empty_dir(path: str, ignore_non_empty: bool) -> Option<str> needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        return .Some("No such file or directory")
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let Some(entries) = entries_opt else {
+        return .Some("Not a directory")
+    }
+    if !entries.is_empty() {
+        if ignore_non_empty { return .None }
+        return .Some("Directory not empty")
+    }
+    let ok = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        return .Some("failed to remove directory")
+    }
+    .None
+}
+
+/// `ln [-s] [-f] TARGET [LINK_NAME]`
+/// Creates a hard link or symbolic link (`-s`), optionally overwriting an existing destination (`-f`).
+pub fn cmd_ln(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs, std.sys.Process } {
+    let symbolic = false
+    let force = false
+    let operands: Vec<str> = []
+    let parsing_flags = true
+    for a in args {
+        if parsing_flags {
+            if a == "--" { parsing_flags = false; continue }
+            if a == "-s" || a == "--symbolic" { symbolic = true; continue }
+            if a == "-f" || a == "--force" { force = true; continue }
+            if a == "-sf" || a == "-fs" { symbolic = true; force = true; continue }
+        }
+        operands.push(a.clone())
+    }
+    if operands.is_empty() {
+        return PosixOutput.err(1i32, "ln: missing file operand")
+    }
+    let target = operands[0u64].clone()
+    let link_raw = if operands.len() >= 2u64 {
+        operands[1u64].clone()
+    } else {
+        extra_basename(target)
+    }
+    let link_path = extra_resolve(ctx.cwd, link_raw)
+    if extra_is_dir(link_path) {
+        link_path = std.path.join(link_path, extra_basename(target))
+    }
+
+    let ex = std.sys.Fs.exists(link_path) catch { std.sys.IoError { .. } => false }
+    if ex {
+        if force {
+            let rm_ok = try {
+                std.sys.Fs.remove(link_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !rm_ok {
+                return PosixOutput.err(1i32, "ln: cannot remove existing '${link_raw}'")
+            }
+        } else {
+            return PosixOutput.err(1i32, "ln: failed to create link '${link_raw}': File exists")
+        }
+    }
+
+    if symbolic {
+        let sym_err: Option<std.sys.IoKind> = try {
+            std.sys.Fs.symlink(target, link_path)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        if sym_err is .None {
+            return PosixOutput.ok_empty()
+        }
+        // Fallback via host command on Windows (or if Fs.symlink returned ENOSYS)
+        if std.os.windows() {
+            let src_resolved = extra_resolve(ctx.cwd, target)
+            let is_d = extra_is_dir(src_resolved)
+            let mk_cmd = if is_d {
+                "mklink /D \"${link_path}\" \"${target}\""
+            } else {
+                "mklink \"${link_path}\" \"${target}\""
+            }
+            let cmd = std.sys.Command.win_shell("cmd.exe", mk_cmd)
+            let res_opt: Option<std.sys.Output> = try {
+                Option.Some(std.sys.Process.run_status(cmd)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    return PosixOutput.err(1i32, "ln: failed to run mklink: ${kind.message()}")
+                },
+            }
+            if res_opt is .Some(res) && exit_to_code(res.status) == 0i32 {
+                return PosixOutput.ok_empty()
+            }
+            return PosixOutput.err(1i32, "ln: failed to create symbolic link on Windows (requires Administrator privileges or Developer Mode)")
+        }
+        let Some(k) = sym_err else { return PosixOutput.err(1i32, "ln: failed to create symbolic link") }
+        return PosixOutput.err(1i32, "ln: failed to create symbolic link '${link_raw}': ${k.message()}")
+    }
+
+    let src_path = extra_resolve(ctx.cwd, target)
+    let ok = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str(link_path))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return PosixOutput.err(1i32, "ln: failed to create hard link '${link_raw}': ${kind.message()}")
+        },
+    }
+    if !ok {
+        return PosixOutput.err(1i32, "ln: failed to create hard link '${link_raw}'")
+    }
+    PosixOutput.ok_empty()
+}
+
+/// `printf FORMAT [ARG ...]`
+/// Formats arguments according to POSIX `printf` format specifiers and escape sequences,
+/// repeating `FORMAT` while extra arguments remain.
+pub fn cmd_printf(args: Vec<str>) -> PosixOutput {
+    if args.is_empty() {
+        return PosixOutput.err(1i32, "printf: usage: printf format [arguments]")
+    }
+    let fmt = args[0u64]
+    let vals: Vec<str> = []
+    for k in 1..args.len() {
+        vals.push(args[k].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let arg_idx = 0u64
+    let first_pass = true
+    while first_pass || arg_idx < vals.len() {
+        first_pass = false
+        let start_arg = arg_idx
+        let i = 0u64
+        while i < fmt.len() {
+            let b = fmt.byte(i)
+            if b == 92u8 && i + 1u64 < fmt.len() {
+                let nx = fmt.byte(i + 1u64)
+                if nx == 110u8 { out.push_byte(10u8); i += 2u64; continue }
+                if nx == 116u8 { out.push_byte(9u8); i += 2u64; continue }
+                if nx == 114u8 { out.push_byte(13u8); i += 2u64; continue }
+                if nx == 92u8 { out.push_byte(92u8); i += 2u64; continue }
+                if nx == 34u8 { out.push_byte(34u8); i += 2u64; continue }
+                if nx == 39u8 { out.push_byte(39u8); i += 2u64; continue }
+                if nx == 97u8 { out.push_byte(7u8); i += 2u64; continue }
+                if nx == 98u8 { out.push_byte(8u8); i += 2u64; continue }
+                if nx == 102u8 { out.push_byte(12u8); i += 2u64; continue }
+                if nx == 118u8 { out.push_byte(11u8); i += 2u64; continue }
+                if nx == 101u8 { out.push_byte(27u8); i += 2u64; continue }
+                if nx == 48u8 { out.push_byte(0u8); i += 2u64; continue }
+                out.push_byte(nx)
+                i += 2u64
+                continue
+            }
+            if b == 37u8 {
+                if i + 1u64 < fmt.len() && fmt.byte(i + 1u64) == 37u8 {
+                    out.push_byte(37u8)
+                    i += 2u64
+                    continue
+                }
+                let j = i + 1u64
+                let left_align = false
+                let zero_pad = false
+                let show_plus = false
+                let space_sign = false
+                while j < fmt.len() {
+                    let fb = fmt.byte(j)
+                    if fb == 45u8 { left_align = true; j += 1u64 }
+                    else if fb == 48u8 { zero_pad = true; j += 1u64 }
+                    else if fb == 43u8 { show_plus = true; j += 1u64 }
+                    else if fb == 32u8 { space_sign = true; j += 1u64 }
+                    else if fb == 35u8 { j += 1u64 }
+                    else { break }
+                }
+                let width = 0u64
+                if j < fmt.len() && fmt.byte(j) == 42u8 {
+                    let w_arg = if arg_idx < vals.len() { vals[arg_idx] } else { "0" }
+                    arg_idx += 1u64
+                    width = std.num.parse_u64(w_arg.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                    j += 1u64
+                } else {
+                    let ws = j
+                    while j < fmt.len() && fmt.byte(j) >= 48u8 && fmt.byte(j) <= 57u8 { j += 1u64 }
+                    if j > ws {
+                        width = std.num.parse_u64(fmt[ws..j].clone()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                    }
+                }
+                let has_prec = false
+                let prec = 0u64
+                if j < fmt.len() && fmt.byte(j) == 46u8 {
+                    has_prec = true
+                    j += 1u64
+                    if j < fmt.len() && fmt.byte(j) == 42u8 {
+                        let p_arg = if arg_idx < vals.len() { vals[arg_idx] } else { "0" }
+                        arg_idx += 1u64
+                        prec = std.num.parse_u64(p_arg.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                        j += 1u64
+                    } else {
+                        let ps = j
+                        while j < fmt.len() && fmt.byte(j) >= 48u8 && fmt.byte(j) <= 57u8 { j += 1u64 }
+                        if j > ps {
+                            prec = std.num.parse_u64(fmt[ps..j].clone()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                        }
+                    }
+                }
+                if j >= fmt.len() {
+                    out.push_byte(37u8)
+                    i += 1u64
+                    continue
+                }
+                let spec = fmt.byte(j)
+                let raw_arg = if arg_idx < vals.len() { vals[arg_idx].clone() } else { "" }
+                arg_idx += 1u64
+
+                let formatted = printf_format_spec(spec, raw_arg, has_prec, prec, show_plus, space_sign)
+                let padded = printf_apply_width(formatted, width, left_align, zero_pad && !left_align && spec != 115u8 && spec != 99u8)
+                out.push_str(padded)
+                i = j + 1u64
+                continue
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        if arg_idx == start_arg { break }
+    }
+    PosixOutput { code: 0i32, stdout: std.bytes.Bytes.into_vec(move out), stderr: [] }
+}
+
+priv fn printf_format_spec(spec: u8, raw_arg: str, has_prec: bool, prec: u64, show_plus: bool, space_sign: bool) -> str {
+    // %s
+    if spec == 115u8 {
+        if has_prec && prec < raw_arg.len() {
+            return raw_arg[0u64..prec].clone()
+        }
+        return raw_arg.clone()
+    }
+    // %c
+    if spec == 99u8 {
+        if raw_arg.is_empty() { return "" }
+        return raw_arg[0u64..1u64].clone()
+    }
+    // %d or %i
+    if spec == 100u8 || spec == 105u8 {
+        let n = std.num.parse_i64(raw_arg.trim()) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        if n < 0i64 { return "${n}" }
+        if show_plus { return "+${n}" }
+        if space_sign { return " ${n}" }
+        return "${n}"
+    }
+    // %u
+    if spec == 117u8 {
+        let n = std.num.parse_u64(raw_arg.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        return "${n}"
+    }
+    // %x or %X
+    if spec == 120u8 || spec == 88u8 {
+        let n = std.num.parse_u64(raw_arg.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        return format_radix_u64(n, 16u64, spec == 88u8)
+    }
+    // %o
+    if spec == 111u8 {
+        let n = std.num.parse_u64(raw_arg.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        return format_radix_u64(n, 8u64, false)
+    }
+    // %f or %F
+    if spec == 102u8 || spec == 70u8 {
+        let f = std.num.parse_f64(raw_arg.trim()) catch { std.Malformed { .. } => 0.0 }
+        let p = if has_prec { prec } else { 6u64 }
+        return format_fixed_f64(f, p, show_plus, space_sign)
+    }
+    raw_arg.clone()
+}
+
+priv fn format_radix_u64(val: u64, base: u64, upper: bool) -> str {
+    let n = val
+    if n == 0u64 { return "0" }
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev: Vec<u8> = []
+    while n > 0u64 {
+        let rem = n % base
+        rev.push(digits.byte(rem))
+        n = n / base
+    }
+    let out = std.bytes.Bytes.new()
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(rev[idx])
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn format_fixed_f64(val: f64, prec: u64, show_plus: bool, space_sign: bool) -> str {
+    let neg = val < 0.0
+    let abs_v = if neg { -val } else { val }
+    let p_clamped = if prec > 12u64 { 12u64 } else { prec }
+    let scale = 1u64
+    for _ in 0..p_clamped { scale = scale * 10u64 }
+    let scaled_f = abs_v * scale.to_f64() + 0.5
+    let total = scaled_f.to_u64()
+    let int_part = total / scale
+    let frac_part = total % scale
+
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte(45u8) }
+    else if show_plus { out.push_byte(43u8) }
+    else if space_sign { out.push_byte(32u8) }
+    out.push_str("${int_part}")
+    if p_clamped > 0u64 {
+        out.push_byte(46u8)
+        let frac_str = "${frac_part}"
+        let pad = if p_clamped > frac_str.len() { p_clamped - frac_str.len() } else { 0u64 }
+        for _ in 0..pad { out.push_byte(48u8) }
+        out.push_str(frac_str)
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn printf_apply_width(s: str, width: u64, left_align: bool, zero_pad: bool) -> str {
+    if width <= s.len() { return s.clone() }
+    let pad = width - s.len()
+    let out = std.bytes.Bytes.new()
+    if left_align {
+        out.push_str(s)
+        for _ in 0..pad { out.push_byte(32u8) }
+    } else if zero_pad && !s.is_empty() && (s.byte(0u64) == 45u8 || s.byte(0u64) == 43u8 || s.byte(0u64) == 32u8) {
+        out.push_byte(s.byte(0u64))
+        for _ in 0..pad { out.push_byte(48u8) }
+        out.push_str(s[1u64..s.len()].clone())
+    } else {
+        let ch = if zero_pad { 48u8 } else { 32u8 }
+        for _ in 0..pad { out.push_byte(ch) }
+        out.push_str(s)
+    }
+    out.to_str() catch { std.Malformed { .. } => s }
+}
+
+/// `nohup COMMAND [ARG ...]`
+/// Executes `COMMAND` in a platform-safe way and appends combined stdout/stderr to `nohup.out`
+/// in `ctx.cwd`.
+pub fn cmd_nohup(ctx: PosixContext, args: Vec<str>) -> PosixOutput needs { std.sys.Fs, std.sys.Process } {
+    let idx = 0u64
+    if idx < args.len() && args[idx] == "--" { idx += 1u64 }
+    if idx >= args.len() {
+        return PosixOutput.err(125i32, "nohup: missing operand")
+    }
+    let program = args[idx].clone()
+    let cmd = std.sys.command(program.clone())
+    let j = idx + 1u64
+    while j < args.len() {
+        std.sys.arg(mut cmd, args[j])
+        j += 1u64
+    }
+    if !ctx.cwd.is_empty() && ctx.cwd != "." {
+        std.sys.in_dir(mut cmd, ctx.cwd)
+    }
+    let keys = ctx.env_vars.keys()
+    if !keys.is_empty() {
+        let env_entries: Vec<str> = []
+        for k in keys {
+            if ctx.env_vars.lookup(k) is .Some(v) {
+                env_entries.push("${k}=${v}")
+            }
+        }
+        cmd.env = Option.Some(env_entries)
+    }
+
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let code = if kind == std.sys.IoKind.Denied { 126i32 } else { 127i32 }
+            return PosixOutput.err(code, "nohup: failed to run command '${program}': ${kind.message()}")
+        },
+    }
+    let Some(res) = out_opt else {
+        return PosixOutput.err(127i32, "nohup: failed to run command '${program}'")
+    }
+
+    let combined = std.bytes.Bytes.new()
+    combined.push_str(res.stdout)
+    combined.push_str(res.stderr)
+    let log_path = extra_resolve(ctx.cwd, "nohup.out")
+    let _ = append_bytes_to_file(log_path, std.bytes.Bytes.into_vec(move combined))
+
+    PosixOutput { code: exit_to_code(res.status), stdout: [], stderr: [] }
+}
+
+/// `sleep NUMBER[SUFFIX]...`
+/// Pauses for the sum of the specified durations (optional suffix `s`, `m`, `h`, `d`).
+pub fn cmd_sleep(args: Vec<str>) -> PosixOutput needs { std.sys.Clock } {
+    if args.is_empty() {
+        return PosixOutput.err(1i32, "sleep: missing operand")
+    }
+    let total_secs = 0.0
+    for raw in args {
+        let parsed = parse_sleep_duration(raw)
+        let Some(secs) = parsed else {
+            return PosixOutput.err(1i32, "sleep: invalid time interval '${raw}'")
+        }
+        total_secs = total_secs + secs
+    }
+    if total_secs <= 0.0 {
+        return PosixOutput.ok_empty()
+    }
+    let ns_f = total_secs * 1000000000.0
+    let ns = if ns_f >= 9223372036854774784.0 {
+        std.i64.MAX.to_u64()
+    } else {
+        ns_f.to_u64()
+    }
+    if ns > 0u64 {
+        std.sys.Clock.sleep(std.time.nanos(ns))
+    }
+    PosixOutput.ok_empty()
+}
+
+priv fn parse_sleep_duration(raw: str) -> Option<f64> {
+    if raw.is_empty() { return .None }
+    let mult: f64 = 1.0
+    let num_end = raw.len()
+    let last = raw.byte(raw.len() - 1u64)
+    if last == 115u8 { mult = 1.0; num_end -= 1u64 }
+    else if last == 109u8 { mult = 60.0; num_end -= 1u64 }
+    else if last == 104u8 { mult = 3600.0; num_end -= 1u64 }
+    else if last == 100u8 { mult = 86400.0; num_end -= 1u64 }
+
+    if num_end == 0u64 { return .None }
+    let num_str = raw[0u64..num_end].clone()
+    let seen_dot = false
+    let seen_digit = false
+    for i in 0..num_str.len() {
+        let b = num_str.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+    }
+    if !seen_digit { return .None }
+    let val = std.num.parse_f64(num_str) catch { std.Malformed { .. } => return .None }
+    if val < 0.0 { return .None }
+    .Some(val * mult)
+}

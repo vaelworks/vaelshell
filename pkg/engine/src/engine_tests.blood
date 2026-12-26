@@ -5,7 +5,7 @@ priv fn test_opts() -> RunOptions {
 }
 
 test "variables mutability and definite assignment" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 x := "hello"
 x = "world"
@@ -40,7 +40,7 @@ test "checker rejects use before assign and elif" {
 }
 
 test "records spread destructure typedef and path traversal" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 typedef User {
   name: string
@@ -62,7 +62,7 @@ println "$name:$age:$item0"
 }
 
 test "functions dual call styles aliases defaults args and [in] piping" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 fn my-func(
   @alias("a")
@@ -102,7 +102,7 @@ println "$c1|$c2|$c3|$c4|$c5|$c6"
 }
 
 test "try result ok fail and catch" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 res := try { false }
 good := ok("yes")
@@ -120,7 +120,7 @@ println "$(res.is_err())|$(good.is_ok())|$(bad.is_err())|$caught"
 }
 
 test "for loops slices ranges and flexible switch" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 let xs = [10, 20, 30, 40, 50]
 var sum := 0
@@ -148,7 +148,7 @@ println "$sum|$rsum|$label"
 }
 
 test "json yaml toml ini roundtrip and file as array of strings" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work")?
         let out = eval_source(r#"
 import std/json
@@ -172,14 +172,14 @@ println "$(yobj.name)|$(tobj.ver)|$(ini_obj.app.port)|$(len(flines))|$(flines[1]
 }
 
 test "backslash line continuation and chaining && ||" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source("true \\\n  && println \"ok\" \\\n  || println \"no\"\nfalse || println \"recovered\"\n", test_opts())?
         assert out.stdout == "ok\nrecovered\n"
     }
 }
 
 test "export unset auto env fallback and string-only enforcement" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 export MYVAR="test"
 export OTHER := "hello"
@@ -206,7 +206,7 @@ println "$a|$b|$c|$d|$e"
 }
 
 test "strings escapes backticks bash env interp bracket format and subexprs" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 import std/json
 let lit = 'line1
@@ -230,7 +230,7 @@ println "$bt|$env_def|$sub|$(implicit-ret(6))|$(len(esc))"
 }
 
 test "match ternary closures compound assign index assign builtins and secret" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 var list := ["alpha"]
 $list += "beta"
@@ -271,7 +271,7 @@ println "$txt|$(mp["other"])|$has_tes|$has_ci|$idx|$joined|$sz|$m|$redacted|$exp
 }
 
 test "host global attributes index-of/join blocks first predicates alias prompts and script args" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work/sub")?
         std.sys.write_text("/work/hello.txt", "hi")?
         std.sys.Stdio.Capture.feed_text("alice\n")
@@ -305,7 +305,7 @@ println "$host.version.SEMVER|$host.version.MAJOR|$host.prompt|$(args[0])|$p_res
 }
 
 test "cd pwd cwd pushd and popd directory navigation" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work/a/b")?
         std.sys.Fs.make_dir_all("/work/c")?
         let out = eval_source(r#"
@@ -328,7 +328,7 @@ println "$p0|$p1|$p2|$p3|$p4"
 }
 
 test "add-cd-hook pre/post path override and rm-cd-hook" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work/a")?
         std.sys.Fs.make_dir_all("/work/redirected")?
         std.sys.Fs.make_dir_all("/work/b")?
@@ -365,7 +365,7 @@ println "$isf|$isd"
 }
 
 test "globals object read-only args/host and builtin: namespace" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work/sub")?
         let opts = RunOptions {
             runtime_types: true,
@@ -431,7 +431,7 @@ println "$globals.counter|$(globals.args[0])|$globals.host.version.SEMVER|$s1|$p
 }
 
 test "unions generic fn spread rest params append prepend mutable slice and ordered_map" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 import std/json
 fn wrap<T>($x: T | list[T]) string {
@@ -467,7 +467,7 @@ println "$u1|$u2|$c1|$l_str|$backing1|$sl_len|$om_json"
 }
 
 test "csv tsv headers no-headers columns and read/write-file encodings" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work")?
         let out = eval_source(r#"
 import std/csv
@@ -501,7 +501,7 @@ println "$(r0.name)|$(r0.zip)|$(no_hdr[1][0])|$(named[0].b)|$(tsv_rows[0].v)|$(b
 }
 
 test "format-table with column-to-field mapping and ordered records" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 let users = [
   { id: 1, name: "Ada", zip: "00123" },
@@ -515,7 +515,7 @@ print $tbl
 }
 
 test "semver parse emit bump compare LAST_EXIT_CODE tilde source module and import" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/home/u/proj")?
         std.sys.write_text("/home/u/lib.vsh", "let sourced_val = \"from-home\"\n")?
         let out = eval_source(r#"
@@ -553,7 +553,7 @@ test "module.vshm manifest multi-file import, allowlist privacy, and vsh pkg syn
     assert spec.version == "v1.2.0"
     assert spec.subpath == "lib/mod1"
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/mods/mod1")?
         std.sys.write_text("/mods/mod1/module.vshm", "export module {\n  name: \"mod1\",\n  version: \"0.1.0\",\n  files: [\"helpers.vsh\", \"mod.vsh\"],\n  functions: [],\n  vars: []\n}\n")?
         std.sys.write_text("/mods/mod1/helpers.vsh", "let secret_inner = \"hidden\"\nfn inner-helper() string { \"from-helper\" }\n")?
@@ -578,7 +578,7 @@ println "$t|$bob|$priv_check"
 }
 
 test "std/json gating, std/log color formatting, and std/datetime operations" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // Without `import std/json`, parse-json fails cleanly
         let unimported = eval_source("res := try { '{}' | parse-json }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert unimported.stdout == "true\n"
@@ -607,7 +607,7 @@ println "$d0|$d1|$d2|$local_dt|$back_utc"
 }
 
 test "std/ansi style emit-code, csv/ini gating, and versioned/selective imports" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // csv and ini require import std/csv and import std/ini
         let no_csv = eval_source("res := try { 'a,b\n1,2' | parse-csv }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert no_csv.stdout == "true\n"
@@ -655,7 +655,7 @@ println "$r|$h|$rgb|$f1|$f2|$c1|$c2"
 }
 
 test "SCRIPT_FILE SCRIPT_DIR automatic vars and std/paths utilities" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work/scripts")?
         std.sys.Fs.make_dir_all("/mods/phelper")?
         std.sys.write_text("/mods/phelper/module.vshm", "export module {\n  name: \"phelper\",\n  version: \"0.1.0\",\n  files: [\"mod.vsh\"]\n}\n")?
@@ -694,7 +694,7 @@ println "$SCRIPT_DIR|$SCRIPT_FILE|$mod_dir|$mod_file|$h1|$starts_first|$h2|$res_
 }
 
 test "global is-elevated builtin across call, command, and builtin: forms" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let root_out = eval_source(r#"
 export EUID := "0"
 let a = is-elevated()
@@ -718,7 +718,7 @@ println "$a|$b|$c|$code_user"
 }
 
 test "std/winreg gating, platform guard, and reg query parser" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // Without `import std/winreg`, reg-exists fails with gating error
         let ungated = eval_source("res := try { reg-exists \"HKCU\\\\Software\" }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert ungated.stdout == "true\n"
@@ -815,7 +815,7 @@ try {
 }
 
 test "std/ansi color capability detection and set-color-mode" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // Without `import std/ansi`, color-mode fails cleanly
         let ungated = eval_source("res := try { color-mode() }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert ungated.stdout == "true\n"
@@ -876,7 +876,7 @@ println "$m_dumb|$e_dumb|$m_vt100|$m_256|$s_256.enabled,$s_256.mode,$s_256.level
 }
 
 test "path-based command execution and cross-platform shebang with optional UTF-8 BOM" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work/scripts")?
         std.sys.write_text("/work/scripts/hello", "#!/usr/bin/env vsh\nprintln \"hi:$$($$args[0]):$$SCRIPT_FILE\"\n")?
 
@@ -904,7 +904,7 @@ test "path-based command execution and cross-platform shebang with optional UTF-
 }
 
 test "std/workers lifecycle, stdout/stderr capture, and bounded queue-work" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // Without `import std/workers`, add-work fails cleanly
         let ungated = eval_source("res := try { add-work({ |_| 1 }) }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert ungated.stdout == "true\n"
@@ -982,7 +982,7 @@ println "$pre1.state|$pre1.name|$started1|$w1.state|$w1.result|$w1_out_ok|$w1.st
 }
 
 test "std/progress status-line, progress-bar, spinner, and carriage-return output" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // Without `import std/progress` or `import std/ansi`, progress-bar fails cleanly
         let ungated = eval_source("res := try { progress-bar(1, 10) }\nprintln \"$(res.is_err())\"\n", test_opts())?
         assert ungated.stdout == "true\n"
@@ -1019,7 +1019,7 @@ println "|CHECK:$f0|$f1|$sl|$p1|$p2|$su|$sd_ok|$sd_fail"
 }
 
 test "std/help with @help and @example on functions and parameters" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         // Without `import std/help`, help and help-info fail cleanly
         let ungated = eval_source("r1 := try { help() }\nr2 := try { help-info(\"x\") }\nprintln \"$(r1.is_err())|$(r2.is_err())\"\n", test_opts())?
         assert ungated.stdout == "true|true\n"
@@ -1088,7 +1088,7 @@ println "INFO:$info.name|$(length $info.examples)|$p0.name|$p0.type|$p0.index|$p
 }
 
 test "list-functions, get-function, list-modules, and get-module scope introspection" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 let before_parse = get-function("parse-json")
 let before_list = list-functions "parse-*"
@@ -1194,7 +1194,7 @@ test "semver-satisfies range matching" {
     assert !semver_satisfies_range("1.5.0", "!=1.5.0")?
 
     // Script-level std/semver exposure (call + command + pipeline + get-module)
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let out = eval_source(r#"
 import std/semver
 let a = semver-satisfies("1.4.2", "^1.0.0")
@@ -1209,7 +1209,7 @@ println "$a|$b|$c|$d|$(contains $sm.functions 'semver-satisfies')"
 }
 
 test "module.vshm typed dependencies, SemVer range resolution, and std engine version check" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/mods/helper@1.1.0")?
         std.sys.write_text("/mods/helper@1.1.0/module.vshm", "export module {\n  name: \"helper\",\n  version: \"1.1.0\",\n  files: [\"mod.vsh\"]\n}\n")?
         std.sys.write_text("/mods/helper@1.1.0/mod.vsh", "export fn helper-ver() string { \"1.1.0\" }\n")?
@@ -1294,5 +1294,45 @@ let r = '{"k":42}' | parse-json
 println "$r.k"
 "#, test_opts())?
         assert std_ok.stdout == "42\n"
+    }
+}
+
+priv layer NotFoundProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "posix fallbacks wire env_vars and new utilities while preserving core join" {
+    provide { std.sys.MemFs, std.sys.Env.Test, NotFoundProcess, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work")?
+        let out = eval_source(r#"
+export VSH_TEST_KEY := "hello-posix"
+let e = $(env -u PATH)
+let p = $(printf "%s:%04d" "num" "7")
+let t = $(echo -n "hello" | tr "a-z" "A-Z")
+let s = $(printf "b\na\nc\n" | sort)
+let teed = $(echo -n "tee-data" | tee out.txt)
+sleep 0.001
+mkdir -p d1/d2
+rmdir -p d1/d2
+let j = [1, 2, 3] | join ","
+let has_env = $e | contains "VSH_TEST_KEY=hello-posix"
+println "$p|$t|$j|$has_env|$teed"
+"#, test_opts())?
+        assert out.stdout.contains("VSH_TEST_KEY=hello-posix\n")
+        assert out.stdout.contains("a\nb\nc\n")
+        assert out.stdout.ends_with("num:0007|HELLO|1,2,3|true|tee-data\n")
+        assert std.sys.Fs.read_text("/work/out.txt")? == "tee-data"
+        assert !std.sys.Fs.exists("/work/d1")?
     }
 }

@@ -7,7 +7,7 @@ pub fn main() -> u8 {
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if args.is_empty() {
         return vaelshell.repl.run_repl(vaelshell.engine.RunOptions.default())
     }

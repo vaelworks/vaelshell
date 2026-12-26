@@ -852,6 +852,11 @@ priv fn Parser.parse_command_or_expr(mut p: Parser) -> Expr fails { VshError } {
         }
     }
 
+    // Allow `env` as a command (`env`, `env -u PATH`, `env FOO=1 cmd`) when not accessing `env.KEY`
+    if p.peek().kind == .KwEnv && p.peek_at(1u64).kind != .Dot {
+        return p.parse_command()?
+    }
+
     // Allow dash-prefixed alias commands like `-f "file"`, `-d "dir"`, or `-` (`alias("-", "cd -")`)
     if p.peek().kind == .Minus {
         let nx = p.peek_at(1u64)
