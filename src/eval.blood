@@ -38,6 +38,7 @@ priv struct FnDef {
     params: Vec<FnParam>,
     return_type: Option<TypeHint>,
     body: Vec<Stmt>,
+    module_id: str,
 }
 
 priv struct CdHook {
@@ -57,7 +58,7 @@ priv enum Flow {
 pub struct Evaluator {
     priv scopes: Vec<Map<str, Slot>>,
     priv funcs: Map<str, FnDef>,
-    priv modules: Map<str, Vec<Stmt>>,
+    priv mod_priv_funcs: Map<str, Map<str, FnDef>>,
     priv aliases: Map<str, str>,
     priv history_items: Vec<str>,
     priv cd_hooks: Vec<CdHook>,
@@ -151,7 +152,7 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
     let ev = Evaluator {
         scopes: [Map.new()],
         funcs: Map.new(),
-        modules: Map.new(),
+        mod_priv_funcs: Map.new(),
         aliases: Map.new(),
         history_items: [],
         cd_hooks: [],
@@ -497,6 +498,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 params: params.clone(),
                 return_type: return_type.clone(),
                 body: body.clone(),
+                module_id: "",
             }
             ev.funcs.insert(name.clone(), move def)
             .Normal(Value.Void)
@@ -659,15 +661,11 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         .ContinueStmt { .. } => .Continuing,
         .FallthroughStmt { .. } => .FallingThrough,
         .BlockStmt { body, .. } => ev.exec_block_stmts(body, true)?,
-        .ModuleStmt { name, body, .. } => {
-            ev.modules.insert(name.clone(), body.clone())
-            .Normal(Value.Void)
+        .ModuleManifest { manifest, .. } => {
+            let v = ev.eval_expr(manifest, .None)?
+            .Normal(v)
         },
         .ImportStmt { path, .. } => {
-            if ev.modules.lookup(path) is .Some(mbody) {
-                ev.import_module_body(mbody)?
-                return .Normal(Value.Void)
-            }
             if path.starts_with("std/") {
                 let mod_name = path[4u64..path.len()].clone()
                 let known_std = mod_name == "json"
@@ -683,8 +681,23 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     return .Normal(Value.Void)
                 }
             }
-            // Check device modules directory ($VSH_MODULES_DIR or ~/.vsh/modules)
             let mod_dir = resolve_modules_dir(ev.env_vars)
+
+            // 1. Check for `module.vshm` manifest in device modules dir or local dir
+            let manifest_dirs: Vec<str> = [
+                std.path.join(mod_dir, path),
+                ev.resolve_user_path(path),
+            ]
+            for mdir in manifest_dirs {
+                let mfile = std.path.join(mdir, "module.vshm")
+                let ex = std.sys.Fs.exists(mfile) catch { std.sys.IoError { .. } => false }
+                if ex && !check_is_dir(ev.cwd, mfile) {
+                    ev.import_module_manifest(mdir, mfile)?
+                    return .Normal(Value.Void)
+                }
+            }
+
+            // 2. Fallback: single-file module in modules dir or local path
             let candidates: Vec<str> = [
                 std.path.join(std.path.join(mod_dir, path), "mod.vsh"),
                 std.path.join(std.path.join(mod_dir, path), "index.vsh"),
@@ -708,21 +721,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${found_path}'", trace: [] },
             }
             let stmts = parse_program(src)?
-            // If file defines a `module <path> { ... }`, register and import it; else import top-level exports
-            let had_mod = false
-            for s in stmts {
-                match s {
-                    .ModuleStmt { name, body, .. } => {
-                        ev.modules.insert(name.clone(), body.clone())
-                        ev.import_module_body(body.clone())?
-                        had_mod = true
-                    },
-                    _ => (),
-                }
-            }
-            if !had_mod {
-                ev.import_module_body(stmts)?
-            }
+            ev.import_module_stmts(stmts, [], [])?
             .Normal(Value.Void)
         },
         .SourceStmt { path, .. } => {
@@ -2272,7 +2271,24 @@ priv fn Evaluator.invoke_user_fn(
         ev.define_slot(p.name.clone(), Slot { kind: .Var, type_hint: p.type_hint.clone(), value: val, assigned: true })
     }
 
+    // If this function belongs to an imported module, temporarily expose its module's private functions
+    let saved_funcs: Option<Map<str, FnDef>> = if !fdef.module_id.is_empty() {
+        if ev.mod_priv_funcs.lookup(fdef.module_id) is .Some(mpf) {
+            let prev = ev.funcs.clone()
+            let mkeys = mpf.keys_view()
+            for mk in mkeys {
+                if mpf.lookup(mk) is .Some(mfd) {
+                    ev.funcs.insert(mk.clone(), mfd)
+                }
+            }
+            .Some(prev)
+        } else { .None }
+    } else { .None }
+
     let fl = ev.exec_block_stmts(fdef.body, false)?
+    if saved_funcs is .Some(prev) {
+        ev.funcs = prev
+    }
     ev.pop_scope()
     let ret = match fl {
         .Normal(v) => v,
@@ -3829,11 +3845,79 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
     }
 }
 
-/// Executes a module body in an isolated scope and exposes its `export fn`/`export let`/`export var`/`export const`
-/// declarations into the caller's scope (non-exported declarations stay private to the module).
-priv fn Evaluator.import_module_body(mut ev: Evaluator, body: Vec<Stmt>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
-    let exported_vars: Vec<str> = []
-    let exported_fns: Vec<str> = []
+/// Loads a `module.vshm` manifest, executes all listed `files` in a shared private scope,
+/// and exposes exported functions/vars according to Option 2 (manifest allowlist if non-empty,
+/// otherwise `export fn`/`export let`/`export var`/`export const` declarations).
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let msrc = std.sys.Fs.read_text(mfile) catch {
+        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
+    }
+    let mstmts = parse_program(msrc)?
+    let manifest_val = Value.Undefined
+    for s in mstmts {
+        match s {
+            .ModuleManifest { manifest, .. } => {
+                manifest_val = ev.eval_expr(manifest, .None)?
+                break
+            },
+            _ => (),
+        }
+    }
+    let mrec = match manifest_val {
+        .Record(m) => m,
+        _ => fail .RuntimeError { code: 1i64, message: "import: '${mfile}' must contain 'export module { ... }'", trace: [] },
+    }
+
+    let files: Vec<str> = match mrec.lookup("files") ?? Value.List([]) {
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(Value.to_text(x.clone())) }
+            out
+        },
+        _ => [],
+    }
+    let allow_fns: Vec<str> = match mrec.lookup("functions") ?? Value.List([]) {
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(Value.to_text(x.clone())) }
+            out
+        },
+        _ => [],
+    }
+    let allow_vars: Vec<str> = match mrec.lookup("vars") ?? Value.List([]) {
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(Value.to_text(x.clone())) }
+            out
+        },
+        _ => [],
+    }
+
+    let all_stmts: Vec<Stmt> = []
+    for rel in files {
+        let fpath = std.path.join(mdir, rel)
+        let fsrc = std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read module file '${fpath}'", trace: [] },
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${fpath}'", trace: [] },
+        }
+        let fstmts = parse_program(fsrc)?
+        for fs in fstmts { all_stmts.push(fs.clone()) }
+    }
+
+    ev.import_module_stmts(all_stmts, allow_fns, allow_vars)?
+}
+
+priv fn Evaluator.import_module_stmts(
+    mut ev: Evaluator,
+    body: Vec<Stmt>,
+    allow_fns: Vec<str>,
+    allow_vars: Vec<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let keyword_exported_vars: Vec<str> = []
+    let keyword_exported_fns: Vec<str> = []
+    let all_mod_vars: Vec<str> = []
+    let all_mod_fns: Vec<str> = []
     let prev_funcs = ev.funcs.clone()
 
     ev.push_scope()
@@ -3842,11 +3926,25 @@ priv fn Evaluator.import_module_body(mut ev: Evaluator, body: Vec<Stmt>) needs {
             .ExportDecl { decl, .. } => {
                 let inner = decl.get()
                 match inner.clone() {
-                    .FnDecl { name, .. } => exported_fns.push(name),
-                    .VarDecl { name, .. } => exported_vars.push(name),
+                    .FnDecl { name, .. } => {
+                        keyword_exported_fns.push(name.clone())
+                        all_mod_fns.push(name)
+                    },
+                    .VarDecl { name, .. } => {
+                        keyword_exported_vars.push(name.clone())
+                        all_mod_vars.push(name)
+                    },
                     _ => (),
                 }
                 let _ = ev.exec_stmt(inner)?
+            },
+            .FnDecl { name, .. } => {
+                all_mod_fns.push(name.clone())
+                let _ = ev.exec_stmt(s)?
+            },
+            .VarDecl { name, .. } => {
+                all_mod_vars.push(name.clone())
+                let _ = ev.exec_stmt(s)?
             },
             other => {
                 let _ = ev.exec_stmt(other)?
@@ -3854,26 +3952,54 @@ priv fn Evaluator.import_module_body(mut ev: Evaluator, body: Vec<Stmt>) needs {
         }
     }
 
-    // Extract exported variable slots before popping the module's private scope
+    let final_vars: Vec<str> = if allow_vars.is_empty() {
+        keyword_exported_vars
+    } else if allow_vars.contains("*") {
+        all_mod_vars
+    } else {
+        allow_vars
+    }
+    let final_fns: Vec<str> = if allow_fns.is_empty() {
+        keyword_exported_fns
+    } else if allow_fns.contains("*") {
+        all_mod_fns.clone()
+    } else {
+        allow_fns.clone()
+    }
+
     let top_idx = ev.scopes.len() - 1u64
     let mod_scope = ev.scopes[top_idx].clone()
     let extracted_slots: Vec<(str, Slot)> = []
-    for vn in exported_vars {
+    for vn in final_vars {
         if mod_scope.lookup(vn) is .Some(sl) {
             extracted_slots.push((vn.clone(), sl))
         }
     }
     ev.pop_scope()
 
-    // Bind exported variables into caller's scope
     for pair in extracted_slots {
         ev.define_slot(pair.0, pair.1)
     }
 
-    // Keep only previously existing functions + explicitly exported functions
+    let mod_id = "mod_${ev.mod_priv_funcs.len()}"
+    let mod_all_fns: Map<str, FnDef> = Map.new()
+    for fn_n in all_mod_fns {
+        if ev.funcs.lookup(fn_n) is .Some(fd) {
+            let tagged = FnDef {
+                name: fd.name,
+                params: fd.params,
+                return_type: fd.return_type,
+                body: fd.body,
+                module_id: mod_id.clone(),
+            }
+            mod_all_fns.insert(fn_n.clone(), tagged)
+        }
+    }
+    ev.mod_priv_funcs.insert(mod_id.clone(), mod_all_fns.clone())
+
     let next_funcs = prev_funcs
-    for fn_name in exported_fns {
-        if ev.funcs.lookup(fn_name) is .Some(fd) {
+    for fn_name in final_fns {
+        if mod_all_fns.lookup(fn_name) is .Some(fd) {
             next_funcs.insert(fn_name.clone(), fd)
         }
     }

@@ -93,7 +93,6 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { VshError } {
         .KwWhile => p.parse_while()?,
         .KwTry => p.parse_try_stmt()?,
         .KwImport => p.parse_import()?,
-        .KwModule => p.parse_module()?,
         .KwSource => p.parse_source()?,
         .KwReturn => {
             let t = p.advance()
@@ -244,13 +243,6 @@ priv fn Parser.parse_import(mut p: Parser) -> Stmt fails { VshError } {
     Stmt.ImportStmt { path: path, line: kw.line, col: kw.col }
 }
 
-priv fn Parser.parse_module(mut p: Parser) -> Stmt fails { VshError } {
-    let kw = p.advance()
-    let name = p.parse_module_path()?
-    let body = p.parse_block()?
-    Stmt.ModuleStmt { name: name, body: body, line: kw.line, col: kw.col }
-}
-
 priv fn Parser.parse_module_path(mut p: Parser) -> str fails { VshError } {
     let buf = std.bytes.Bytes.new()
     let first = p.expect(.Ident, "expected module path")?
@@ -272,8 +264,14 @@ priv fn Parser.parse_source(mut p: Parser) -> Stmt fails { VshError } {
 
 priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
     let kw = p.advance()
-    // Module exports: `export fn ...`, `export let ...`, `export var ...`, `export const ...`
     let nk = p.peek().kind
+    // Module manifest: `export module { name: ..., version: ..., files: [...], functions: [...], vars: [...] }`
+    if nk == .KwModule {
+        let _ = p.advance() // module
+        let rec = p.parse_record_lit()?
+        return Stmt.ModuleManifest { manifest: rec, line: kw.line, col: kw.col }
+    }
+    // Module exports: `export fn ...`, `export let ...`, `export var ...`, `export const ...`
     if nk == .KwFn {
         let decl = p.parse_fn_decl()?
         return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }

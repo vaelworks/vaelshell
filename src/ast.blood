@@ -186,7 +186,7 @@ pub enum Stmt {
     FallthroughStmt { line: u64, col: u64 },
     BlockStmt { body: Vec<Stmt>, line: u64, col: u64 },
     ImportStmt { path: str, line: u64, col: u64 },
-    ModuleStmt { name: str, body: Vec<Stmt>, line: u64, col: u64 },
+    ModuleManifest { manifest: Expr, line: u64, col: u64 },
     SourceStmt { path: Expr, line: u64, col: u64 },
     ExprStmt { expr: Expr, line: u64, col: u64 },
 }

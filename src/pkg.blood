@@ -73,7 +73,7 @@ pub fn resolve_modules_dir(env_vars: Map<str, str>) -> str {
 /// Handles `vsh pkg add|list|remove`.
 pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("Usage:\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list\n  vsh pkg remove <name>")
+        std.sys.Stdio.eprintln("Usage:\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list\n  vsh pkg update [name]\n  vsh pkg remove <name>\n  vsh pkg sync [dir]")
         return 2u8
     }
 
@@ -84,6 +84,58 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     let mod_dir = resolve_modules_dir(env_map)
 
     let sub = args[0u64]
+    if sub == "sync" {
+        let dir = if args.len() >= 2u64 { args[1u64].clone() } else { "." }
+        let res: Option<str> = try {
+            Option.Some(sync_module_manifest(dir)?)
+        } catch {
+            VshError.RuntimeError { message, .. } => {
+                std.sys.Stdio.eprintln("vsh pkg sync: ${message}")
+                Option.None
+            },
+            VshError.ParseError { line, col, message } => {
+                std.sys.Stdio.eprintln("vsh pkg sync: parse error at ${line}:${col}: ${message}")
+                Option.None
+            },
+            _ => Option.None,
+        }
+        if res is .Some(summary) {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${summary}\n"))? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+        return 1u8
+    }
+
+    if sub == "update" {
+        let targets: Vec<str> = if args.len() >= 2u64 {
+            [args[1u64].clone()]
+        } else {
+            let entries = std.sys.Fs.list(mod_dir) catch { std.sys.IoError { .. } => [] }
+            let names: Vec<str> = []
+            for e in entries { names.push(e.name.clone()) }
+            names
+        }
+        for name in targets {
+            let mpath = std.path.join(mod_dir, name)
+            let ok = try {
+                let out = neotales.exec.Command.new("git").args(["-C", mpath.clone(), "pull", "--ff-only"]).output()?
+                out.code == 0i32
+            } catch {
+                neotales.exec.ExecError.NotFound { .. } => false,
+                neotales.exec.ExecError.SpawnFailed { .. } => false,
+                neotales.exec.ExecError.NonZeroExit { .. } => false,
+                neotales.exec.ExecError.Timeout { .. } => false,
+                neotales.exec.ExecError.InvalidCommand { .. } => false,
+                neotales.exec.ExecError.IoError { .. } => false,
+                neotales.exec.ExecError.EmptyPipeline => false,
+                neotales.exec.ExecError.Utf8Error { .. } => false,
+            }
+            let status_line = if ok { "updated ${name}\n" } else { "skipped ${name} (not a git checkout)\n" }
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(status_line))? } catch { std.sys.IoError { .. } => () }
+        }
+        return 0u8
+    }
+
     if sub == "list" {
         let entries = std.sys.Fs.list(mod_dir) catch {
             std.sys.IoError { .. } => [],
@@ -217,4 +269,84 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
 
     std.sys.Stdio.eprintln("vsh pkg: unknown subcommand '${sub}'")
     2u8
+}
+
+/// Scans all `files` listed in `<dir>/module.vshm` for `export fn` and `export let`/`var`/`const`
+/// declarations and rewrites `<dir>/module.vshm` with updated `functions` and `vars` allowlists.
+pub fn sync_module_manifest(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let mfile = std.path.join(dir, "module.vshm")
+    let msrc = std.sys.Fs.read_text(mfile) catch {
+        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "cannot read '${mfile}'", trace: [] },
+        std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid UTF-8 in '${mfile}'", trace: [] },
+    }
+    let out = eval_source(msrc, RunOptions.default())?
+    let mrec = match out.value {
+        .Record(m) => m,
+        _ => fail .RuntimeError { code: 1i64, message: "'${mfile}' must contain 'export module { ... }'", trace: [] },
+    }
+
+    let mod_name = Value.to_text(mrec.lookup("name") ?? Value.Str("unnamed"))
+    let mod_ver = Value.to_text(mrec.lookup("version") ?? Value.Str("0.1.0"))
+    let files: Vec<str> = match mrec.lookup("files") ?? Value.List([]) {
+        .List(xs) => {
+            let fs: Vec<str> = []
+            for x in xs { fs.push(Value.to_text(x.clone())) }
+            fs
+        },
+        _ => [],
+    }
+
+    let fn_names: Vec<str> = []
+    let var_names: Vec<str> = []
+    for rel in files {
+        let fpath = std.path.join(dir, rel)
+        let fsrc = std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "cannot read module file '${fpath}'", trace: [] },
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid UTF-8 in '${fpath}'", trace: [] },
+        }
+        let fstmts = parse_program(fsrc)?
+        for s in fstmts {
+            match s {
+                .ExportDecl { decl, .. } => {
+                    match decl.get() {
+                        .FnDecl { name, .. } => {
+                            if !fn_names.contains(name) { fn_names.push(name) }
+                        },
+                        .VarDecl { name, .. } => {
+                            if !var_names.contains(name) { var_names.push(name) }
+                        },
+                        _ => (),
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("export module {\n")
+    buf.push_str("  name: ${stringify_json_value(Value.Str(mod_name.clone()))},\n")
+    buf.push_str("  version: ${stringify_json_value(Value.Str(mod_ver))},\n")
+    buf.push_str("  files: [\n")
+    for f in files {
+        buf.push_str("    ${stringify_json_value(Value.Str(f.clone()))},\n")
+    }
+    buf.push_str("  ],\n")
+    buf.push_str("  functions: [\n")
+    for fn_n in fn_names {
+        buf.push_str("    ${stringify_json_value(Value.Str(fn_n.clone()))},\n")
+    }
+    buf.push_str("  ],\n")
+    buf.push_str("  vars: [\n")
+    for vn in var_names {
+        buf.push_str("    ${stringify_json_value(Value.Str(vn.clone()))},\n")
+    }
+    buf.push_str("  ],\n")
+    buf.push_str("}\n")
+
+    let rendered = buf.to_str() catch { std.Malformed { .. } => "" }
+    std.sys.write_text(mfile, rendered) catch {
+        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write '${mfile}'", trace: [] },
+    }
+    "synced ${mod_name}: ${fn_names.len()} function(s), ${var_names.len()} var(s)"
 }

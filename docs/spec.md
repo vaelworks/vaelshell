@@ -396,36 +396,46 @@ let cfg = $ini_text | parse ini
 
 ---
 
-## 9. Modules & Package Manager (`vsh pkg`)
+## 9. Modules (`module.vshm`) & Package Manager (`vsh pkg`)
 
-Modules encapsulate private helpers and explicitly export functions and bindings with `export`:
+A VaelShell module is a directory with a `module.vshm` manifest and one or more flat `.vsh` files:
 
 ```vsh
-module mymod {
-  fn private-helper() string { "internal" }
-
-  export fn test() string {
-    private-helper()
-  }
-
-  export let bob := "test"
+// module.vshm
+export module {
+  name: "mod1",
+  version: "0.1.0",
+  files: [
+    "helpers.vsh",
+    "mod.vsh"
+  ],
+  functions: [
+    "test"
+  ],
+  vars: [
+    "bob"
+  ]
 }
-
-import mymod
-println "$bob:$(test())"
 ```
 
-### Installing Packages (`vsh pkg`)
+### Visibility Rules (Manifest + `export` Keyword)
+- Inside `.vsh` files, `export fn`, `export let`, `export var`, and `export const` mark public symbols; plain `fn`/`let`/`var` stay private to the module (shared across files listed in `files`).
+- If `module.vshm` specifies `functions: [...]` or `vars: [...]`, those lists act as the strict public allowlist (`"*"` exports all functions/vars in `files`).
+- If `functions` or `vars` is omitted (or empty), all `export fn` / `export let`/`var`/`const` items from `files` are exported automatically.
+
+### Installing & Maintaining Packages (`vsh pkg`)
 Packages are installed into the device modules directory (`$VSH_MODULES_DIR` or `~/.vsh/modules/`) using Git / GitHub:
 
 ```sh
 vsh pkg add gh:owner/repo@v1.0.0
 vsh pkg add gh:owner/repo@v1.0.0 --path lib/mod1
 vsh pkg list
+vsh pkg update [name]
 vsh pkg remove mod1
+vsh pkg sync [dir]      # scans `files` in module.vshm and updates `functions`/`vars` allowlists
 ```
 
-`import <name>` resolves in order: (1) in-memory `module` blocks, (2) built-in `std/*` modules, (3) installed modules in `$VSH_MODULES_DIR` / `~/.vsh/modules/`, and (4) local `.vsh` files.
+`import <name>` resolves in order: (1) built-in `std/*` modules, (2) `<modules_dir>/<name>/module.vshm`, (3) local `<name>/module.vsh` / `module.vshm`, and (4) local `.vsh` files.
 
 ---
 

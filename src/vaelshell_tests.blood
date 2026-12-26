@@ -540,21 +540,15 @@ let p_home = pwd()
 
 import std/json
 import std/util
-module std/help {
-  export fn help-banner() string {
-    "vaelshell-help"
-  }
-}
 import std/help
-let hb = help-banner()
 
-println "$v1.major.$v1.minor.$v1.patch|$v1.pre|$v1.build|$v1.prefix|$emitted|$lt_ok|$gt_ok|$code1|$code2|$sourced_val|$p_home|$hb"
+println "$v1.major.$v1.minor.$v1.patch|$v1.pre|$v1.build|$v1.prefix|$emitted|$lt_ok|$gt_ok|$code1|$code2|$sourced_val|$p_home"
 "#, test_opts())?
-        assert out.stdout == "1.2.3|alpha.1|build.9|v|v4.0.0|true|true|1:1|0|from-home|/home/u/proj|vaelshell-help\n"
+        assert out.stdout == "1.2.3|alpha.1|build.9|v|v4.0.0|true|true|1:1|0|from-home|/home/u/proj\n"
     }
 }
 
-test "module export fn/let privacy, device modules dir import, and pkg spec parsing" {
+test "module.vshm manifest multi-file import, allowlist privacy, and vsh pkg sync" {
     let spec = parse_pkg_spec("gh:vaelworks/tools@v1.2.0", "lib/mod1", "")?
     assert spec.url == "https://github.com/vaelworks/tools.git"
     assert spec.name == "mod1"
@@ -563,7 +557,17 @@ test "module export fn/let privacy, device modules dir import, and pkg spec pars
 
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/mods/mod1")?
-        std.sys.write_text("/mods/mod1/mod.vsh", "module mod1 {\n  let secret_inner = \"hidden\"\n  export fn test() string {\n    \"ok-from-mod1\"\n  }\n  export let bob := \"test\"\n}\n")?
+        std.sys.write_text("/mods/mod1/module.vshm", "export module {\n  name: \"mod1\",\n  version: \"0.1.0\",\n  files: [\"helpers.vsh\", \"mod.vsh\"],\n  functions: [],\n  vars: []\n}\n")?
+        std.sys.write_text("/mods/mod1/helpers.vsh", "let secret_inner = \"hidden\"\nfn inner-helper() string { \"from-helper\" }\n")?
+        std.sys.write_text("/mods/mod1/mod.vsh", "export fn test() string {\n  inner-helper()\n}\nexport let bob := \"test\"\n")?
+
+        // Sync updates module.vshm with `functions: ["test"]` and `vars: ["bob"]`
+        let sync_msg = sync_module_manifest("/mods/mod1")?
+        assert sync_msg.contains("1 function(s), 1 var(s)")
+        let updated_manifest = std.sys.Fs.read_text("/mods/mod1/module.vshm")?
+        assert updated_manifest.contains("\"test\"")
+        assert updated_manifest.contains("\"bob\"")
+
         let out = eval_source(r#"
 export VSH_MODULES_DIR := "/mods"
 import mod1
@@ -571,6 +575,6 @@ let t = test()
 let priv_check = is-undefined($secret_inner)
 println "$t|$bob|$priv_check"
 "#, test_opts())?
-        assert out.stdout == "ok-from-mod1|test|true\n"
+        assert out.stdout == "from-helper|test|true\n"
     }
 }
