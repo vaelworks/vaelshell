@@ -1,0 +1,8 @@
+Package {
+    name: "vaelshell.lsp"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vaelshell.engine", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

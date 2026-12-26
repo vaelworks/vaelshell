@@ -1,0 +1,78 @@
+{
+  "name": "vaelshell",
+  "displayName": "VaelShell (vsh)",
+  "description": "Syntax highlighting, language configuration, and Language Server Protocol (LSP) support for VaelShell (.vsh, .vshm).",
+  "version": "0.1.0",
+  "publisher": "vaelworks",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "vaelshell",
+    "vsh",
+    "shell",
+    "scripting",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:vaelshell"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "vaelshell",
+        "aliases": [
+          "VaelShell",
+          "vsh"
+        ],
+        "extensions": [
+          ".vsh",
+          ".vshm"
+        ],
+        "firstLine": "^#!.*\\bvsh\\b",
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vaelshell",
+        "scopeName": "source.vsh",
+        "path": "./syntaxes/vaelshell.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "VaelShell",
+      "properties": {
+        "vaelshell.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the VaelShell Language Server (`vsh lsp`)."
+        },
+        "vaelshell.lsp.path": {
+          "type": "string",
+          "default": "vsh",
+          "description": "Path to the `vsh` executable used to start the language server."
+        },
+        "vaelshell.lsp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments passed to the `vsh` executable when launching the language server."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

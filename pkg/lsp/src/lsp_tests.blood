@@ -1,0 +1,121 @@
+namespace vaelshell.lsp
+
+test "frame_lsp_message formats Content-Length header" {
+    let body = r#"{"jsonrpc":"2.0","id":1}"#
+    let framed = frame_lsp_message(body)
+    assert framed == "Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+test "initialize returns server capabilities and serverInfo" {
+    let srv = LspServer.new()
+    let out = srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+    assert out.len() == 1u64
+    let resp = vaelshell.engine.parse_json_value(out[0u64])?
+    assert out[0u64].contains("\"vaelshell-lsp\"")
+    assert out[0u64].contains("\"textDocumentSync\":1")
+    assert out[0u64].contains("\"hoverProvider\":true")
+    assert out[0u64].contains("\"documentSymbolProvider\":true")
+    assert out[0u64].contains("\"triggerCharacters\"")
+    let _ = resp
+}
+
+test "didOpen publishes empty diagnostics for valid source and accurate diagnostic for invalid source" {
+    let srv = LspServer.new()
+    let valid_msg = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///valid.vsh","languageId":"vaelshell","version":1,"text":"let x = 1\nprintln \"$x\""}}}"#
+    let ok_out = srv.handle_message(valid_msg)
+    assert ok_out.len() == 1u64
+    assert ok_out[0u64].contains("textDocument/publishDiagnostics")
+    assert ok_out[0u64].contains("\"diagnostics\":[]")
+
+    let invalid_msg = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///bad.vsh","languageId":"vaelshell","version":1,"text":"let x = 1\nif (true) { println 1 } elif (false) { println 2 }"}}}"#
+    let bad_out = srv.handle_message(invalid_msg)
+    assert bad_out.len() == 1u64
+    assert bad_out[0u64].contains("textDocument/publishDiagnostics")
+    assert bad_out[0u64].contains("\"source\":\"vsh\"")
+    assert bad_out[0u64].contains("\"severity\":1")
+    assert bad_out[0u64].contains("\"line\":1")
+}
+
+test "completion includes keywords, std/json, builtins, and document-local fn" {
+    let srv = LspServer.new()
+    let doc = "fn custom-helper(name: string) string {\n  $$name\n}\n"
+    let open_params: Map<str, vaelshell.engine.Value> = Map.new()
+    let td: Map<str, vaelshell.engine.Value> = Map.new()
+    td.insert("uri", vaelshell.engine.Value.Str("file:///comp.vsh"))
+    td.insert("text", vaelshell.engine.Value.Str(doc))
+    open_params.insert("textDocument", vaelshell.engine.Value.Record(td))
+    let open_req: Map<str, vaelshell.engine.Value> = Map.new()
+    open_req.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    open_req.insert("method", vaelshell.engine.Value.Str("textDocument/didOpen"))
+    open_req.insert("params", vaelshell.engine.Value.Record(open_params))
+    let _ = srv.handle_message(vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(open_req)))
+
+    let comp_out = srv.handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///comp.vsh"},"position":{"line":0,"character":0}}}"#)
+    assert comp_out.len() == 1u64
+    assert comp_out[0u64].contains("\"label\":\"typedef\"")
+    assert comp_out[0u64].contains("\"label\":\"std/json\"")
+    assert comp_out[0u64].contains("\"label\":\"is-elevated\"")
+    assert comp_out[0u64].contains("\"label\":\"custom-helper\"")
+}
+
+test "hover shows user function @help/@example and builtin help" {
+    let srv = LspServer.new()
+    let doc = "@help(\"Greets a user nicely.\")\n@example(\"greet --name vael\")\nfn greet(name: string = \"world\") string {\n  \"hello $$name\"\n}\nis-elevated\n"
+    let td: Map<str, vaelshell.engine.Value> = Map.new()
+    td.insert("uri", vaelshell.engine.Value.Str("file:///hover.vsh"))
+    td.insert("text", vaelshell.engine.Value.Str(doc))
+    let open_params: Map<str, vaelshell.engine.Value> = Map.new()
+    open_params.insert("textDocument", vaelshell.engine.Value.Record(td))
+    let open_req: Map<str, vaelshell.engine.Value> = Map.new()
+    open_req.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    open_req.insert("method", vaelshell.engine.Value.Str("textDocument/didOpen"))
+    open_req.insert("params", vaelshell.engine.Value.Record(open_params))
+    let _ = srv.handle_message(vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(open_req)))
+
+    // Hover on `greet` at line 2, character 4
+    let h_user = srv.handle_message(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///hover.vsh"},"position":{"line":2,"character":4}}}"#)
+    assert h_user.len() == 1u64
+    assert h_user[0u64].contains("Greets a user nicely.")
+    assert h_user[0u64].contains("greet --name vael")
+    assert h_user[0u64].contains("fn greet(")
+
+    // Hover on `is-elevated` at line 5, character 3
+    let h_builtin = srv.handle_message(r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///hover.vsh"},"position":{"line":5,"character":3}}}"#)
+    assert h_builtin.len() == 1u64
+    assert h_builtin[0u64].contains("is-elevated")
+    assert h_builtin[0u64].contains("elevated")
+}
+
+test "documentSymbol returns FnDecl and Typedef symbols" {
+    let srv = LspServer.new()
+    let doc = "typedef User {\n  name: string,\n}\n\nexport fn make-user(name: string) User {\n  { name: $$name }\n}\n"
+    let td: Map<str, vaelshell.engine.Value> = Map.new()
+    td.insert("uri", vaelshell.engine.Value.Str("file:///syms.vsh"))
+    td.insert("text", vaelshell.engine.Value.Str(doc))
+    let open_params: Map<str, vaelshell.engine.Value> = Map.new()
+    open_params.insert("textDocument", vaelshell.engine.Value.Record(td))
+    let open_req: Map<str, vaelshell.engine.Value> = Map.new()
+    open_req.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    open_req.insert("method", vaelshell.engine.Value.Str("textDocument/didOpen"))
+    open_req.insert("params", vaelshell.engine.Value.Record(open_params))
+    let _ = srv.handle_message(vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(open_req)))
+
+    let syms_out = srv.handle_message(r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///syms.vsh"}}}"#)
+    assert syms_out.len() == 1u64
+    assert syms_out[0u64].contains("\"name\":\"User\"")
+    assert syms_out[0u64].contains("\"kind\":23")
+    assert syms_out[0u64].contains("\"name\":\"make-user\"")
+    assert syms_out[0u64].contains("\"kind\":12")
+}
+
+test "shutdown and exit lifecycle" {
+    let srv = LspServer.new()
+    let shut = srv.handle_message(r#"{"jsonrpc":"2.0","id":9,"method":"shutdown","params":null}"#)
+    assert shut.len() == 1u64
+    assert srv.shutdown_requested
+    assert shut[0u64].contains("\"result\":null")
+
+    let ex = srv.handle_message(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#)
+    assert ex.is_empty()
+    assert srv.exited
+}

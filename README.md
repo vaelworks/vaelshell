@@ -40,7 +40,9 @@ clear-all $tok
 - **`pkg/posix` (`vaelshell.posix`)**: Standalone, `std`-only portable POSIX utilities (`echo`, `cat`, `mkdir`, `touch`, `rm`, `cp`, `mv`, `ls`, `stat`, `head`, `tail`, `wc`, `grep`, `basename`, `dirname`, `which`, `tee`, `env`, `sort`, `join`, `tr`, `rmdir`, `ln`, `printf`, `nohup`, `sleep`). Reusable independently by any Blood app (e.g. `vaeljs`).
 - **`pkg/engine` (`vaelshell.engine`)**: Embeddable VaelShell lexer, parser, static checker, interpreter, formats (JSON/YAML/TOML/INI/CSV/TSV/SemVer), and `module.vshm` / `vsh pkg` loader.
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
-- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh pkg`).
+- **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
+- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh lsp`, `vsh pkg`).
+- **`editors/vscode`**: VS Code / Cursor / Windsurf language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`) with setup guides for Neovim, Helix, and Zed.
 
 ## Build & test
 

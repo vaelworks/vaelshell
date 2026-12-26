@@ -1,0 +1,680 @@
+namespace vaelshell.lsp
+
+/// In-memory LSP JSON-RPC 2.0 server state for VaelShell (`vsh lsp`).
+pub struct LspServer {
+    pub docs: Map<str, str>,
+    pub shutdown_requested: bool,
+    pub exited: bool,
+}
+
+/// Creates a fresh `LspServer` with no open documents.
+pub fn LspServer.new() -> LspServer {
+    LspServer {
+        docs: Map.new(),
+        shutdown_requested: false,
+        exited: false,
+    }
+}
+
+/// Wraps a JSON-RPC payload with an LSP `Content-Length` header frame.
+pub fn frame_lsp_message(json_body: str) -> str {
+    "Content-Length: ${json_body.len()}\r\n\r\n${json_body}"
+}
+
+/// Processes a single JSON-RPC 2.0 message body and returns zero or more
+/// JSON-RPC response/notification payload strings (without `Content-Length` framing).
+pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> {
+    let msg_opt: Option<vaelshell.engine.Value> = try {
+        Option.Some(vaelshell.engine.parse_json_value(json_body)?)
+    } catch {
+        vaelshell.engine.VshError.LexError { .. } => Option.None,
+        vaelshell.engine.VshError.ParseError { .. } => Option.None,
+        vaelshell.engine.VshError.CheckError { .. } => Option.None,
+        vaelshell.engine.VshError.RuntimeError { .. } => Option.None,
+        vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+    }
+
+    let msg = match msg_opt {
+        .Some(v) => v,
+        .None => return [],
+    }
+
+    let method = rec_str(msg.clone(), "method")
+    let id_opt = rec_get(msg.clone(), "id")
+    let params = rec_get(msg.clone(), "params") ?? vaelshell.engine.Value.Null
+
+    if method == "initialize" {
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        return [make_response(id, build_initialize_result())]
+    }
+
+    if method == "initialized" {
+        return []
+    }
+
+    if method == "shutdown" {
+        srv.shutdown_requested = true
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        return [make_response(id, vaelshell.engine.Value.Null)]
+    }
+
+    if method == "exit" {
+        srv.exited = true
+        return []
+    }
+
+    if method == "textDocument/didOpen" {
+        let td = rec_get(params.clone(), "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td.clone(), "uri")
+        let text = rec_str(td, "text")
+        if !uri.is_empty() {
+            srv.docs.insert(uri.clone(), text.clone())
+            return [publish_diagnostics_for_source(uri, text)]
+        }
+        return []
+    }
+
+    if method == "textDocument/didChange" {
+        let td = rec_get(params.clone(), "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        if !uri.is_empty() {
+            let changes = rec_get(params, "contentChanges") ?? vaelshell.engine.Value.Null
+            let new_text = extract_last_change_text(changes)
+            if new_text is .Some(text) {
+                srv.docs.insert(uri.clone(), text.clone())
+                return [publish_diagnostics_for_source(uri, text)]
+            }
+        }
+        return []
+    }
+
+    if method == "textDocument/didSave" {
+        let td = rec_get(params.clone(), "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        if !uri.is_empty() {
+            let text = match rec_get(params, "text") {
+                .Some(vaelshell.engine.Value.Str(s)) => {
+                    srv.docs.insert(uri.clone(), s.clone())
+                    s
+                },
+                _ => srv.docs.lookup(uri.clone()) ?? "",
+            }
+            return [publish_diagnostics_for_source(uri, text)]
+        }
+        return []
+    }
+
+    if method == "textDocument/didClose" {
+        let td = rec_get(params, "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        if !uri.is_empty() {
+            let _ = srv.docs.remove(uri.clone())
+            return [publish_empty_diagnostics(uri)]
+        }
+        return []
+    }
+
+    if method == "textDocument/completion" {
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        let td = rec_get(params, "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        let doc_src = srv.docs.lookup(uri) ?? ""
+        let items = build_completion_items(doc_src)
+        return [make_response(id, vaelshell.engine.Value.List(items))]
+    }
+
+    if method == "textDocument/hover" {
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        let td = rec_get(params.clone(), "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        let pos = rec_get(params, "position") ?? vaelshell.engine.Value.Null
+        let line = rec_i64(pos.clone(), "line") ?? 0i64
+        let ch = rec_i64(pos, "character") ?? 0i64
+        let doc_src = srv.docs.lookup(uri) ?? ""
+        let hover_val = build_hover_result(doc_src, line, ch)
+        return [make_response(id, hover_val)]
+    }
+
+    if method == "textDocument/documentSymbol" {
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        let td = rec_get(params, "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        let doc_src = srv.docs.lookup(uri) ?? ""
+        let syms = build_document_symbols(doc_src)
+        return [make_response(id, vaelshell.engine.Value.List(syms))]
+    }
+
+    // For unknown requests that carry an id, reply with JSON-RPC MethodNotFound (-32601).
+    if id_opt is .Some(id) {
+        return [make_error_response(id, -32601i64, "Method not found: ${method}")]
+    }
+
+    []
+}
+
+/// Runs the VaelShell Language Server over `std.sys.Stdio` (`Content-Length` framed JSON-RPC 2.0).
+pub fn run_lsp_stdio() -> u8 needs { std.sys.Stdio } {
+    let srv = LspServer.new()
+    let pending: Vec<u8> = []
+
+    while !srv.exited {
+        let progressed = true
+        while progressed && !srv.exited {
+            progressed = false
+            let sep_opt = find_header_end(pending)
+            if sep_opt is .Some(hdr_end) {
+                let hdr_bytes: Vec<u8> = []
+                for i in 0..hdr_end {
+                    hdr_bytes.push(pending[i])
+                }
+                let hdr_str = std.text.from_utf8_lossy(hdr_bytes)
+                let body_start = hdr_end + 4u64
+                let cl_opt = parse_content_length(hdr_str)
+                if cl_opt is .Some(content_len) {
+                    if pending.len() >= body_start + content_len {
+                        let body_bytes: Vec<u8> = []
+                        let body_end = body_start + content_len
+                        for i in body_start..body_end {
+                            body_bytes.push(pending[i])
+                        }
+                        let rest: Vec<u8> = []
+                        for i in body_end..pending.len() {
+                            rest.push(pending[i])
+                        }
+                        pending = rest
+                        progressed = true
+
+                        let body = std.text.from_utf8_lossy(body_bytes)
+                        let responses = srv.handle_message(body)
+                        for resp in responses {
+                            let framed = frame_lsp_message(resp)
+                            let _ = try {
+                                std.sys.Stdio.write_out(std.bytes.of_str(framed))?
+                            } catch {
+                                std.sys.IoError { .. } => (),
+                            }
+                        }
+                    }
+                } else {
+                    // Malformed header without Content-Length: discard header to avoid infinite loop.
+                    let rest: Vec<u8> = []
+                    for i in body_start..pending.len() {
+                        rest.push(pending[i])
+                    }
+                    pending = rest
+                    progressed = true
+                }
+            }
+        }
+
+        if srv.exited {
+            break
+        }
+
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            break
+        }
+        let bytes = std.bytes.Bytes.into_vec(move chunk)
+        for b in bytes {
+            pending.push(b)
+        }
+    }
+
+    0u8
+}
+
+// --- Framing helpers ---
+
+priv fn find_header_end(buf: Vec<u8>) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    let lim = n - 3u64
+    for i in 0..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(header_block: str) -> Option<u64> {
+    let lines = header_block.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        let lower = ascii_lower(line)
+        if lower.starts_with("content-length:") {
+            let val_str = line[15u64..line.len()].trim()
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(val_str)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// --- JSON / Value helpers ---
+
+priv fn rec_get(v: vaelshell.engine.Value, key: str) -> Option<vaelshell.engine.Value> {
+    match v {
+        .Record(m) => m.lookup(key),
+        _ => .None,
+    }
+}
+
+priv fn rec_str(v: vaelshell.engine.Value, key: str) -> str {
+    match rec_get(v, key) {
+        .Some(.Str(s)) => s,
+        _ => "",
+    }
+}
+
+priv fn rec_i64(v: vaelshell.engine.Value, key: str) -> Option<i64> {
+    match rec_get(v, key) {
+        .Some(.Long(n)) => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn extract_last_change_text(changes: vaelshell.engine.Value) -> Option<str> {
+    match changes {
+        .List(xs) => {
+            if xs.is_empty() {
+                return .None
+            }
+            let last = xs[xs.len() - 1u64].clone()
+            match rec_get(last, "text") {
+                .Some(.Str(s)) => .Some(s),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn make_response(id: vaelshell.engine.Value, result: vaelshell.engine.Value) -> str {
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    m.insert("id", id.clone())
+    m.insert("result", result.clone())
+    vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(m))
+}
+
+priv fn make_error_response(id: vaelshell.engine.Value, code: i64, message: str) -> str {
+    let err_m: Map<str, vaelshell.engine.Value> = Map.new()
+    err_m.insert("code", vaelshell.engine.Value.Long(code))
+    err_m.insert("message", vaelshell.engine.Value.Str(message.clone()))
+
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    m.insert("id", id.clone())
+    m.insert("error", vaelshell.engine.Value.Record(err_m))
+    vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(m))
+}
+
+priv fn make_notification(method: str, params: vaelshell.engine.Value) -> str {
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    m.insert("method", vaelshell.engine.Value.Str(method.clone()))
+    m.insert("params", params.clone())
+    vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(m))
+}
+
+priv fn make_position(line: i64, character: i64) -> vaelshell.engine.Value {
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("line", vaelshell.engine.Value.Long(line))
+    m.insert("character", vaelshell.engine.Value.Long(character))
+    vaelshell.engine.Value.Record(m)
+}
+
+priv fn make_range(start_line: i64, start_char: i64, end_line: i64, end_char: i64) -> vaelshell.engine.Value {
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("start", make_position(start_line, start_char))
+    m.insert("end", make_position(end_line, end_char))
+    vaelshell.engine.Value.Record(m)
+}
+
+// --- LSP feature builders ---
+
+priv fn build_initialize_result() -> vaelshell.engine.Value {
+    let triggers: Vec<vaelshell.engine.Value> = [
+        vaelshell.engine.Value.Str("$"),
+        vaelshell.engine.Value.Str("."),
+        vaelshell.engine.Value.Str(":"),
+        vaelshell.engine.Value.Str("/"),
+        vaelshell.engine.Value.Str("@"),
+        vaelshell.engine.Value.Str("-"),
+    ]
+    let comp: Map<str, vaelshell.engine.Value> = Map.new()
+    comp.insert("triggerCharacters", vaelshell.engine.Value.List(triggers))
+
+    let caps: Map<str, vaelshell.engine.Value> = Map.new()
+    caps.insert("textDocumentSync", vaelshell.engine.Value.Long(1i64))
+    caps.insert("completionProvider", vaelshell.engine.Value.Record(comp))
+    caps.insert("hoverProvider", vaelshell.engine.Value.Bool(true))
+    caps.insert("documentSymbolProvider", vaelshell.engine.Value.Bool(true))
+
+    let info: Map<str, vaelshell.engine.Value> = Map.new()
+    info.insert("name", vaelshell.engine.Value.Str("vaelshell-lsp"))
+    info.insert("version", vaelshell.engine.Value.Str("0.1.0"))
+
+    let res: Map<str, vaelshell.engine.Value> = Map.new()
+    res.insert("capabilities", vaelshell.engine.Value.Record(caps))
+    res.insert("serverInfo", vaelshell.engine.Value.Record(info))
+    vaelshell.engine.Value.Record(res)
+}
+
+priv fn publish_empty_diagnostics(uri: str) -> str {
+    let p: Map<str, vaelshell.engine.Value> = Map.new()
+    p.insert("uri", vaelshell.engine.Value.Str(uri.clone()))
+    p.insert("diagnostics", vaelshell.engine.Value.List([]))
+    make_notification("textDocument/publishDiagnostics", vaelshell.engine.Value.Record(p))
+}
+
+priv fn publish_diagnostics_for_source(uri: str, text: str) -> str {
+    let diags: Vec<vaelshell.engine.Value> = []
+    let err_opt: Option<(u64, u64, str)> = try {
+        vaelshell.engine.check_source(text)?
+        Option.None
+    } catch {
+        vaelshell.engine.VshError.LexError { line, col, message } => Option.Some((line, col, message)),
+        vaelshell.engine.VshError.ParseError { line, col, message } => Option.Some((line, col, message)),
+        vaelshell.engine.VshError.CheckError { line, col, message } => Option.Some((line, col, message)),
+        vaelshell.engine.VshError.RuntimeError { message, .. } => Option.Some((1u64, 1u64, message)),
+        vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+    }
+
+    if err_opt is .Some((line, col, message)) {
+        let l0 = if line > 0u64 { (line - 1u64).to_i64() } else { 0i64 }
+        let c0 = if col > 0u64 { (col - 1u64).to_i64() } else { 0i64 }
+        let d: Map<str, vaelshell.engine.Value> = Map.new()
+        d.insert("range", make_range(l0, c0, l0, c0 + 1i64))
+        d.insert("severity", vaelshell.engine.Value.Long(1i64))
+        d.insert("source", vaelshell.engine.Value.Str("vsh"))
+        d.insert("message", vaelshell.engine.Value.Str(message))
+        diags.push(vaelshell.engine.Value.Record(d))
+    }
+
+    let p: Map<str, vaelshell.engine.Value> = Map.new()
+    p.insert("uri", vaelshell.engine.Value.Str(uri.clone()))
+    p.insert("diagnostics", vaelshell.engine.Value.List(diags))
+    make_notification("textDocument/publishDiagnostics", vaelshell.engine.Value.Record(p))
+}
+
+priv fn make_completion_item(label: str, kind: i64, detail: str) -> vaelshell.engine.Value {
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("label", vaelshell.engine.Value.Str(label.clone()))
+    m.insert("kind", vaelshell.engine.Value.Long(kind))
+    m.insert("detail", vaelshell.engine.Value.Str(detail.clone()))
+    vaelshell.engine.Value.Record(m)
+}
+
+priv fn build_completion_items(doc_src: str) -> Vec<vaelshell.engine.Value> {
+    let items: Vec<vaelshell.engine.Value> = []
+
+    let keywords = [
+        "var", "let", "const", "fn", "typedef",
+        "if", "else", "switch", "case", "default", "fallthrough", "match",
+        "for", "in", "while", "break", "continue", "return",
+        "try", "catch", "import", "export", "unset", "source",
+        "true", "false", "null", "undefined",
+    ]
+    for kw in keywords {
+        items.push(make_completion_item(kw.clone(), 14i64, "keyword"))
+    }
+
+    let globals = [
+        "$$env", "$$host", "$$globals", "$$args",
+        "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE",
+    ]
+    for g in globals {
+        items.push(make_completion_item(g.clone(), 6i64, "reserved global"))
+    }
+
+    let attrs = ["@help", "@example", "@alias", "@index", "@in", "@desc"]
+    for a in attrs {
+        items.push(make_completion_item(a.clone(), 14i64, "attribute"))
+    }
+
+    for mod_name in vaelshell.engine.all_std_modules() {
+        items.push(make_completion_item("std/${mod_name}", 9i64, "standard module"))
+    }
+
+    for builtin_name in vaelshell.engine.global_builtin_functions() {
+        items.push(make_completion_item(builtin_name.clone(), 3i64, "builtin"))
+    }
+
+    let stmts = parse_silently(doc_src)
+    for stmt in stmts {
+        collect_fn_completions(stmt, mut items)
+    }
+
+    items
+}
+
+priv fn collect_fn_completions(stmt: vaelshell.engine.Stmt, mut items: Vec<vaelshell.engine.Value>) {
+    match stmt {
+        .FnDecl { name, attrs, params, return_type, body, .. } => {
+            let uf = vaelshell.engine.FnDef {
+                name: name.clone(),
+                attrs: attrs.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+                module_id: "",
+            }
+            let sig = vaelshell.engine.format_fn_signature(name.clone(), uf)
+            items.push(make_completion_item(name.clone(), 3i64, sig))
+        },
+        .ExportDecl { decl, .. } => {
+            collect_fn_completions(decl.get(), mut items)
+        },
+        _ => (),
+    }
+}
+
+priv fn build_hover_result(doc_src: str, line: i64, character: i64) -> vaelshell.engine.Value {
+    let word = extract_word_at(doc_src, line, character)
+    if word.is_empty() {
+        return vaelshell.engine.Value.Null
+    }
+
+    let stmts = parse_silently(doc_src)
+    for stmt in stmts {
+        if find_fn_hover_markdown(stmt, word.clone()) is .Some(md) {
+            return make_markdown_hover(md)
+        }
+    }
+
+    if vaelshell.engine.format_builtin_help(word) is .Some(help_text) {
+        return make_markdown_hover(help_text)
+    }
+
+    vaelshell.engine.Value.Null
+}
+
+priv fn make_markdown_hover(md: str) -> vaelshell.engine.Value {
+    let contents: Map<str, vaelshell.engine.Value> = Map.new()
+    contents.insert("kind", vaelshell.engine.Value.Str("markdown"))
+    contents.insert("value", vaelshell.engine.Value.Str(md.clone()))
+
+    let hover: Map<str, vaelshell.engine.Value> = Map.new()
+    hover.insert("contents", vaelshell.engine.Value.Record(contents))
+    vaelshell.engine.Value.Record(hover)
+}
+
+priv fn find_fn_hover_markdown(stmt: vaelshell.engine.Stmt, target: str) -> Option<str> {
+    match stmt {
+        .FnDecl { name, attrs, params, return_type, body, .. } => {
+            if name != target {
+                return .None
+            }
+            let uf = vaelshell.engine.FnDef {
+                name: name.clone(),
+                attrs: attrs.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+                module_id: "",
+            }
+            let sig = vaelshell.engine.format_fn_signature(name.clone(), uf)
+            let parts: Vec<str> = []
+            parts.push("```vsh\n${sig}\n```")
+
+            let helps: Vec<str> = []
+            let examples: Vec<str> = []
+            for a in attrs {
+                match a {
+                    .Help(h) => helps.push(h.clone()),
+                    .Example(ex) => examples.push(ex.clone()),
+                }
+            }
+            if !helps.is_empty() {
+                parts.push(std.text.join(helps, "\n\n"))
+            }
+            if !examples.is_empty() {
+                parts.push("**Examples:**\n```vsh\n${std.text.join(examples, "\n")}\n```")
+            }
+            .Some(std.text.join(parts, "\n\n"))
+        },
+        .ExportDecl { decl, .. } => find_fn_hover_markdown(decl.get(), target),
+        _ => .None,
+    }
+}
+
+priv fn build_document_symbols(doc_src: str) -> Vec<vaelshell.engine.Value> {
+    let syms: Vec<vaelshell.engine.Value> = []
+    let stmts = parse_silently(doc_src)
+    for stmt in stmts {
+        collect_stmt_symbols(stmt, mut syms)
+    }
+    syms
+}
+
+priv fn collect_stmt_symbols(stmt: vaelshell.engine.Stmt, mut syms: Vec<vaelshell.engine.Value>) {
+    match stmt {
+        .FnDecl { name, attrs, params, return_type, body, line, col, .. } => {
+            let l0 = if line > 0u64 { (line - 1u64).to_i64() } else { 0i64 }
+            let c0 = if col > 0u64 { (col - 1u64).to_i64() } else { 0i64 }
+            let end_c = c0 + name.len().to_i64()
+            let uf = vaelshell.engine.FnDef {
+                name: name.clone(),
+                attrs: attrs.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+                module_id: "",
+            }
+            let sig = vaelshell.engine.format_fn_signature(name.clone(), uf)
+            let rng = make_range(l0, c0, l0, end_c)
+            let m: Map<str, vaelshell.engine.Value> = Map.new()
+            m.insert("name", vaelshell.engine.Value.Str(name.clone()))
+            m.insert("detail", vaelshell.engine.Value.Str(sig))
+            m.insert("kind", vaelshell.engine.Value.Long(12i64))
+            m.insert("range", rng.clone())
+            m.insert("selectionRange", rng)
+            syms.push(vaelshell.engine.Value.Record(m))
+        },
+        .Typedef { name, line, col, .. } => {
+            let l0 = if line > 0u64 { (line - 1u64).to_i64() } else { 0i64 }
+            let c0 = if col > 0u64 { (col - 1u64).to_i64() } else { 0i64 }
+            let end_c = c0 + name.len().to_i64()
+            let rng = make_range(l0, c0, l0, end_c)
+            let m: Map<str, vaelshell.engine.Value> = Map.new()
+            m.insert("name", vaelshell.engine.Value.Str(name.clone()))
+            m.insert("detail", vaelshell.engine.Value.Str("typedef"))
+            m.insert("kind", vaelshell.engine.Value.Long(23i64))
+            m.insert("range", rng.clone())
+            m.insert("selectionRange", rng)
+            syms.push(vaelshell.engine.Value.Record(m))
+        },
+        .ExportDecl { decl, .. } => {
+            collect_stmt_symbols(decl.get(), mut syms)
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_silently(src: str) -> Vec<vaelshell.engine.Stmt> {
+    if src.is_empty() {
+        return []
+    }
+    try {
+        vaelshell.engine.parse_program(src)?
+    } catch {
+        vaelshell.engine.VshError.LexError { .. } => [],
+        vaelshell.engine.VshError.ParseError { .. } => [],
+        vaelshell.engine.VshError.CheckError { .. } => [],
+        vaelshell.engine.VshError.RuntimeError { .. } => [],
+        vaelshell.engine.VshError.ExitSignal { .. } => [],
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)       // a-z
+        || (b >= 65u8 && b <= 90u8) // A-Z
+        || (b >= 48u8 && b <= 57u8) // 0-9
+        || b == 95u8                // _
+        || b == 45u8                // -
+}
+
+priv fn extract_word_at(src: str, line_idx: i64, char_idx: i64) -> str {
+    if line_idx < 0i64 || char_idx < 0i64 {
+        return ""
+    }
+    let lines = src.split("\n")
+    let li = line_idx.to_u64()
+    if li >= lines.len() {
+        return ""
+    }
+    let raw_line = lines[li]
+    let line = if raw_line.ends_with("\r") {
+        raw_line[0u64..(raw_line.len() - 1u64)].clone()
+    } else {
+        raw_line.clone()
+    }
+    let n = line.len()
+    if n == 0u64 {
+        return ""
+    }
+    let pos = char_idx.to_u64()
+    if pos >= n {
+        pos = n - 1u64
+    }
+    if !is_word_byte(line.byte(pos)) {
+        if pos > 0u64 && is_word_byte(line.byte(pos - 1u64)) {
+            pos -= 1u64
+        } else {
+            return ""
+        }
+    }
+    let start = pos
+    while start > 0u64 && is_word_byte(line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    let end = pos + 1u64
+    while end < n && is_word_byte(line.byte(end)) {
+        end += 1u64
+    }
+    line[start..end].clone()
+}
