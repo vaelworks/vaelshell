@@ -850,6 +850,9 @@ priv fn Parser.parse_cmd_word(mut p: Parser) -> Expr fails { VshError } {
     if t.kind == .LBrace && p.looks_like_closure() {
         return p.parse_closure_expr()?
     }
+    if t.kind == .LBracket {
+        return p.parse_primary()?
+    }
     if t.kind == .StrDouble {
         let tok = p.advance()
         return Expr.InterpStr(tok.text)

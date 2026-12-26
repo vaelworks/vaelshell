@@ -468,3 +468,36 @@ println "$u1|$u2|$c1|$l_str|$backing1|$sl_len|$om_json"
         assert out.stdout == "one|[a, b]|one-two-three|a,b,X,c,d|99|3|{\"first\":\"1\",\"second\":\"2\",\"third\":\"3\"}\n"
     }
 }
+
+test "csv tsv headers no-headers columns and read/write-file encodings" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work")?
+        let out = eval_source(r#"
+let csv_raw = "id,name,zip\n1,\"Ada, L.\",00123\n2,Bob,90210\n"
+let rows = $csv_raw | parse-csv
+let r0 = $rows[0]
+let emitted = $rows | emit-csv --columns ["name", "zip"]
+
+let no_hdr = "10,20\n30,40\n" | parse csv --no-headers
+let named = "10,20\n30,40\n" | parse csv --no-headers --columns ["a", "b"]
+let tsv_rows = "k\tv\nx\t42\n" | parse-tsv
+
+write-file("bom.txt", ["hello", "world"], encoding: "utf-8-bom")
+let bom_lines = read-file("bom.txt", encoding: "utf-8-bom")
+let bom_raw = read-file("bom.txt", encoding: "binary")
+
+write-file("u16.txt", "hi", encoding: "utf-16le")
+let u16_lines = read-file("u16.txt", encoding: "utf-16le")
+
+write-file("asc.txt", "plain", encoding: "ascii")
+let asc_lines = read-file("asc.txt", encoding: "ascii")
+
+println "$(r0.name)|$(r0.zip)|$(no_hdr[1][0])|$(named[0].b)|$(tsv_rows[0].v)|$(bom_lines[0])|$(length(bom_raw))|$(u16_lines[0])|$(asc_lines[0])|$(emitted | contains "name,zip")"
+"#, test_opts())?
+        assert out.stdout == "Ada, L.|00123|30|20|42|hello|15|hi|plain|true\n"
+
+        // Strict ASCII rejects non-ASCII characters
+        let bad_ascii = eval_source("res := try { write-file(\"bad.txt\", \"café\", encoding: \"ascii\") }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert bad_ascii.stdout == "true\n"
+    }
+}

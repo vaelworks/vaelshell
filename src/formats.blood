@@ -409,3 +409,385 @@ pub fn stringify_ini_value(v: Value) -> str {
     }
     out.to_str() catch { std.Malformed { .. } => "" }
 }
+
+// --- File Encodings (utf-8, utf-8-bom, utf-16le, utf-16be, latin1, ascii, binary) ---
+
+pub fn decode_bytes_with_encoding(bytes: Vec<u8>, encoding: str) -> str fails { VshError } {
+    let enc = ascii_lower_fmt(encoding)
+    if enc.is_empty() || enc == "utf-8" || enc == "utf8" {
+        return std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid UTF-8 bytes", trace: [] },
+        }
+    }
+    if enc == "utf-8-bom" || enc == "utf8-bom" {
+        let start = if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+            3u64
+        } else {
+            0u64
+        }
+        return std.text.from_utf8(bytes.slice(start, bytes.len())) catch {
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid UTF-8-BOM bytes", trace: [] },
+        }
+    }
+    if enc == "ascii" {
+        for b in bytes {
+            if b > 0x7Fu8 {
+                fail .RuntimeError { code: 1i64, message: "invalid ASCII byte (0x${b} > 0x7F)", trace: [] }
+            }
+        }
+        return std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "invalid ASCII bytes", trace: [] },
+        }
+    }
+    if enc == "latin1" || enc == "iso-8859-1" {
+        let out = std.bytes.Bytes.new()
+        for b in bytes {
+            push_utf8_cp(mut out, b.to_u32())
+        }
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if enc == "utf-16le" || enc == "utf16le" || enc == "utf-16be" || enc == "utf16be" {
+        let is_le = enc == "utf-16le" || enc == "utf16le"
+        if bytes.len() % 2u64 != 0u64 {
+            fail .RuntimeError { code: 1i64, message: "invalid ${encoding}: odd byte length", trace: [] }
+        }
+        let i = 0u64
+        // Skip optional BOM
+        if bytes.len() >= 2u64 {
+            if is_le && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 { i = 2u64 }
+            if !is_le && bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8 { i = 2u64 }
+        }
+        let out = std.bytes.Bytes.new()
+        while i + 1u64 < bytes.len() {
+            let u16_val = if is_le {
+                bytes[i].to_u32() | (bytes[i + 1u64].to_u32() << 8u32)
+            } else {
+                (bytes[i].to_u32() << 8u32) | bytes[i + 1u64].to_u32()
+            }
+            i += 2u64
+            if u16_val >= 0xD800u32 && u16_val <= 0xDBFFu32 && i + 1u64 < bytes.len() {
+                let lo = if is_le {
+                    bytes[i].to_u32() | (bytes[i + 1u64].to_u32() << 8u32)
+                } else {
+                    (bytes[i].to_u32() << 8u32) | bytes[i + 1u64].to_u32()
+                }
+                i += 2u64
+                let cp = 0x10000u32 + (((u16_val - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                push_utf8_cp(mut out, cp)
+            } else {
+                push_utf8_cp(mut out, u16_val)
+            }
+        }
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    fail .RuntimeError { code: 1i64, message: "unsupported encoding '${encoding}' (expected utf-8, utf-8-bom, utf-16le, utf-16be, latin1, ascii, or binary)", trace: [] }
+}
+
+pub fn encode_str_with_encoding(text: str, encoding: str) -> Vec<u8> fails { VshError } {
+    let enc = ascii_lower_fmt(encoding)
+    if enc.is_empty() || enc == "utf-8" || enc == "utf8" {
+        return std.bytes.of_str(text)
+    }
+    if enc == "utf-8-bom" || enc == "utf8-bom" {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBBu8)
+        out.push_byte(0xBFu8)
+        out.push_str(text)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if enc == "ascii" {
+        let raw = std.bytes.of_str(text)
+        for b in raw {
+            if b > 0x7Fu8 {
+                fail .RuntimeError { code: 1i64, message: "cannot encode non-ASCII character as ascii", trace: [] }
+            }
+        }
+        return raw
+    }
+    if enc == "latin1" || enc == "iso-8859-1" {
+        let out = std.bytes.Bytes.new()
+        for cp in text.chars() {
+            if cp > 0xFFu32 {
+                fail .RuntimeError { code: 1i64, message: "cannot encode codepoint ${cp.to_u64()} as latin1", trace: [] }
+            }
+            out.push_byte(cp.to_u8())
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if enc == "utf-16le" || enc == "utf16le" || enc == "utf-16be" || enc == "utf16be" {
+        let is_le = enc == "utf-16le" || enc == "utf16le"
+        let out = std.bytes.Bytes.new()
+        for cp in text.chars() {
+            if cp <= 0xFFFFu32 {
+                if is_le { out.push_u16_le(cp.to_u16()) } else { out.push_u16_be(cp.to_u16()) }
+            } else {
+                let adj = cp - 0x10000u32
+                let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+                let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                if is_le {
+                    out.push_u16_le(hi)
+                    out.push_u16_le(lo)
+                } else {
+                    out.push_u16_be(hi)
+                    out.push_u16_be(lo)
+                }
+            }
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    fail .RuntimeError { code: 1i64, message: "unsupported encoding '${encoding}'", trace: [] }
+}
+
+priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn ascii_lower_fmt(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { buf.push_byte(b + 32u8) } else { buf.push_byte(b) }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+// --- CSV / TSV conversion ---
+
+pub struct CsvOptions {
+    pub delimiter: u8 = 44u8,
+    pub has_headers: bool = true,
+    pub columns: Vec<str> = [],
+}
+
+pub fn parse_dsv_value(text: str, opts: CsvOptions) -> Value fails { VshError } {
+    let rows = parse_dsv_rows(text, opts.delimiter)?
+    if rows.is_empty() {
+        return Value.List([])
+    }
+
+    // No headers and no explicit columns -> list[list[string]]
+    if !opts.has_headers && opts.columns.is_empty() {
+        let out: Vec<Value> = []
+        for r in rows {
+            let rv: Vec<Value> = []
+            for cell in r { rv.push(Value.Str(cell.clone())) }
+            out.push(Value.List(rv))
+        }
+        return Value.List(out)
+    }
+
+    // Determine headers & data start row
+    let raw_headers: Vec<str> = if !opts.columns.is_empty() {
+        opts.columns.clone()
+    } else {
+        rows[0u64].clone()
+    }
+    let start_row = if opts.has_headers { 1u64 } else { 0u64 }
+
+    // Validate headers (fill empty with col_N, reject duplicates)
+    let headers: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..raw_headers.len() {
+        let h = raw_headers[i].trim()
+        let col_name = if h.is_empty() { "col_${i}" } else { h }
+        if seen.contains(col_name) {
+            fail .RuntimeError { code: 1i64, message: "duplicate CSV/TSV header column '${col_name}'", trace: [] }
+        }
+        let _ = seen.insert(col_name.clone())
+        headers.push(col_name)
+    }
+
+    let out: Vec<Value> = []
+    let r_idx = start_row
+    while r_idx < rows.len() {
+        let row = rows[r_idx].clone()
+        if row.len() > headers.len() {
+            fail .RuntimeError { code: 1i64, message: "CSV/TSV row ${r_idx + 1u64} has ${row.len()} columns, expected at most ${headers.len()}", trace: [] }
+        }
+        let rec: Map<str, Value> = Map.new()
+        for ci in 0..headers.len() {
+            let cell = if ci < row.len() { row[ci].clone() } else { "" }
+            rec.insert(headers[ci].clone(), Value.Str(cell))
+        }
+        out.push(Value.Record(rec))
+        r_idx += 1u64
+    }
+    Value.List(out)
+}
+
+priv fn parse_dsv_rows(text: str, delim: u8) -> Vec<Vec<str>> fails { VshError } {
+    let rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let field = std.bytes.Bytes.new()
+    let len = text.len()
+    let i = 0u64
+    let in_quotes = false
+    let field_started = false
+
+    while i < len {
+        let b = text.byte(i)
+        if in_quotes {
+            if b == 34u8 {
+                if i + 1u64 < len && text.byte(i + 1u64) == 34u8 {
+                    field.push_byte(34u8)
+                    i += 2u64
+                    continue
+                }
+                in_quotes = false
+                i += 1u64
+                continue
+            }
+            field.push_byte(b)
+            i += 1u64
+            continue
+        }
+
+        if b == 34u8 && !field_started {
+            in_quotes = true
+            field_started = true
+            i += 1u64
+            continue
+        }
+        if b == delim {
+            let s = field.to_str() catch { std.Malformed { .. } => "" }
+            cur_row.push(s)
+            field.clear()
+            field_started = false
+            i += 1u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            if b == 13u8 && i + 1u64 < len && text.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            let s = field.to_str() catch { std.Malformed { .. } => "" }
+            cur_row.push(s)
+            field.clear()
+            field_started = false
+            if !(cur_row.len() == 1u64 && cur_row[0u64].is_empty() && i >= len) {
+                rows.push(cur_row)
+            }
+            cur_row = []
+            continue
+        }
+        field.push_byte(b)
+        field_started = true
+        i += 1u64
+    }
+
+    if in_quotes {
+        fail .RuntimeError { code: 1i64, message: "unterminated quoted field in CSV/TSV", trace: [] }
+    }
+    if field_started || !cur_row.is_empty() {
+        let s = field.to_str() catch { std.Malformed { .. } => "" }
+        cur_row.push(s)
+        rows.push(cur_row)
+    }
+    rows
+}
+
+pub fn stringify_dsv_value(v: Value, opts: CsvOptions) -> str {
+    let out = std.bytes.Bytes.new()
+    match v {
+        .List(xs) => {
+            if xs.is_empty() { return "" }
+            // Check if rows are records or lists
+            match xs[0u64].clone() {
+                .Record(first_m) => {
+                    let cols: Vec<str> = if !opts.columns.is_empty() {
+                        opts.columns.clone()
+                    } else {
+                        let ks: Vec<str> = []
+                        let kv = first_m.keys_view()
+                        for k in kv { ks.push(k.clone()) }
+                        ks
+                    }
+                    if opts.has_headers {
+                        write_dsv_row(mut out, cols.clone(), opts.delimiter)
+                    }
+                    for row_v in xs {
+                        match row_v {
+                            .Record(m) => {
+                                let cells: Vec<str> = []
+                                for c in cols {
+                                    let val = m.lookup(c) ?? Value.Str("")
+                                    cells.push(Value.to_text(val))
+                                }
+                                write_dsv_row(mut out, cells, opts.delimiter)
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                .List(_) => {
+                    if opts.has_headers && !opts.columns.is_empty() {
+                        write_dsv_row(mut out, opts.columns.clone(), opts.delimiter)
+                    }
+                    for row_v in xs {
+                        match row_v {
+                            .List(rxs) => {
+                                let cells: Vec<str> = []
+                                for cell in rxs { cells.push(Value.to_text(cell.clone())) }
+                                write_dsv_row(mut out, cells, opts.delimiter)
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => {
+                    let cells: Vec<str> = []
+                    for x in xs { cells.push(Value.to_text(x.clone())) }
+                    write_dsv_row(mut out, cells, opts.delimiter)
+                },
+            }
+        },
+        _ => out.push_str(Value.to_text(v)),
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn write_dsv_row(mut out: std.bytes.Bytes, cells: Vec<str>, delim: u8) {
+    for i in 0..cells.len() {
+        if i > 0u64 {
+            out.push_byte(delim)
+        }
+        let cell = cells[i]
+        let needs_quote = false
+        for j in 0..cell.len() {
+            let b = cell.byte(j)
+            if b == delim || b == 34u8 || b == 10u8 || b == 13u8 {
+                needs_quote = true
+                break
+            }
+        }
+        if needs_quote {
+            out.push_byte(34u8)
+            for j in 0..cell.len() {
+                let b = cell.byte(j)
+                if b == 34u8 { out.push_byte(34u8) }
+                out.push_byte(b)
+            }
+            out.push_byte(34u8)
+        } else {
+            out.push_str(cell)
+        }
+    }
+    out.push_byte(10u8)
+}

@@ -107,8 +107,9 @@ git log --oneline \
 - **`null`**: Explicit absence of a value (valid only for `T?` and JSON `null`).
 - **`undefined`**: Missing binding, missing record property, or unknown function.
 
-### Files as `list[string]`
-A file read in text mode is naturally represented as an array of lines (`list[string]`), supporting indexing, slicing (`file[0:10]`), and iteration (`for line in file { ... }`). Raw byte access uses `binary`.
+### Files as `list[string]` & Encodings
+A file read in text mode via `read-file` is naturally represented as an array of lines (`list[string]`), supporting indexing, slicing (`file[0:10]`), and iteration (`for line in file { ... }`). Both `read-file` and `write-file` accept an optional `encoding` (`--encoding` / `encoding:`):
+- `utf-8` (default), `utf-8-bom`, `utf-16le`, `utf-16be`, `latin1` (`iso-8859-1`), `ascii` (strict 7-bit), and `binary` (raw `binary` bytes).
 
 ### Records, `typedef`, Spread & Destructuring (No Inheritance)
 `vsh` has **no classes or inheritance**. Use arbitrary records, structural `typedef` shapes, spread, and destructuring:
@@ -381,8 +382,9 @@ let ok = $count > 0 ? true : false
 
 Records are pure data (no methods) and always preserve key insertion order (`ordered_map`). Serialization supports both `kebab-case` functions and `parse`/`emit` subcommands:
 
-- **Parse:** `parse-json` / `parse json`, `parse-yaml` / `parse yaml`, `parse-toml` / `parse toml`, `parse-ini` / `parse ini`
-- **Emit:** `emit-json` / `emit json` (`--indent N`), `emit-yaml` / `emit yaml`, `emit-toml` / `emit toml`, `emit-ini` / `emit ini`
+- **Parse:** `parse-json` / `parse json`, `parse-yaml` / `parse yaml`, `parse-toml` / `parse toml`, `parse-ini` / `parse ini`, `parse-csv` / `parse csv`, `parse-tsv` / `parse tsv`
+- **Emit:** `emit-json` / `emit json` (`--indent N`), `emit-yaml` / `emit yaml`, `emit-toml` / `emit toml`, `emit-ini` / `emit ini`, `emit-csv` / `emit csv`, `emit-tsv` / `emit tsv`
+- **CSV / TSV options:** headers are enabled by default (returning `list[record]`); pass `--no-headers` for `list[list[string]]`, `--columns ["a", "b"]` to set/select column names, and `--delimiter ";"` to override the delimiter.
 
 ```vsh
 let obj = '{"a":1,"b":2}' | parse-json

@@ -1548,19 +1548,39 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return Value.Slice { source_var: src_var, offset: offset, len: slen }
     }
-    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" {
-        let txt = if !args.is_empty() {
-            match args[0].clone() {
-                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
-                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
+        let fmt = name[6u64..name.len()].clone()
+        let txt_opt: Option<str> = .None
+        let csv_opts = CsvOptions { delimiter: if fmt == "tsv" { 9u8 } else { 44u8 }, has_headers: true, columns: [] }
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    if txt_opt.is_none() { txt_opt = .Some(Value.to_text(ev.eval_expr(e, .None)?)) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "headers" { csv_opts.has_headers = Value.is_truthy(v) }
+                    else if k == "no-headers" || k == "no_headers" { csv_opts.has_headers = !Value.is_truthy(v) }
+                    else if k == "columns" { csv_opts.columns = value_to_columns(v) }
+                    else if k == "delimiter" {
+                        let ds = Value.to_text(v)
+                        if !ds.is_empty() { csv_opts.delimiter = ds.byte(0u64) }
+                    } else if txt_opt.is_none() {
+                        txt_opt = .Some(Value.to_text(v))
+                    }
+                },
             }
-        } else if piped_in is .Some(pv) {
-            Value.to_text(pv)
-        } else { "" }
-        return eval_parse_format(name[6u64..name.len()].clone(), txt)?
+        }
+        let txt = txt_opt ?? (if piped_in is .Some(pv) { Value.to_text(pv) } else { "" })
+        if fmt == "csv" || fmt == "tsv" {
+            return parse_dsv_value(txt, csv_opts)?
+        }
+        return eval_parse_format(fmt, txt)?
     }
-    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" {
+    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "emit-csv" || name == "emit-tsv" {
+        let fmt = name[5u64..name.len()].clone()
         let indent = 0u64
+        let csv_opts = CsvOptions { delimiter: if fmt == "tsv" { 9u8 } else { 44u8 }, has_headers: true, columns: [] }
         let target_opt: Option<Value> = .None
         for a in args {
             match a {
@@ -1571,6 +1591,15 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
                     let v = ev.eval_expr(e, .None)?
                     if k == "indent" {
                         match v { .Long(n) => if n > 0i64 { indent = n.to_u64() }, _ => () }
+                    } else if k == "headers" {
+                        csv_opts.has_headers = Value.is_truthy(v)
+                    } else if k == "no-headers" || k == "no_headers" {
+                        csv_opts.has_headers = !Value.is_truthy(v)
+                    } else if k == "columns" {
+                        csv_opts.columns = value_to_columns(v)
+                    } else if k == "delimiter" {
+                        let ds = Value.to_text(v)
+                        if !ds.is_empty() { csv_opts.delimiter = ds.byte(0u64) }
                     } else if target_opt.is_none() {
                         target_opt = .Some(v)
                     }
@@ -1578,7 +1607,10 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
             }
         }
         let val = target_opt ?? (piped_in ?? Value.Null)
-        return Value.Str(eval_emit_format(name[5u64..name.len()].clone(), val, indent)?)
+        if fmt == "csv" || fmt == "tsv" {
+            return Value.Str(stringify_dsv_value(val, csv_opts))
+        }
+        return Value.Str(eval_emit_format(fmt, val, indent)?)
     }
     if name == "append" || name == "prepend" {
         let target_opt: Option<Value> = piped_in.clone()
@@ -1833,48 +1865,48 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         return Value.Str(Value.type_name(v))
     }
     if name == "read-file" {
-        let p = if !args.is_empty() {
-            match args[0].clone() {
-                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
-                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+        let path_opt: Option<str> = .None
+        let enc = "utf-8"
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = Value.to_text(ev.eval_expr(e, .None)?)
+                    if path_opt.is_none() { path_opt = .Some(v) }
+                    else { enc = v }
+                },
+                .Named { name: k, value: e } => {
+                    let v = Value.to_text(ev.eval_expr(e, .None)?)
+                    if k == "encoding" { enc = v }
+                    else if path_opt.is_none() { path_opt = .Some(v) }
+                },
             }
-        } else {
-            fail .RuntimeError { code: 1i64, message: "read_file requires a path", trace: [] }
         }
-        let resolved = resolve_path(ev.cwd, p)
-        let txt = std.sys.Fs.read_text(resolved) catch {
-            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read file '${resolved}'", trace: [] },
-            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "file '${resolved}' is not valid UTF-8", trace: [] },
-        }
-        let lines = txt.lines()
-        let list: Vec<Value> = []
-        for ln in lines { list.push(Value.Str(ln.clone())) }
-        return Value.List(list)
+        let p = path_opt ?? fail .RuntimeError { code: 1i64, message: "read-file requires a path", trace: [] }
+        return ev.do_read_file(p, enc)?
     }
     if name == "write-file" {
-        if args.len() < 2u64 {
-            fail .RuntimeError { code: 1i64, message: "write_file requires (path, content)", trace: [] }
+        let path_opt: Option<str> = .None
+        let content_opt: Option<Value> = .None
+        let enc = "utf-8"
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if path_opt.is_none() { path_opt = .Some(Value.to_text(v)) }
+                    else if content_opt.is_none() { content_opt = .Some(v) }
+                    else { enc = Value.to_text(v) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "encoding" { enc = Value.to_text(v) }
+                    else if path_opt.is_none() { path_opt = .Some(Value.to_text(v)) }
+                    else if content_opt.is_none() { content_opt = .Some(v) }
+                },
+            }
         }
-        let p = match args[0].clone() {
-            .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
-            .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
-        }
-        let content_v = match args[1].clone() {
-            .Positional(e) => ev.eval_expr(e, .None)?,
-            .Named { value, .. } => ev.eval_expr(value, .None)?,
-        }
-        let text = match content_v {
-            .List(xs) => {
-                let parts: Vec<str> = []
-                for x in xs { parts.push(Value.to_text(x.clone())) }
-                "${std.text.join(parts, "\n")}\n"
-            },
-            _ => Value.to_text(content_v),
-        }
-        let resolved = resolve_path(ev.cwd, p)
-        std.sys.write_text(resolved, text) catch {
-            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write file '${resolved}'", trace: [] },
-        }
+        let p = path_opt ?? fail .RuntimeError { code: 1i64, message: "write-file requires (path, content)", trace: [] }
+        let c = content_opt ?? fail .RuntimeError { code: 1i64, message: "write-file requires (path, content)", trace: [] }
+        ev.do_write_file(p, c, enc)?
         return Value.Void
     }
     if name == "set-root" {
@@ -2826,6 +2858,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "emit-toml"
         || name == "parse-ini"
         || name == "emit-ini"
+        || name == "parse-csv"
+        || name == "emit-csv"
+        || name == "parse-tsv"
+        || name == "emit-tsv"
+        || name == "read-file"
+        || name == "write-file"
         || name == "append"
         || name == "prepend"
     if !is_pipe_builtin {
@@ -2834,6 +2872,10 @@ priv fn Evaluator.try_value_pipeline_builtin(
 
     let insensitive = false
     let pre_flag = false
+    let no_headers_flag = false
+    let columns_opt: Vec<str> = []
+    let delim_opt: Option<u8> = .None
+    let encoding_opt = "utf-8"
     let indent_opt = 0u64
     let index_opt: Option<i64> = .None
     let vals: Vec<Value> = []
@@ -2843,8 +2885,43 @@ priv fn Evaluator.try_value_pipeline_builtin(
         match args[ai].clone() {
             .LongOpt { name: oname, value } => {
                 if oname == "insensitive" { insensitive = true }
+                if oname == "no-headers" { no_headers_flag = true }
                 if oname == "pre" {
                     pre_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if oname == "encoding" {
+                    let ev_v = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("utf-8") }
+                    } else { Value.Str("utf-8") }
+                    encoding_opt = Value.to_text(ev_v)
+                }
+                if oname == "columns" {
+                    let cv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.List([]) }
+                    } else { Value.List([]) }
+                    columns_opt = value_to_columns(cv)
+                }
+                if oname == "delimiter" {
+                    let dv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str(",") }
+                    } else { Value.Str(",") }
+                    let ds = Value.to_text(dv)
+                    if !ds.is_empty() { delim_opt = .Some(ds.byte(0u64)) }
                 }
                 if oname == "indent" {
                     let iv = if value is .Some(ve) {
@@ -2885,9 +2962,29 @@ priv fn Evaluator.try_value_pipeline_builtin(
         ai += 1u64
     }
 
+    if name == "read-file" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "read-file requires a path", trace: [] }
+        }
+        return .Some(ev.do_read_file(Value.to_text(vals[0].clone()), encoding_opt)?)
+    }
+
+    if name == "write-file" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "write-file requires a path", trace: [] }
+        }
+        let content_v = if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else if piped_in is .Some(pv) {
+            pv.clone()
+        } else { Value.Str("") }
+        ev.do_write_file(Value.to_text(vals[0].clone()), content_v, encoding_opt)?
+        return .Some(Value.Void)
+    }
+
     if name == "parse" {
         if vals.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "parse requires a format subcommand (json, yaml, toml, ini)", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "parse requires a format subcommand (json, yaml, toml, ini, csv, tsv)", trace: [] }
         }
         let fmt = Value.to_text(vals[0].clone())
         let txt = if vals.len() >= 2u64 {
@@ -2895,22 +2992,32 @@ priv fn Evaluator.try_value_pipeline_builtin(
         } else if piped_in is .Some(pv) {
             Value.to_text(pv)
         } else { "" }
+        if fmt == "csv" || fmt == "tsv" {
+            let def_d = if fmt == "tsv" { 9u8 } else { 44u8 }
+            let d = delim_opt ?? def_d
+            return .Some(parse_dsv_value(txt, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })?)
+        }
         return .Some(eval_parse_format(fmt, txt)?)
     }
 
-    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" {
+    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
         let fmt = name[6u64..name.len()].clone()
         let txt = if !vals.is_empty() {
             Value.to_text(vals[0].clone())
         } else if piped_in is .Some(pv) {
             Value.to_text(pv)
         } else { "" }
+        if fmt == "csv" || fmt == "tsv" {
+            let def_d = if fmt == "tsv" { 9u8 } else { 44u8 }
+            let d = delim_opt ?? def_d
+            return .Some(parse_dsv_value(txt, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })?)
+        }
         return .Some(eval_parse_format(fmt, txt)?)
     }
 
     if name == "emit" {
         if vals.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "emit requires a format subcommand (json, yaml, toml, ini)", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "emit requires a format subcommand (json, yaml, toml, ini, csv, tsv)", trace: [] }
         }
         let fmt = Value.to_text(vals[0].clone())
         let val = if vals.len() >= 2u64 {
@@ -2918,16 +3025,26 @@ priv fn Evaluator.try_value_pipeline_builtin(
         } else if piped_in is .Some(pv) {
             pv.clone()
         } else { Value.Null }
+        if fmt == "csv" || fmt == "tsv" {
+            let def_d = if fmt == "tsv" { 9u8 } else { 44u8 }
+            let d = delim_opt ?? def_d
+            return .Some(Value.Str(stringify_dsv_value(val, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })))
+        }
         return .Some(Value.Str(eval_emit_format(fmt, val, indent_opt)?))
     }
 
-    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" {
+    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "emit-csv" || name == "emit-tsv" {
         let fmt = name[5u64..name.len()].clone()
         let val = if !vals.is_empty() {
             vals[0].clone()
         } else if piped_in is .Some(pv) {
             pv.clone()
         } else { Value.Null }
+        if fmt == "csv" || fmt == "tsv" {
+            let def_d = if fmt == "tsv" { 9u8 } else { 44u8 }
+            let d = delim_opt ?? def_d
+            return .Some(Value.Str(stringify_dsv_value(val, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })))
+        }
         return .Some(Value.Str(eval_emit_format(fmt, val, indent_opt)?))
     }
 
@@ -3345,5 +3462,63 @@ priv fn list_insert_at(target: Value, item: Value, idx_opt: Option<i64>, is_prep
             Value.List(out)
         },
         _ => fail .RuntimeError { code: 1i64, message: "append/prepend requires a list", trace: [] },
+    }
+}
+
+priv fn value_to_columns(v: Value) -> Vec<str> {
+    match v {
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(Value.to_text(x.clone())) }
+            out
+        },
+        .Str(s) => {
+            let parts = s.split(",")
+            let out: Vec<str> = []
+            for p in parts {
+                let t = p.trim()
+                if !t.is_empty() { out.push(t) }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn Evaluator.do_read_file(ev: Evaluator, path: str, encoding: str) -> Value needs { std.sys.Fs } fails { VshError } {
+    let resolved = resolve_path(ev.cwd, path)
+    let raw = std.sys.Fs.read(resolved) catch {
+        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read file '${resolved}'", trace: [] },
+    }
+    if ascii_lower(encoding) == "binary" {
+        return Value.Binary(raw)
+    }
+    let txt = decode_bytes_with_encoding(raw, encoding)?
+    let lines = txt.lines()
+    let list: Vec<Value> = []
+    for ln in lines { list.push(Value.Str(ln.clone())) }
+    Value.List(list)
+}
+
+priv fn Evaluator.do_write_file(ev: Evaluator, path: str, content_v: Value, encoding: str) needs { std.sys.Fs } fails { VshError } {
+    let resolved = resolve_path(ev.cwd, path)
+    let bytes: Vec<u8> = if ascii_lower(encoding) == "binary" {
+        match content_v {
+            .Binary(b) => b,
+            other => std.bytes.of_str(Value.to_text(other)),
+        }
+    } else {
+        let text = match content_v {
+            .List(xs) => {
+                let parts: Vec<str> = []
+                for x in xs { parts.push(Value.to_text(x.clone())) }
+                "${std.text.join(parts, "\n")}\n"
+            },
+            _ => Value.to_text(content_v),
+        }
+        encode_str_with_encoding(text, encoding)?
+    }
+    std.sys.Fs.write(resolved, bytes) catch {
+        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write file '${resolved}'", trace: [] },
     }
 }
