@@ -86,7 +86,22 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { VshError } {
         .KwExport => p.parse_export()?,
         .KwUnset => p.parse_unset()?,
         .KwTypedef => p.parse_typedef()?,
-        .KwFn => p.parse_fn_decl()?,
+        .KwFn => p.parse_fn_decl([])?,
+        .At => {
+            let fn_attrs = p.parse_fn_attrs()?
+            if p.peek().kind == .KwFn {
+                p.parse_fn_decl(fn_attrs)?
+            } else if p.peek().kind == .KwExport {
+                let kw = p.advance()
+                if p.peek().kind != .KwFn {
+                    fail .ParseError { line: p.peek().line, col: p.peek().col, message: "expected 'fn' after function attributes and 'export'" }
+                }
+                let decl = p.parse_fn_decl(fn_attrs)?
+                Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
+            } else {
+                fail .ParseError { line: p.peek().line, col: p.peek().col, message: "expected 'fn' or 'export fn' after function attributes" }
+            }
+        },
         .KwIf => p.parse_if()?,
         .KwSwitch => p.parse_switch()?,
         .KwFor => p.parse_for()?,
@@ -296,9 +311,17 @@ priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
         let rec = p.parse_record_lit()?
         return Stmt.ModuleManifest { manifest: rec, line: kw.line, col: kw.col }
     }
-    // Module exports: `export fn ...`, `export let ...`, `export var ...`, `export const ...`
+    // Module exports: `export fn ...`, `export @help(...) fn ...`, `export let ...`, `export var ...`, `export const ...`
     if nk == .KwFn {
-        let decl = p.parse_fn_decl()?
+        let decl = p.parse_fn_decl([])?
+        return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
+    }
+    if nk == .At {
+        let fn_attrs = p.parse_fn_attrs()?
+        if p.peek().kind != .KwFn {
+            fail .ParseError { line: p.peek().line, col: p.peek().col, message: "expected 'fn' after 'export' and function attributes" }
+        }
+        let decl = p.parse_fn_decl(fn_attrs)?
         return Stmt.ExportDecl { decl: Box.new(decl), line: kw.line, col: kw.col }
     }
     if nk == .KwVar {
@@ -472,7 +495,30 @@ priv fn Parser.parse_typedef(mut p: Parser) -> Stmt fails { VshError } {
     Stmt.Typedef { name: name.text, fields: fields, line: kw.line, col: kw.col }
 }
 
-priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
+priv fn Parser.parse_fn_attrs(mut p: Parser) -> Vec<FnAttr> fails { VshError } {
+    let fn_attrs: Vec<FnAttr> = []
+    while p.peek().kind == .At {
+        let _ = p.advance()
+        let atok = p.advance()
+        if atok.text == "help" || atok.text == "desc" {
+            let _ = p.expect(.LParen, "expected '(' after @${atok.text}")?
+            let hval = p.advance()
+            let _ = p.expect(.RParen, "expected ')' after @${atok.text}")?
+            fn_attrs.push(.Help(hval.text))
+        } else if atok.text == "example" {
+            let _ = p.expect(.LParen, "expected '(' after @example")?
+            let eval_tok = p.advance()
+            let _ = p.expect(.RParen, "expected ')' after @example")?
+            fn_attrs.push(.Example(eval_tok.text))
+        } else {
+            fail .ParseError { line: atok.line, col: atok.col, message: "unknown function attribute '@${atok.text}'" }
+        }
+        p.skip_newlines()
+    }
+    fn_attrs
+}
+
+priv fn Parser.parse_fn_decl(mut p: Parser, fn_attrs: Vec<FnAttr>) -> Stmt fails { VshError } {
     let kw = p.advance()
     let name = p.expect(.Ident, "expected function name")?
     if name.text == "builtin" {
@@ -522,6 +568,16 @@ priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
                 let dval = p.advance()
                 let _ = p.expect(.RParen, "expected ')' after @desc")?
                 attrs.push(.Desc(dval.text))
+            } else if atok.text == "help" {
+                let _ = p.expect(.LParen, "expected '(' after @help")?
+                let hval = p.advance()
+                let _ = p.expect(.RParen, "expected ')' after @help")?
+                attrs.push(.Help(hval.text))
+            } else if atok.text == "example" {
+                let _ = p.expect(.LParen, "expected '(' after @example")?
+                let eval_tok = p.advance()
+                let _ = p.expect(.RParen, "expected ')' after @example")?
+                attrs.push(.Example(eval_tok.text))
             } else {
                 fail .ParseError { line: atok.line, col: atok.col, message: "unknown parameter attribute '@${atok.text}'" }
             }
@@ -561,6 +617,7 @@ priv fn Parser.parse_fn_decl(mut p: Parser) -> Stmt fails { VshError } {
     let body = p.parse_block()?
     Stmt.FnDecl {
         name: name.text,
+        attrs: fn_attrs.clone(),
         type_params: type_params,
         params: params,
         return_type: ret,
@@ -1172,6 +1229,20 @@ priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { VshError }
             let _ = p.advance() // :
             let v = p.parse_expr()?
             args.push(.Named { name: k, value: v })
+        } else if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Minus && !p.peek_at(1u64).preceded_by_space && p.peek_at(2u64).kind == .Ident && !p.peek_at(2u64).preceded_by_space {
+            let _ = p.advance() // -
+            let _ = p.advance() // -
+            let k = p.advance().text
+            if p.peek().kind == .Eq && !p.peek().preceded_by_space {
+                let _ = p.advance() // =
+                let v = p.parse_expr()?
+                args.push(.Named { name: k, value: v })
+            } else if p.peek().kind == .Comma || p.peek().kind == .RParen {
+                args.push(.Named { name: k, value: Expr.BoolLit(true) })
+            } else {
+                let v = p.parse_expr()?
+                args.push(.Named { name: k, value: v })
+            }
         } else {
             args.push(.Positional(p.parse_expr()?))
         }

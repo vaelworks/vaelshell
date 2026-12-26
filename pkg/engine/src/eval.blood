@@ -37,12 +37,13 @@ struct Slot {
     assigned: bool,
 }
 
-priv struct FnDef {
-    name: str,
-    params: Vec<FnParam>,
-    return_type: Option<TypeHint>,
-    body: Vec<Stmt>,
-    module_id: str,
+pub struct FnDef {
+    pub name: str,
+    pub attrs: Vec<FnAttr>,
+    pub params: Vec<FnParam>,
+    pub return_type: Option<TypeHint>,
+    pub body: Vec<Stmt>,
+    pub module_id: str,
 }
 
 priv struct CdHook {
@@ -561,9 +562,10 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             ev.typedefs.insert(name.clone(), fields.clone())
             .Normal(Value.Void)
         },
-        .FnDecl { name, params, return_type, body, .. } => {
+        .FnDecl { name, attrs, params, return_type, body, .. } => {
             let def = FnDef {
                 name: name.clone(),
+                attrs: attrs.clone(),
                 params: params.clone(),
                 return_type: return_type.clone(),
                 body: body.clone(),
@@ -1893,6 +1895,54 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         let target = target_opt ?? Value.List([])
         return Value.Str(format_table_value(target, col_map))
+    }
+    if name == "help" {
+        ev.require_std_mod("help", name)?
+        let target_opt: Option<str> = if piped_in is .Some(pv) { .Some(help_value_to_name(pv)) } else { .None }
+        let param_opt: Option<str> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(help_value_to_name(v))
+                    } else if param_opt.is_none() {
+                        param_opt = .Some(Value.to_text(v))
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "param" || k == "p" {
+                        param_opt = .Some(Value.to_text(v))
+                    } else if target_opt.is_none() {
+                        target_opt = .Some(help_value_to_name(v))
+                    }
+                },
+            }
+        }
+        return ev.eval_help_op(target_opt, param_opt)?
+    }
+    if name == "help-info" {
+        ev.require_std_mod("help", name)?
+        let target_opt: Option<str> = if piped_in is .Some(pv) { .Some(help_value_to_name(pv)) } else { .None }
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(help_value_to_name(v))
+                    }
+                },
+                .Named { value: e, .. } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(help_value_to_name(v))
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? ""
+        return ev.eval_help_info_op(target)?
     }
     if name == "append" || name == "prepend" {
         let target_opt: Option<Value> = piped_in.clone()
@@ -3667,6 +3717,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "remove-work"
         || name == "get-work-info"
         || name == "queue-work"
+        || name == "help"
+        || name == "help-info"
     if !is_pipe_builtin {
         return .None
     }
@@ -3702,6 +3754,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let prog_done = false
     let prog_style = "line"
     let prog_fail = false
+    let help_param_opt: Option<str> = .None
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -3907,9 +3960,31 @@ priv fn Evaluator.try_value_pipeline_builtin(
                 if oname == "fail" {
                     prog_fail = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
                 }
+                if oname == "param" {
+                    let pv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    help_param_opt = .Some(Value.to_text(pv))
+                }
             },
             .ShortFlag { flag, value } => {
                 if flag == "i" { insensitive = true }
+                if flag == "p" && name == "help" {
+                    let pv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    help_param_opt = .Some(Value.to_text(pv))
+                }
                 if flag == "c" {
                     let cv = if value is .Some(ve) {
                         ev.eval_expr(ve, .None)?
@@ -4217,6 +4292,30 @@ priv fn Evaluator.try_value_pipeline_builtin(
             value_to_column_map(vals[1].clone())
         } else { [] }
         return .Some(Value.Str(format_table_value(target, cmap)))
+    }
+
+    if name == "help" {
+        ev.require_std_mod("help", name)?
+        let target_opt: Option<str> = if piped_in is .Some(pv) {
+            .Some(help_value_to_name(pv))
+        } else if !vals.is_empty() {
+            .Some(help_value_to_name(vals[0u64].clone()))
+        } else {
+            .None
+        }
+        return .Some(ev.eval_help_op(target_opt, help_param_opt)?)
+    }
+
+    if name == "help-info" {
+        ev.require_std_mod("help", name)?
+        let target = if piped_in is .Some(pv) {
+            help_value_to_name(pv)
+        } else if !vals.is_empty() {
+            help_value_to_name(vals[0u64].clone())
+        } else {
+            ""
+        }
+        return .Some(ev.eval_help_info_op(target)?)
     }
 
     if name == "append" || name == "prepend" {
@@ -4883,6 +4982,7 @@ priv fn Evaluator.import_module_stmts(
         if ev.funcs.lookup(fn_n) is .Some(fd) {
             let tagged = FnDef {
                 name: fd.name,
+                attrs: fd.attrs,
                 params: fd.params,
                 return_type: fd.return_type,
                 body: fd.body,
@@ -4954,6 +5054,46 @@ fn Evaluator.require_std_mod(ev: Evaluator, mod_name: str, cmd: str) fails { Vsh
     if !ev.imported_std.contains(mod_name) {
         fail .RuntimeError { code: 1i64, message: "'${cmd}' requires 'import std/${mod_name}'", trace: [] }
     }
+}
+
+priv fn help_value_to_name(v: Value) -> str {
+    match v {
+        .FnRef(n) => n.clone(),
+        .Str(s) => s.clone(),
+        other => Value.to_text(other),
+    }
+}
+
+priv fn Evaluator.eval_help_op(ev: Evaluator, target_opt: Option<str>, param_opt: Option<str>) -> Value fails { VshError } {
+    let target = match target_opt {
+        .Some(t) => t,
+        .None => return Value.Str(format_help_index(ev.funcs)),
+    }
+    if target.is_empty() {
+        return Value.Str(format_help_index(ev.funcs))
+    }
+    if ev.funcs.lookup(target) is .Some(uf) {
+        if param_opt is .Some(pn) {
+            return Value.Str(format_param_help(target, uf, pn)?)
+        }
+        return Value.Str(format_fn_help(target, uf))
+    }
+    if param_opt.is_none() {
+        if format_builtin_help(target) is .Some(bhelp) {
+            return Value.Str(bhelp)
+        }
+    }
+    fail .RuntimeError { code: 1i64, message: "help: no help found for '${target}'", trace: [] }
+}
+
+priv fn Evaluator.eval_help_info_op(ev: Evaluator, target: str) -> Value fails { VshError } {
+    if target.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "help-info: expected a function name", trace: [] }
+    }
+    if ev.funcs.lookup(target) is .Some(uf) {
+        return user_func_help_record(target, uf)
+    }
+    fail .RuntimeError { code: 1i64, message: "help-info: unknown function '${target}'", trace: [] }
 }
 
 priv fn Evaluator.require_progress_mod(ev: Evaluator, cmd: str) fails { VshError } {

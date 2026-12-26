@@ -8,13 +8,22 @@ pub enum DeclKind {
     Const,
 }
 
-/// Parameter attribute such as `@alias("a")`, `@index(0)`, or `@in`.
+/// Function attribute such as `@help("...")` or `@example("...")`.
+@derive(Eq)
+pub enum FnAttr {
+    Help(str),
+    Example(str),
+}
+
+/// Parameter attribute such as `@alias("a")`, `@index(0)`, `@in`, `@desc("...")`, `@help("...")`, or `@example("...")`.
 @derive(Eq)
 pub enum ParamAttr {
     Alias(str),
     Index(u64),
     In,
     Desc(str),
+    Help(str),
+    Example(str),
 }
 
 pub struct FnParam {
@@ -133,6 +142,7 @@ pub enum Stmt {
     },
     FnDecl {
         name: str,
+        attrs: Vec<FnAttr>,
         type_params: Vec<str>,
         params: Vec<FnParam>,
         return_type: Option<TypeHint>,

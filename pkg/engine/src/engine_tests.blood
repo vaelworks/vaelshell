@@ -1017,3 +1017,72 @@ println "|CHECK:$f0|$f1|$sl|$p1|$p2|$su|$sd_ok|$sd_fail"
         assert out.stdout.contains("|CHECK:| spin|⠙ load|Working...|[#####-----] 50% (5/10) half|[##########] 100% (10/10) done|- tick|✓ Finished|✗ Failed\n")
     }
 }
+
+test "std/help with @help and @example on functions and parameters" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Without `import std/help`, help and help-info fail cleanly
+        let ungated = eval_source("r1 := try { help() }\nr2 := try { help-info(\"x\") }\nprintln \"$(r1.is_err())|$(r2.is_err())\"\n", test_opts())?
+        assert ungated.stdout == "true|true\n"
+
+        let out = eval_source(r#"
+import std/help
+
+@help("Greet a user with an optional loud mode.")
+@example("greet --name vael")
+@example("greet -n vael -u")
+fn greet(
+    @index(0)
+    @alias("n")
+    @help("Target recipient name.")
+    @example("--name vael")
+    @example("-n world")
+    name: string = "world",
+    @alias("u")
+    @desc("Shout the greeting in uppercase.")
+    loud: bool = false
+) string {
+    $loud ? "HELLO $name!" : "hello $name"
+}
+
+let h_fn = help greet
+let h_param_cmd = help greet --param name
+let h_param_short = help greet -p u
+let h_param_call = help("greet", --param "n")
+let h_idx = help()
+let h_builtin = help cd
+let bad_param = try { help("greet", --param "missing") }
+
+let info = help-info("greet")
+let p0 = $info.params[0]
+let p1 = $info.params[1]
+
+println "FN_HAS_HELP:$(contains $h_fn 'Greet a user with an optional loud mode.')"
+println "FN_HAS_SIG:$(contains $h_fn 'fn greet(name: string = ..., loud: bool = ...) -> string')"
+println "FN_HAS_EX1:$(contains $h_fn 'greet --name vael')"
+println "FN_HAS_EX2:$(contains $h_fn 'greet -n vael -u')"
+println "FN_HAS_PEX:$(contains $h_fn '--name vael')"
+println "PCMD_MATCH:$(contains $h_param_cmd 'Target recipient name.')|$(contains $h_param_cmd '-n world')"
+println "PSHORT_MATCH:$(contains $h_param_short 'Shout the greeting in uppercase.')"
+println "PCALL_EQ:$($h_param_call == $h_param_cmd)"
+println "IDX_HAS_FN:$(contains $h_idx 'greet — Greet a user with an optional loud mode.')"
+println "IDX_HAS_MOD:$(contains $h_idx 'std/help')"
+println "BUILTIN_CD:$(contains $h_builtin 'Change the current working directory')"
+println "BAD_PARAM:$(bad_param.is_err())"
+println "INFO:$info.name|$(length $info.examples)|$p0.name|$p0.type|$p0.index|$p0.has_default|$(length $p0.aliases)|$(length $p0.examples)|$p1.name|$p1.help"
+"#, test_opts())?
+
+        assert out.stdout.contains("FN_HAS_HELP:true\n")
+        assert out.stdout.contains("FN_HAS_SIG:true\n")
+        assert out.stdout.contains("FN_HAS_EX1:true\n")
+        assert out.stdout.contains("FN_HAS_EX2:true\n")
+        assert out.stdout.contains("FN_HAS_PEX:true\n")
+        assert out.stdout.contains("PCMD_MATCH:true|true\n")
+        assert out.stdout.contains("PSHORT_MATCH:true\n")
+        assert out.stdout.contains("PCALL_EQ:true\n")
+        assert out.stdout.contains("IDX_HAS_FN:true\n")
+        assert out.stdout.contains("IDX_HAS_MOD:true\n")
+        assert out.stdout.contains("BUILTIN_CD:true\n")
+        assert out.stdout.contains("BAD_PARAM:true\n")
+        assert out.stdout.contains("INFO:greet|2|name|string|0|true|1|2|loud|Shout the greeting in uppercase.\n")
+    }
+}

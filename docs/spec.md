@@ -195,7 +195,7 @@ Functions support **two call styles** that bind to the exact same parameter list
 - **Command style** (space-separated, at statement/pipeline level): positional args + `--option value` / `--option=value` + short/long `bool` flags (`-b`, `--beta`, `--no-beta`).
 - **Expression style** (`name(...)`, no space before `(`): comma-separated positional and/or named (`option: value`) arguments.
 
-Parameters support **default values** (`param: T = defaultExpr`), **generic type parameters** (`fn append<T>(...)`), **union type hints** (`string | list[string]`), **spread / rest parameters** (`...param: list[string]`), and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`), written either vertically or horizontally (no `[]` wrapper needed):
+Functions support `@help("...")` (or `@desc("...")`) and repeatable `@example("...")` attributes above `fn` (or `export fn`), and parameters support **default values** (`param: T = defaultExpr`), **generic type parameters** (`fn append<T>(...)`), **union type hints** (`string | list[string]`), **spread / rest parameters** (`...param: list[string]`), and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`, `@help("...")`, repeatable `@example("...")`), written either vertically or horizontally (no `[]` wrapper needed):
 
 ```vsh
 fn collect(...items: list[string]) list[string] {
@@ -399,6 +399,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/winreg`:** Windows Registry utilities (Windows-only; `reg-get`, `reg-set` with optional `--name`/`-n`, `--value`/`-v`, `--type`/`-t`, `reg-delete`, `reg-exists`, `reg-list`, `reg-keys`, `reg-values`)
 - **`std/workers`:** PowerShell-style background jobs and bounded worker queues: `add-work` (`--name`, `--arg`, `--start`), `start-work`, `wait-work` (`--all`), `cancel-work` (`--all`), `remove-work` (`--all`), `get-work-info` (returns job record with `id`, `name`, `state`, `result`, `error`, `exit_code`, `stdout`, `stderr`), and `queue-work` (`--concurrency` / `--workers` / `-c`, default `10`)
 - **`std/progress`** (also available via `import std/ansi`): Live `\r` terminal status updates, progress bars, and spinners: `status-line`, `clear-line`, `progress-bar` (`--width`, `--label`, `--fill`, `--empty`, `--done`), `spinner-frame` (`--style "line"|"dots"|"arrows"`, `--label`), `spinner-update`, and `spinner-done` (`--fail`)
+- **`std/help`:** Interactive & programmatic documentation generated from `@help`, `@desc`, `@example`, `@alias`, `@index`, and `@in` attributes: `help` (index of user functions & `std/*` modules), `help <fn>` (full function help), `help <fn> --param <name>` / `help <fn> -p <alias>` (focused parameter help), and `help-info <fn>` (structured record with `name`, `signature`, `help`, `examples`, and `params`)
 
 ```vsh
 import std/json

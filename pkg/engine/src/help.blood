@@ -1,0 +1,364 @@
+namespace vaelshell.engine
+
+/// Formats an optional `TypeHint` for help output (`"any"` when omitted).
+pub fn format_type_hint(th: Option<TypeHint>) -> str {
+    match th {
+        .Some(t) => TypeHint.display(t),
+        .None => "any",
+    }
+}
+
+/// Formats a user function signature such as `fn greet(name: string, loud: bool = ...) -> string`.
+pub fn format_fn_signature(name: str, uf: FnDef) -> str {
+    let parts: Vec<str> = []
+    for p in uf.params {
+        let seg = std.bytes.Bytes.new()
+        if p.is_rest {
+            seg.push_str("...")
+        }
+        seg.push_str(p.name)
+        if p.type_hint is .Some(th) {
+            seg.push_str(": ")
+            seg.push_str(TypeHint.display(th))
+        }
+        if p.default_expr.is_some() {
+            seg.push_str(" = ...")
+        }
+        parts.push(seg.to_str() catch { std.Malformed { .. } => p.name.clone() })
+    }
+    let sig = "fn ${name}(${std.text.join(parts, ", ")})"
+    if uf.return_type is .Some(rt) {
+        return "${sig} -> ${TypeHint.display(rt)}"
+    }
+    sig
+}
+
+priv fn collect_fn_helps(attrs: Vec<FnAttr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attrs {
+        match a {
+            .Help(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn collect_fn_examples(attrs: Vec<FnAttr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attrs {
+        match a {
+            .Example(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn collect_param_helps(attrs: Vec<ParamAttr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attrs {
+        match a {
+            .Help(s) => out.push(s.clone()),
+            .Desc(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn collect_param_examples(attrs: Vec<ParamAttr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attrs {
+        match a {
+            .Example(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn collect_param_aliases(attrs: Vec<ParamAttr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attrs {
+        match a {
+            .Alias(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn param_is_in(attrs: Vec<ParamAttr>) -> bool {
+    for a in attrs {
+        if a == .In {
+            return true
+        }
+    }
+    false
+}
+
+priv fn param_index(attrs: Vec<ParamAttr>) -> i64 {
+    for a in attrs {
+        match a {
+            .Index(n) => return n.to_i64(),
+            _ => (),
+        }
+    }
+    -1i64
+}
+
+priv fn strip_param_prefix(raw: str) -> str {
+    if raw.starts_with("--") {
+        return raw[2u64..raw.len()].clone()
+    }
+    if raw.starts_with("-") || raw.starts_with("$") {
+        return raw[1u64..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+/// Builds the structured `Value.Record` returned by `help-info`.
+pub fn user_func_help_record(name: str, uf: FnDef) -> Value {
+    let help_lines = collect_fn_helps(uf.attrs.clone())
+    let example_lines = collect_fn_examples(uf.attrs.clone())
+    let ex_vals: Vec<Value> = []
+    for ex in example_lines {
+        ex_vals.push(Value.Str(ex.clone()))
+    }
+
+    let param_vals: Vec<Value> = []
+    for p in uf.params {
+        let pm: Map<str, Value> = Map.new()
+        let p_aliases = collect_param_aliases(p.attrs.clone())
+        let alias_vals: Vec<Value> = []
+        for al in p_aliases {
+            alias_vals.push(Value.Str(al.clone()))
+        }
+        let p_helps = collect_param_helps(p.attrs.clone())
+        let p_examples = collect_param_examples(p.attrs.clone())
+        let p_ex_vals: Vec<Value> = []
+        for ex in p_examples {
+            p_ex_vals.push(Value.Str(ex.clone()))
+        }
+        pm.insert("name", Value.Str(p.name.clone()))
+        pm.insert("type", Value.Str(format_type_hint(p.type_hint.clone())))
+        pm.insert("aliases", Value.List(alias_vals))
+        pm.insert("is_in", Value.Bool(param_is_in(p.attrs.clone())))
+        pm.insert("index", Value.Long(param_index(p.attrs.clone())))
+        pm.insert("is_rest", Value.Bool(p.is_rest))
+        pm.insert("has_default", Value.Bool(p.default_expr.is_some()))
+        pm.insert("help", Value.Str(std.text.join(p_helps, "\n")))
+        pm.insert("examples", Value.List(p_ex_vals))
+        param_vals.push(Value.Record(pm))
+    }
+
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("name", Value.Str(name.clone()))
+    rec.insert("signature", Value.Str(format_fn_signature(name, uf)))
+    rec.insert("help", Value.Str(std.text.join(help_lines, "\n")))
+    rec.insert("examples", Value.List(ex_vals))
+    rec.insert("params", Value.List(param_vals))
+    Value.Record(rec)
+}
+
+/// Formats readable multi-line help text for a user-defined function.
+pub fn format_fn_help(name: str, uf: FnDef) -> str {
+    let lines: Vec<str> = []
+    let sig = format_fn_signature(name.clone(), uf.clone())
+    lines.push("${name} — ${sig}")
+
+    let helps = collect_fn_helps(uf.attrs.clone())
+    if !helps.is_empty() {
+        lines.push("")
+        for h in helps {
+            lines.push(h.clone())
+        }
+    }
+
+    if !uf.params.is_empty() {
+        lines.push("")
+        lines.push("Parameters:")
+        for p in uf.params {
+            let flags: Vec<str> = ["--${p.name}"]
+            for al in collect_param_aliases(p.attrs.clone()) {
+                flags.push("-${al}")
+            }
+            let tags: Vec<str> = []
+            if param_is_in(p.attrs.clone()) {
+                tags.push("@in")
+            }
+            let idx = param_index(p.attrs.clone())
+            if idx >= 0i64 {
+                tags.push("@index(${idx})")
+            }
+            if p.is_rest {
+                tags.push("...")
+            }
+            if p.default_expr.is_some() {
+                tags.push("(optional)")
+            }
+            let type_s = format_type_hint(p.type_hint.clone())
+            let header = "  ${std.text.join(flags, ", ")} <${type_s}>"
+            if !tags.is_empty() {
+                header = "${header} [${std.text.join(tags, ", ")}]"
+            }
+            let p_helps = collect_param_helps(p.attrs.clone())
+            if !p_helps.is_empty() {
+                header = "${header} — ${std.text.join(p_helps, " ")}"
+            }
+            lines.push(header)
+            for ex in collect_param_examples(p.attrs.clone()) {
+                lines.push("    Example: ${ex}")
+            }
+        }
+    }
+
+    let examples = collect_fn_examples(uf.attrs.clone())
+    if !examples.is_empty() {
+        lines.push("")
+        lines.push("Examples:")
+        for ex in examples {
+            lines.push("  ${ex}")
+        }
+    }
+
+    std.text.join(lines, "\n")
+}
+
+/// Formats focused multi-line help text for a single parameter of a user-defined function.
+pub fn format_param_help(fn_name: str, uf: FnDef, param_name: str) -> str fails { VshError } {
+    let needle = strip_param_prefix(param_name.clone())
+    let found: Option<FnParam> = .None
+    for p in uf.params {
+        if p.name == needle {
+            found = .Some(p.clone())
+            break
+        }
+        let aliases = collect_param_aliases(p.attrs.clone())
+        if aliases.contains(needle) {
+            found = .Some(p.clone())
+            break
+        }
+    }
+    let p = match found {
+        .Some(fp) => fp,
+        .None => fail .RuntimeError {
+            code: 1i64,
+            message: "help: function '${fn_name}' has no parameter '${param_name}'",
+            trace: [],
+        },
+    }
+
+    let lines: Vec<str> = []
+    let aliases = collect_param_aliases(p.attrs.clone())
+    let alias_suffix = if !aliases.is_empty() {
+        let af: Vec<str> = []
+        for al in aliases {
+            af.push("-${al}")
+        }
+        " (${std.text.join(af, ", ")})"
+    } else {
+        ""
+    }
+    lines.push("${fn_name} --${p.name}${alias_suffix}")
+
+    let type_s = format_type_hint(p.type_hint.clone())
+    let opt_s = if p.default_expr.is_some() { " (optional)" } else { "" }
+    lines.push("Type: ${type_s}${opt_s}")
+
+    let tags: Vec<str> = []
+    if param_is_in(p.attrs.clone()) {
+        tags.push("@in")
+    }
+    let idx = param_index(p.attrs.clone())
+    if idx >= 0i64 {
+        tags.push("@index(${idx})")
+    }
+    if p.is_rest {
+        tags.push("...")
+    }
+    if !tags.is_empty() {
+        lines.push("Attributes: ${std.text.join(tags, ", ")}")
+    }
+
+    let p_helps = collect_param_helps(p.attrs.clone())
+    if !p_helps.is_empty() {
+        lines.push("")
+        for h in p_helps {
+            lines.push(h.clone())
+        }
+    }
+
+    let p_examples = collect_param_examples(p.attrs.clone())
+    if !p_examples.is_empty() {
+        lines.push("")
+        lines.push("Examples:")
+        for ex in p_examples {
+            lines.push("  ${ex}")
+        }
+    }
+
+    std.text.join(lines, "\n")
+}
+
+/// Formats the top-level help index listing in-scope user functions and `std/*` modules.
+pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
+    let lines: Vec<str> = []
+    lines.push("VaelShell Help")
+    lines.push("Usage: help [<function>] [--param <name>] | help-info <function>")
+
+    let fn_keys = funcs.keys_view()
+    if !fn_keys.is_empty() {
+        lines.push("")
+        lines.push("Functions:")
+        for k in fn_keys {
+            if funcs.lookup(k) is .Some(uf) {
+                let helps = collect_fn_helps(uf.attrs.clone())
+                let summary = if !helps.is_empty() {
+                    let first_lines = helps[0u64].split("\n")
+                    if !first_lines.is_empty() { first_lines[0u64].clone() } else { helps[0u64].clone() }
+                } else {
+                    format_fn_signature(k.clone(), uf)
+                }
+                lines.push("  ${k} — ${summary}")
+            }
+        }
+    }
+
+    lines.push("")
+    lines.push("Standard Modules (import std/<name>):")
+    lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
+    lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help")
+    std.text.join(lines, "\n")
+}
+
+/// Provides concise fallback help for common VaelShell builtins when not shadowed by a user function.
+pub fn format_builtin_help(name: str) -> Option<str> {
+    if name == "cd" { return .Some("cd [dir] — Change the current working directory (supports `-` and `pushd`/`popd`).") }
+    if name == "pwd" { return .Some("pwd — Print the current working directory.") }
+    if name == "alias" { return .Some("alias [name] [expansion] — Define or list command aliases.") }
+    if name == "echo" { return .Some("echo [args...] — Write arguments separated by spaces followed by a newline.") }
+    if name == "print" { return .Some("print [args...] — Write text to stdout without a trailing newline.") }
+    if name == "println" { return .Some("println [args...] — Write text to stdout with a trailing newline.") }
+    if name == "eprint" { return .Some("eprint [args...] — Write text to stderr without a trailing newline.") }
+    if name == "eprintln" { return .Some("eprintln [args...] — Write text to stderr with a trailing newline.") }
+    if name == "is-file" { return .Some("is-file <path> — Return true if <path> exists and is a regular file.") }
+    if name == "is-dir" { return .Some("is-dir <path> — Return true if <path> exists and is a directory.") }
+    if name == "is-elevated" { return .Some("is-elevated — Return true if running with elevated (root/admin) privileges.") }
+    if name == "read-file" { return .Some("read-file <path> [--encoding <enc>] — Read file contents as text or binary.") }
+    if name == "write-file" { return .Some("write-file <path> <content> [--encoding <enc>] — Write text or binary content to a file.") }
+    if name == "format-table" { return .Some("format-table [value] [--columns <cols>] — Format a list/record as an aligned text table.") }
+    if name == "add-work" { return .Some("add-work <closure|script> [--name <n>] [--arg <v>] [--start] — Create a background worker job (std/workers).") }
+    if name == "start-work" { return .Some("start-work <handle...> | --all — Start pending background worker jobs (std/workers).") }
+    if name == "wait-work" { return .Some("wait-work <handle...> — Wait for worker jobs and return their result record(s) (std/workers).") }
+    if name == "cancel-work" { return .Some("cancel-work <handle...> — Cancel pending worker jobs (std/workers).") }
+    if name == "remove-work" { return .Some("remove-work <handle...> — Remove completed or cancelled worker jobs (std/workers).") }
+    if name == "get-work-info" { return .Some("get-work-info <handle> — Inspect a worker job's state, stdout, stderr, and result (std/workers).") }
+    if name == "queue-work" { return .Some("queue-work <items> <closure|script> [--concurrency <n>] — Run bounded worker queue over items (std/workers).") }
+    if name == "progress-bar" { return .Some("progress-bar <current> <total> [--width <n>] [--label <s>] [--done] — Render a live carriage-return progress bar (std/progress).") }
+    if name == "status-line" { return .Some("status-line <text> — Render a live single-line status update (std/progress).") }
+    if name == "help" { return .Some("help [<function>] [--param <name>] — Display help for functions, parameters, or builtins (std/help).") }
+    if name == "help-info" { return .Some("help-info <function> — Return structured help metadata record for a user function (std/help).") }
+    .None
+}
