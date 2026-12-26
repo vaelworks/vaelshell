@@ -83,7 +83,7 @@ pub fn all_std_modules() -> Vec<str> {
     [
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
-        "workers", "progress", "help", "util",
+        "workers", "progress", "help", "util", "assert",
     ]
 }
 
@@ -126,6 +126,9 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     }
     if mod_name == "help" { return ["help", "help-info"] }
     if mod_name == "util" { return [] }
+    if mod_name == "assert" {
+        return ["ok", "fail", "assert-equal", "assert-not-equal", "assert-throws", "assert-null", "assert-not-null", "assert-type"]
+    }
     []
 }
 
@@ -135,12 +138,13 @@ pub fn global_builtin_functions() -> Vec<str> {
         "cd", "pwd", "cwd", "pushd", "popd", "alias",
         "echo", "print", "println", "eprint", "eprintln",
         "read-file", "write-file",
-        "is-file", "is-dir", "is-empty", "is-null", "is-undefined", "is-elevated",
+        "is-file", "is-dir", "is-empty", "is-not-empty", "is-null", "is-undefined", "is-elevated",
         "length", "contains", "index-of", "split", "join", "first", "where",
         "append", "prepend", "slice", "format-table",
         "add-cd-hook", "rm-cd-hook",
         "readline", "history", "prompt-string", "prompt-choice", "prompt-secret",
         "unprotect", "ok", "fail", "exit",
+        "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
     ]
 }

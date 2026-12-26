@@ -94,6 +94,7 @@ git log --oneline \
 | `slice[T]` | Live mutable view into a `list`; setting `$s[0] = val` mutates the backing list |
 | `range` | Integer range: half-open `0..10`, inclusive `0..=10` |
 | `record` (alias `object`) | Insertion-ordered key/value object `{ key: value }` (data-only, no functions on it). Functions as an ordered map; use `record[V]` or `record[K, V]` for typed value hints. JSON/YAML/TOML/INI parse into `record`, `list`, and primitive values. |
+| `block` | First-class deferred code block / anonymous closure (`{ ... }` or `{ \|x\| ... }`), invocable via `$action(...)` or `action(...)` |
 | `T1 \| T2` | Union type hint (e.g. `string \| list[string]`, `T \| list[T]`) |
 | `result[T, error]` | Success (`ok(T)`) or failure (`fail(error)`) value |
 | `error` | Built-in record shape `{ message: string, code: long, trace: list[string] }` |
@@ -345,7 +346,8 @@ let ok = $count > 0 ? true : false
 - **Compound & index assignment:** `$list += val`, `$list += ["one", "two"]`, `$list -= val`, `$str += "more"`, `$list[0] = "value"`, `$map["key"] = "value"`.
 - **Builtins (function, method, and pipeline forms):**
   - Collections & strings: `length`, `first [N]`, `append`, `prepend` (`--index N`), `slice($list, offset [, length])`, `format-table` (`--columns { "Header": "field" }` or `["field1", "field2"]`), `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
-  - Predicates: `is-file`, `is-dir`, `is-elevated` (checks admin/root elevation across Linux, macOS, and Windows), `is-empty`, `is-null`, `is-undefined`.
+  - Predicates: `is-file`, `is-dir`, `is-elevated` (checks admin/root elevation across Linux, macOS, and Windows), `is-empty`, `is-not-empty`, `is-null`, `is-undefined`.
+  - Testing: `test <name> [--skip [cond]] { ... }` / `test(name, action, skip?)`, `run-tests [filter]` (and CLI `vsh test [paths...] [--filter <glob>]`).
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Scope introspection (always available globally, reflecting only what is currently in scope):
     - `list-functions [glob] [--as-records | -r]` — lists in-scope user functions, global builtins, and functions from imported `std/*` modules (sorted alphabetically; optional `*`/`?` glob filter; returns names by default or metadata records with `--as-records`).
@@ -370,7 +372,7 @@ let ok = $count > 0 ? true : false
   ```
 - **Standalone `try` (without `catch`)** evaluates to `result[T, error]`:
   ```vsh
-  res := try { test -f "README.md" }   // result[bool, error]
+  res := try { is-file "README.md" }   // result[bool, error]
   attempt := try { my-func --alpha "x" }
   ```
 - **Global `ok(value)` and `fail(err)`** construct `result[T, error]` values directly.
@@ -381,7 +383,7 @@ let ok = $count > 0 ? true : false
 
 - **Pipelines:** `cmd1 | cmd2 | cmd3`
 - **Logical chaining:** `&&` (run next on exit 0), `||` (run next on non-zero), `!` (negate exit status)
-- **Builtins:** `test`, `[ ... ]`, `true`, `false`, `cd`, `pwd`, `pushd`, `popd`, `dotenv`, `exit`
+- **Builtins:** `true`, `false`, `cd`, `pwd`, `pushd`, `popd`, `dotenv`, `exit`, `test`, `run-tests`
 - **Redirections:** `>`, `>>`, `<`, `2>`, `2>>`, `&>`, `&>>`, `2>&1`, `1>&2`, `<<<` (here-string), `<<EOF` / `<<'EOF'` (here-doc)
 - **Path-based commands & cross-platform `#!` shebangs:** Scripts can be invoked directly by path (`./path/to/script my-arg`, `../script`, `~/bin/script`, `/abs/script`, `dir/script.vsh`). Leading UTF-8 BOMs (`0xEF 0xBB 0xBF`) before `#!` are skipped automatically. Scripts with a VaelShell shebang (`#!/usr/bin/env vsh`, `#!/usr/bin/vsh`, etc.) execute directly in a child VaelShell evaluator across Linux, macOS, and Windows; scripts targeting other interpreters (e.g., `#!/usr/bin/env python3`, `#!/bin/bash`) automatically resolve their shebang on Windows or when direct `execve` fails on Unix.
 
@@ -405,6 +407,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/workers`:** PowerShell-style background jobs and bounded worker queues: `add-work` (`--name`, `--arg`, `--start`), `start-work`, `wait-work` (`--all`), `cancel-work` (`--all`), `remove-work` (`--all`), `get-work-info` (returns job record with `id`, `name`, `state`, `result`, `error`, `exit_code`, `stdout`, `stderr`), and `queue-work` (`--concurrency` / `--workers` / `-c`, default `10`)
 - **`std/progress`** (also available via `import std/ansi`): Live `\r` terminal status updates, progress bars, and spinners: `status-line`, `clear-line`, `progress-bar` (`--width`, `--label`, `--fill`, `--empty`, `--done`), `spinner-frame` (`--style "line"|"dots"|"arrows"`, `--label`), `spinner-update`, and `spinner-done` (`--fail`)
 - **`std/help`:** Interactive & programmatic documentation generated from `@help`, `@desc`, `@example`, `@alias`, `@index`, and `@in` attributes: `help` (index of user functions & `std/*` modules), `help <fn>` (full function help), `help <fn> --param <name>` / `help <fn> -p <alias>` (focused parameter help), and `help-info <fn>` (structured record with `name`, `signature`, `help`, `examples`, and `params`)
+- **`std/assert`:** Test assertions: `ok(cond, message?)`, `fail(cond, message?)`, `assert-equal(left, right, message?)` (deep strict equality), `assert-not-equal(left, right, message?)`, `assert-throws(action, match?, message?)`, `assert-null(value, message?)`, `assert-not-null(value, message?)`, and `assert-type(value, type, message?)`
 
 ```vsh
 import std/json

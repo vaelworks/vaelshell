@@ -41,7 +41,7 @@ clear-all $tok
 - **`pkg/engine` (`vaelshell.engine`)**: Embeddable VaelShell lexer, parser, static checker, interpreter, formats (JSON/YAML/TOML/INI/CSV/TSV/SemVer), and `module.vshm` / `vsh pkg` loader.
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
-- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh lsp`, `vsh pkg`).
+- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh test`, `vsh lsp`, `vsh pkg`).
 - **`editors/vscode`**: VS Code / Cursor / Windsurf language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`) with setup guides for Neovim, Helix, and Zed.
 
 ## Build & test
@@ -55,7 +55,7 @@ blood build vaelshell.cli.main -o ./vsh
 
 ## Milestones & TODO
 
-- **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), interpreter, global predicates (including `is-elevated`), scope-aware introspection (`list-functions`, `get-function`, `list-modules`, `get-module`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver` including `semver-satisfies` range matching, `ansi` including color capability detection, `progress` with live `\r` status lines / progress bars / spinners, `workers` with PowerShell-style background jobs and bounded `queue-work`, `help` with `@help` / `@example` attributes and `help` / `help-info`, `log`, `datetime`, `paths`, `winreg`), `std/*` engine version validation (`import std/<mod>@<range>`), `pkg/posix`, `module.vshm` typed `dep`/`deps` dependencies with SemVer range resolution + `vsh pkg` (`add`, `install`, `list`, `update`, `remove`, `sync`).
+- **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), first-class `block` closures + built-in test runner (`test`, `run-tests`, `vsh test`) and `std/assert`, interpreter, global predicates (including `is-elevated` and `is-not-empty`), scope-aware introspection (`list-functions`, `get-function`, `list-modules`, `get-module`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver` including `semver-satisfies` range matching, `ansi` including color capability detection, `progress` with live `\r` status lines / progress bars / spinners, `workers` with PowerShell-style background jobs and bounded `queue-work`, `help` with `@help` / `@example` attributes and `help` / `help-info`, `log`, `datetime`, `paths`, `winreg`, `assert`), `std/*` engine version validation (`import std/<mod>@<range>`), `pkg/posix`, `module.vshm` typed `dep`/`deps` dependencies with SemVer range resolution + `vsh pkg` (`add`, `install`, `list`, `update`, `remove`, `sync`).
 - **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`), completion, job control.
 - **Milestone 3 (TODO):**
   - **Code signing & signed-only execution policy:** sign `.vsh` scripts and `module.vshm` modules, and support an execution policy that only allows signed scripts/modules to run or be imported.

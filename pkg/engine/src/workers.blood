@@ -118,6 +118,7 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         capture_depth: 0u64,
         next_worker_id: 1i64,
         workers: [],
+        tests: [],
     }
 }
 

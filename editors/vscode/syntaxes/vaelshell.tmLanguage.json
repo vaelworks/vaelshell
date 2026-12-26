@@ -104,7 +104,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.vsh",
-          "match": "\\b(?:string|long|double|bool|binary|duration|datetime|list|record|object|slice|secret|result|error|any|void|semver)\\b"
+          "match": "\\b(?:string|long|double|bool|binary|duration|datetime|list|record|object|slice|secret|result|error|any|void|semver|block)\\b"
         }
       ]
     },

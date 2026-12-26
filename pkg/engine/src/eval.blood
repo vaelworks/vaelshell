@@ -61,10 +61,10 @@ priv enum Flow {
 }
 
 pub struct Evaluator {
-    priv scopes: Vec<Map<str, Slot>>,
-    priv funcs: Map<str, FnDef>,
+    scopes: Vec<Map<str, Slot>>,
+    funcs: Map<str, FnDef>,
     priv mod_priv_funcs: Map<str, Map<str, FnDef>>,
-    priv imported_std: Set<str>,
+    imported_std: Set<str>,
     priv loaded_modules: Map<str, LoadedModule>,
     priv loading_modules: Set<str>,
     priv aliases: Map<str, str>,
@@ -79,7 +79,7 @@ pub struct Evaluator {
     priv host_name: str,
     priv dir_stack: Vec<str>,
     priv cwd: str,
-    priv last_code: i64,
+    last_code: i64,
     priv root_val: Value,
     priv stdout_buf: std.bytes.Bytes,
     priv stderr_buf: std.bytes.Bytes,
@@ -90,6 +90,7 @@ pub struct Evaluator {
     priv capture_depth: u64,
     priv next_worker_id: i64,
     priv workers: Vec<WorkerJob>,
+    pub tests: Vec<RegisteredTest>,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -127,6 +128,7 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "progress"
         || mod_name == "util"
         || mod_name == "help"
+        || mod_name == "assert"
 }
 
 priv fn build_host_record(host_name: str, prompt: str) -> Value {
@@ -217,6 +219,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         capture_depth: 0u64,
         next_worker_id: 1i64,
         workers: [],
+        tests: [],
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
@@ -263,7 +266,7 @@ pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { 
     eval_stmts_with_evaluator(stmts, mut ev)?
 }
 
-priv fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
+fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let final_val = Value.Void
     let exit_code = 0i32
     let exec_res: Option<VshError> = try {
@@ -450,7 +453,17 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
             if init is .Some(expr) {
-                let val = ev.eval_expr(expr, .None)?
+                let val = if is_block_type_hint(type_hint.clone()) {
+                    match expr {
+                        .BlockExpr(body) => Value.ClosureVal { params: [], body: body.clone() },
+                        other => {
+                            let v = ev.eval_expr(other, .None)?
+                            coerce_to_block(v.clone()) ?? v
+                        },
+                    }
+                } else {
+                    ev.eval_expr(expr, .None)?
+                }
                 ev.validate_type(val.clone(), type_hint.clone(), name)?
                 ev.define_slot(name.clone(), Slot { kind: kind.clone(), type_hint: type_hint.clone(), value: val, assigned: true })
             } else {
@@ -2400,6 +2413,16 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return eval_winreg_op(name, vals, reg_name_opt, reg_type_opt, reg_value_opt)?
     }
     if name == "ok" {
+        if ev.imported_std.contains("assert") {
+            let vals: Vec<Value> = []
+            for a in args {
+                match a {
+                    .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                    .Named { value, .. } => vals.push(ev.eval_expr(value, .None)?),
+                }
+            }
+            return ev.eval_assert_builtin("ok", vals)?
+        }
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -2409,6 +2432,20 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.ResultVal { is_ok: true, payload: Box.new(v) }
     }
     if name == "fail" {
+        if ev.imported_std.contains("assert") {
+            let vals: Vec<Value> = []
+            for a in args {
+                match a {
+                    .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                    .Named { value, .. } => vals.push(ev.eval_expr(value, .None)?),
+                }
+            }
+            if !vals.is_empty() && (vals[0u64] is .Bool(_)) {
+                return ev.eval_assert_builtin("fail", vals)?
+            }
+            let msg = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "error" }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -2420,6 +2457,75 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             _ => Value.ErrorVal { message: Value.to_text(v), code: 1i64, trace: [] },
         }
         return Value.ResultVal { is_ok: false, payload: Box.new(err_v) }
+    }
+    if name == "test" && (builtin_only || !ev.funcs.contains("test")) {
+        let tname = ""
+        let taction: Option<Value> = .None
+        let tskip = false
+        let pos_idx = 0u64
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if pos_idx == 0u64 { tname = Value.to_text(v) }
+                    else if pos_idx == 1u64 { taction = .Some(v) }
+                    else if pos_idx == 2u64 { tskip = Value.is_truthy(v) }
+                    pos_idx += 1u64
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "name" { tname = Value.to_text(v) }
+                    else if k == "action" { taction = .Some(v) }
+                    else if k == "skip" { tskip = Value.is_truthy(v) }
+                },
+            }
+        }
+        let act = match taction {
+            .Some(v) => v,
+            .None => fail .RuntimeError { code: 1i64, message: "test requires (name, action, skip?)", trace: [] },
+        }
+        return ev.register_test(tname, act, tskip)?
+    }
+    if name == "run-tests" {
+        let filter = ""
+        for a in args {
+            match a {
+                .Positional(e) => { filter = Value.to_text(ev.eval_expr(e, .None)?) },
+                .Named { name: k, value: e } => {
+                    if k == "filter" { filter = Value.to_text(ev.eval_expr(e, .None)?) }
+                },
+            }
+        }
+        return ev.run_registered_tests(filter)?
+    }
+    if name == "assert-equal" || name == "assert-not-equal" || name == "assert-throws" || name == "assert-null" || name == "assert-not-null" || name == "assert-type" {
+        let vals: Vec<Value> = []
+        let match_named: Option<Value> = .None
+        let msg_named: Option<Value> = .None
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "match" { match_named = .Some(v) }
+                    else if k == "message" { msg_named = .Some(v) }
+                    else { vals.push(v) }
+                },
+            }
+        }
+        if name == "assert-throws" {
+            if match_named is .Some(mv) {
+                while vals.len() < 1u64 { vals.push(Value.Null) }
+                if vals.len() == 1u64 { vals.push(mv) }
+            }
+            if msg_named is .Some(msv) {
+                if vals.len() == 1u64 { vals.push(Value.Null) }
+                vals.push(msv)
+            }
+        } else if msg_named is .Some(msv) {
+            vals.push(msv)
+        }
+        return ev.eval_assert_builtin(name, vals)?
     }
     if name == "len" || name == "length" {
         let v = if !args.is_empty() {
@@ -2489,6 +2595,15 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             }
         } else { Value.Undefined }
         return Value.Bool(check_is_empty(v))
+    }
+    if name == "is-not-empty" {
+        let v = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => ev.eval_expr(e, .None)?,
+                .Named { value, .. } => ev.eval_expr(value, .None)?,
+            }
+        } else { Value.Undefined }
+        return Value.Bool(!check_is_empty(v))
     }
     if name == "is-null" {
         let v = if !args.is_empty() {
@@ -2701,18 +2816,37 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.Str(joined)
     }
 
-    // User-defined function or callable StyleFn variable (skipped when invoked as `builtin:<name>`)
+    // User-defined function or callable variable (`StyleFn`, `ClosureVal`, `FnRef`) (skipped when invoked as `builtin:<name>`)
     if !builtin_only {
-        if ev.lookup_var(name) is .StyleFn { prefix } {
-            let txt = if !args.is_empty() {
-                match args[0].clone() {
-                    .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
-                    .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+        let looked = ev.lookup_var(name)
+        match looked {
+            .StyleFn { prefix } => {
+                let txt = if !args.is_empty() {
+                    match args[0].clone() {
+                        .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                        .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+                    }
+                } else if piped_in is .Some(pv) {
+                    Value.to_text(pv)
+                } else { "" }
+                return Value.Str(ansi_wrap(prefix, txt))
+            },
+            .ClosureVal { params, body } => {
+                let call_vals: Vec<Value> = []
+                for a in args {
+                    match a {
+                        .Positional(e) => call_vals.push(ev.eval_expr(e, .None)?),
+                        .Named { value, .. } => call_vals.push(ev.eval_expr(value, .None)?),
+                    }
                 }
-            } else if piped_in is .Some(pv) {
-                Value.to_text(pv)
-            } else { "" }
-            return Value.Str(ansi_wrap(prefix, txt))
+                return ev.invoke_closure(params, body, call_vals)?
+            },
+            .FnRef(target_name) => {
+                if target_name != name {
+                    return ev.eval_fn_call_expr(target_name, args, piped_in, false)?
+                }
+            },
+            _ => (),
         }
         if ev.funcs.lookup(name) is .Some(fdef) {
             let positional: Vec<Value> = []
@@ -2742,7 +2876,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
     fail .RuntimeError { code: 127i64, message: "undefined function '${name}'", trace: [] }
 }
 
-priv fn Evaluator.invoke_user_fn(
+fn Evaluator.invoke_user_fn(
     mut ev: Evaluator,
     fdef: FnDef,
     positional: Vec<Value>,
@@ -2862,6 +2996,11 @@ priv fn Evaluator.invoke_user_fn(
                 Value.Null
             } else {
                 fail .RuntimeError { code: 1i64, message: "missing required parameter '${p.name}' in call to '${fdef.name}'", trace: [] }
+            }
+        }
+        if is_block_type_hint(p.type_hint.clone()) {
+            if coerce_to_block(val.clone()) is .Some(bv) {
+                val = bv
             }
         }
         ev.validate_type(val.clone(), p.type_hint.clone(), p.name)?
@@ -3458,15 +3597,6 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
         }
         return .Some(Value.Void)
     }
-    if name == "test" || name == "[" {
-        let targs = args.clone()
-        if name == "[" && !targs.is_empty() && targs[targs.len() - 1u64] == "]" {
-            let _ = try { targs.pop()? } catch { NotFound { .. } => "" }
-        }
-        let ok = eval_test_builtin(ev.cwd, targs)
-        ev.set_last_code(if ok { 0i64 } else { 1i64 })
-        return .Some(Value.Bool(ok))
-    }
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         let text = if !args.is_empty() {
             std.text.join(args, " ")
@@ -3505,29 +3635,6 @@ priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str
         return .Some(Value.Str(out_txt))
     }
     .None
-}
-
-priv fn eval_test_builtin(cwd: str, args: Vec<str>) -> bool needs { std.sys.Fs } {
-    if args.is_empty() { return false }
-    if args.len() == 1u64 { return !args[0].is_empty() }
-    if args.len() == 2u64 {
-        let op = args[0]
-        let v = args[1]
-        if op == "-z" { return v.is_empty() }
-        if op == "-n" { return !v.is_empty() }
-        if op == "-e" || op == "-f" || op == "-d" {
-            return std.sys.Fs.exists(resolve_path(cwd, v.clone())) catch { std.sys.IoError { .. } => false }
-        }
-        if op == "!" { return v.is_empty() }
-    }
-    if args.len() == 3u64 {
-        let a = args[0]
-        let op = args[1]
-        let b = args[2]
-        if op == "=" || op == "==" { return a == b }
-        if op == "!=" { return a != b }
-    }
-    false
 }
 
 priv fn resolve_path(cwd: str, path: str) -> str {
@@ -3805,6 +3912,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "is-dir"
         || name == "is-elevated"
         || name == "is-empty"
+        || name == "is-not-empty"
         || name == "is-null"
         || name == "is-undefined"
         || name == "alias"
@@ -3890,6 +3998,16 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "get-function"
         || name == "list-modules"
         || name == "get-module"
+        || name == "test"
+        || name == "run-tests"
+        || name == "ok"
+        || name == "fail"
+        || name == "assert-equal"
+        || name == "assert-not-equal"
+        || name == "assert-throws"
+        || name == "assert-null"
+        || name == "assert-not-null"
+        || name == "assert-type"
     if !is_pipe_builtin {
         return .None
     }
@@ -3927,6 +4045,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let prog_fail = false
     let help_param_opt: Option<str> = .None
     let as_records_flag = false
+    let skip_flag = false
+    let filter_opt: Option<str> = .None
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -4145,6 +4265,41 @@ priv fn Evaluator.try_value_pipeline_builtin(
                 }
                 if oname == "as-records" || oname == "as_records" {
                     as_records_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if oname == "skip" {
+                    if value is .Some(ve) {
+                        skip_flag = Value.is_truthy(ev.eval_expr(ve, .None)?)
+                    } else if ai + 1u64 < args.len() {
+                        match args[ai + 1u64].clone() {
+                            .Positional(ne) => {
+                                let is_block_arg = match ne {
+                                    .ClosureExpr { .. } => true,
+                                    .RecordLit(entries) => entries.is_empty(),
+                                    _ => false,
+                                }
+                                if is_block_arg {
+                                    skip_flag = true
+                                } else {
+                                    ai += 1u64
+                                    skip_flag = Value.is_truthy(ev.eval_expr(ne, .None)?)
+                                }
+                            },
+                            _ => { skip_flag = true },
+                        }
+                    } else {
+                        skip_flag = true
+                    }
+                }
+                if oname == "filter" {
+                    let fv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    filter_opt = .Some(Value.to_text(fv))
                 }
             },
             .ShortFlag { flag, value } => {
@@ -4626,6 +4781,60 @@ priv fn Evaluator.try_value_pipeline_builtin(
         let ok = check_is_empty(target)
         ev.last_code = if ok { 0i64 } else { 1i64 }
         return .Some(Value.Bool(ok))
+    }
+
+    if name == "is-not-empty" {
+        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        let ok = !check_is_empty(target)
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
+    if name == "test" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "test requires a name and a block action", trace: [] }
+        }
+        let tname = Value.to_text(vals[0u64].clone())
+        let taction = vals[1u64].clone()
+        let tskip = if skip_flag {
+            true
+        } else if vals.len() >= 3u64 {
+            Value.is_truthy(vals[2u64].clone())
+        } else {
+            false
+        }
+        return .Some(ev.register_test(tname, taction, tskip)?)
+    }
+
+    if name == "run-tests" {
+        let filter = if filter_opt is .Some(f) {
+            f
+        } else if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else {
+            ""
+        }
+        return .Some(ev.run_registered_tests(filter)?)
+    }
+
+    if name == "ok" {
+        if ev.imported_std.contains("assert") {
+            return .Some(ev.eval_assert_builtin("ok", vals)?)
+        }
+        let v = if !vals.is_empty() { vals[0u64].clone() } else { Value.Void }
+        return .Some(Value.ResultVal { is_ok: true, payload: Box.new(v) })
+    }
+
+    if name == "fail" {
+        if ev.imported_std.contains("assert") && !vals.is_empty() && (vals[0u64] is .Bool(_)) {
+            return .Some(ev.eval_assert_builtin("fail", vals)?)
+        }
+        let msg = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "error" }
+        fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+    }
+
+    if name == "assert-equal" || name == "assert-not-equal" || name == "assert-throws" || name == "assert-null" || name == "assert-not-null" || name == "assert-type" {
+        return .Some(ev.eval_assert_builtin(name, vals)?)
     }
 
     if name == "is-null" {

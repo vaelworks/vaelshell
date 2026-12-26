@@ -91,6 +91,32 @@ pub fn Value.type_name(v: Value) -> str {
     }
 }
 
+/// Returns the canonical runtime type name for `v` (used by `std/assert` `assert-type`).
+pub fn value_type_name(v: Value) -> str {
+    match v {
+        .Str(_) => "string",
+        .Long(_) => "long",
+        .Double(_) => "double",
+        .Bool(_) => "bool",
+        .Binary(_) => "binary",
+        .Secret { .. } => "secret",
+        .Duration(_) => "duration",
+        .DateTime(_) => "datetime",
+        .SemVer { .. } => "semver",
+        .List(_) => "list",
+        .Slice { .. } => "slice",
+        .Record(_) => "record",
+        .ClosureVal { .. } => "block",
+        .FnRef(_) => "block",
+        .StyleFn { .. } => "block",
+        .ResultVal { .. } => "result",
+        .ErrorVal { .. } => "error",
+        .Null => "null",
+        .Undefined => "undefined",
+        .Void => "void",
+    }
+}
+
 pub fn Value.is_truthy(v: Value) -> bool {
     match v {
         .Bool(b) => b,
@@ -274,6 +300,14 @@ pub fn Value.matches_type(v: Value, hint: TypeHint, typedefs: Map<str, Vec<(str,
             }
             if name == "null" {
                 return match v { .Null => true, _ => false }
+            }
+            if name == "block" {
+                return match v {
+                    .ClosureVal { .. } => true,
+                    .FnRef(_) => true,
+                    .StyleFn { .. } => true,
+                    _ => false,
+                }
             }
             // Check named typedef
             if typedefs.lookup(name) is .Some(fields) {

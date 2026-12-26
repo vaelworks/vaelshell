@@ -1,0 +1,425 @@
+namespace vaelshell.engine
+
+/// A test case registered via the `test` builtin.
+pub struct RegisteredTest {
+    pub name: str,
+    pub action: Value,
+    pub skip: bool,
+}
+
+/// Coerces a callable value (or an empty `{}` record literal) into a `block` value.
+pub fn coerce_to_block(v: Value) -> Option<Value> {
+    match v {
+        .ClosureVal { .. } => .Some(v.clone()),
+        .FnRef(_) => .Some(v.clone()),
+        .StyleFn { .. } => .Some(v.clone()),
+        .Record(m) => {
+            if m.len() == 0u64 {
+                .Some(Value.ClosureVal { params: [], body: [] })
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Returns true when a `TypeHint` expects a `block` (including `block?`).
+pub fn is_block_type_hint(th: Option<TypeHint>) -> bool {
+    match th {
+        .Some(.Named(tn)) => tn == "block",
+        .Some(.Nullable(inner)) => match inner.get() {
+            .Named(tn) => tn == "block",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Deep strict value equality (exact runtime variant and recursive element/field equality).
+pub fn deep_strict_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Str(x), .Str(y)) => x == y,
+        (.Long(x), .Long(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Null, .Null) => true,
+        (.Undefined, .Undefined) => true,
+        (.Void, .Void) => true,
+        (.Duration(x), .Duration(y)) => x == y,
+        (.DateTime(x), .DateTime(y)) => x == y,
+        (.Binary(x), .Binary(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if x[i] != y[i] { return false }
+            }
+            true
+        },
+        (.Secret { bytes: xb, is_string: xs }, .Secret { bytes: yb, is_string: ys }) => {
+            if xs != ys || xb.len() != yb.len() { return false }
+            for i in 0..xb.len() {
+                if xb[i] != yb[i] { return false }
+            }
+            true
+        },
+        (.SemVer { major: a1, minor: a2, patch: a3, pre: a4, build: a5, prefix: a6 },
+         .SemVer { major: b1, minor: b2, patch: b3, pre: b4, build: b5, prefix: b6 }) => {
+            a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4 && a5 == b5 && a6 == b6
+        },
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !deep_strict_equal(xs[i].clone(), ys[i].clone()) { return false }
+            }
+            true
+        },
+        (.Slice { source_var: sa, offset: oa, len: la }, .Slice { source_var: sb, offset: ob, len: lb }) => {
+            sa == sb && oa == ob && la == lb
+        },
+        (.Record(xm), .Record(ym)) => {
+            if xm.len() != ym.len() { return false }
+            let xkeys = xm.keys_view()
+            for k in xkeys {
+                if ym.lookup(k) is .Some(yv) {
+                    let xv = xm.lookup(k) ?? Value.Undefined
+                    if !deep_strict_equal(xv, yv) { return false }
+                } else {
+                    return false
+                }
+            }
+            true
+        },
+        (.ResultVal { is_ok: ao, payload: ap }, .ResultVal { is_ok: bo, payload: bp }) => {
+            ao == bo && deep_strict_equal(ap.get(), bp.get())
+        },
+        (.ErrorVal { message: am, code: ac, trace: at }, .ErrorVal { message: bm, code: bc, trace: bt }) => {
+            if am != bm || ac != bc || at.len() != bt.len() { return false }
+            for i in 0..at.len() {
+                if at[i] != bt[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Invokes a first-class `block` value (`ClosureVal`, `FnRef`, or `StyleFn`) with positional arguments.
+fn Evaluator.invoke_block_value(
+    mut ev: Evaluator,
+    blk: Value,
+    call_vals: Vec<Value>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
+    match blk {
+        .ClosureVal { params, body } => ev.invoke_closure(params, body, call_vals)?,
+        .FnRef(fname) => {
+            if ev.funcs.lookup(fname) is .Some(fdef) {
+                ev.invoke_user_fn(fdef, call_vals.clone(), Map.new(), call_vals, .None)?
+            } else {
+                fail .RuntimeError { code: 127i64, message: "undefined function '${fname}'", trace: [] }
+            }
+        },
+        .StyleFn { prefix } => {
+            let txt = if !call_vals.is_empty() { Value.to_text(call_vals[0u64].clone()) } else { "" }
+            Value.Str(ansi_wrap(prefix, txt))
+        },
+        _ => fail .RuntimeError { code: 1i64, message: "expected a block value, got ${value_type_name(blk)}", trace: [] },
+    }
+}
+
+/// Registers a test case into `ev.tests`.
+fn Evaluator.register_test(mut ev: Evaluator, name: str, action_val: Value, skip: bool) -> Value fails { VshError } {
+    let blk = match coerce_to_block(action_val.clone()) {
+        .Some(b) => b,
+        .None => fail .RuntimeError { code: 1i64, message: "test '${name}' requires a block action, got ${value_type_name(action_val)}", trace: [] },
+    }
+    ev.tests.push(RegisteredTest { name: name.clone(), action: blk, skip: skip })
+    Value.Void
+}
+
+/// Executes all registered tests in `ev.tests` (optionally filtered by glob pattern `filter`).
+fn Evaluator.run_registered_tests(
+    mut ev: Evaluator,
+    filter: str,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
+    let tests_snapshot = ev.tests.clone()
+    let passed = 0i64
+    let failed = 0i64
+    let skipped = 0i64
+    let total = 0i64
+    let results: Vec<Value> = []
+
+    for t in tests_snapshot {
+        if !filter.is_empty() && !glob_match(filter, t.name) {
+            continue
+        }
+        total += 1i64
+        let status = "passed"
+        let err_msg = ""
+
+        if t.skip {
+            skipped += 1i64
+            status = "skipped"
+        } else {
+            let saved_depth = ev.scopes.len()
+            let err_opt: Option<str> = try {
+                let _ = ev.invoke_block_value(t.action.clone(), [])?
+                Option.None
+            } catch {
+                VshError.RuntimeError { message, .. } => Option.Some(message),
+                VshError.LexError { message, .. } => Option.Some(message),
+                VshError.ParseError { message, .. } => Option.Some(message),
+                VshError.CheckError { message, .. } => Option.Some(message),
+                VshError.ExitSignal { code } => {
+                    if code == 0i32 { Option.None } else { Option.Some("exited with code ${code}") }
+                },
+            }
+            while ev.scopes.len() > saved_depth {
+                ev.pop_scope()
+            }
+            if err_opt is .Some(msg) {
+                failed += 1i64
+                status = "failed"
+                err_msg = msg
+            } else {
+                passed += 1i64
+            }
+        }
+
+        let rrec: Map<str, Value> = Map.new()
+        rrec.insert("name", Value.Str(t.name.clone()))
+        rrec.insert("status", Value.Str(status))
+        rrec.insert("error", Value.Str(err_msg))
+        results.push(Value.Record(rrec))
+    }
+
+    ev.last_code = if failed == 0i64 { 0i64 } else { 1i64 }
+    let summary: Map<str, Value> = Map.new()
+    summary.insert("passed", Value.Long(passed))
+    summary.insert("failed", Value.Long(failed))
+    summary.insert("skipped", Value.Long(skipped))
+    summary.insert("total", Value.Long(total))
+    summary.insert("results", Value.List(results))
+    Value.Record(summary)
+}
+
+/// Evaluates `src` and executes all registered tests, returning the summary record.
+pub fn run_test_source(
+    src: str,
+    opts: RunOptions,
+    filter: str,
+) -> Value needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+    let stmts = parse_program(src)?
+    check_program(stmts)?
+    let ev = Evaluator.new(opts)
+    let _ = eval_stmts_with_evaluator(stmts, mut ev)?
+    ev.run_registered_tests(filter)?
+}
+
+/// Evaluates a `std/assert` assertion builtin (`ok`, `fail`, `assert-equal`, `assert-not-equal`,
+/// `assert-throws`, `assert-null`, `assert-not-null`, `assert-type`).
+fn Evaluator.eval_assert_builtin(
+    mut ev: Evaluator,
+    name: str,
+    vals: Vec<Value>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
+    if name == "ok" {
+        let passed = if !vals.is_empty() {
+            match vals[0u64] {
+                .Bool(b) => b,
+                _ => false,
+            }
+        } else { false }
+        if !passed {
+            let msg = if vals.len() >= 2u64 {
+                Value.to_text(vals[1u64].clone())
+            } else {
+                "assertion failed: expected true"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    if name == "fail" {
+        let b = if !vals.is_empty() {
+            match vals[0u64] {
+                .Bool(v) => v,
+                _ => true,
+            }
+        } else { true }
+        if b {
+            let msg = if vals.len() >= 2u64 {
+                Value.to_text(vals[1u64].clone())
+            } else {
+                "assertion failed: expected false"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    ev.require_std_mod("assert", name)?
+
+    if name == "assert-equal" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "assert-equal requires (left, right, message?)", trace: [] }
+        }
+        let left = vals[0u64].clone()
+        let right = vals[1u64].clone()
+        if !deep_strict_equal(left.clone(), right.clone()) {
+            let msg = if vals.len() >= 3u64 {
+                Value.to_text(vals[2u64].clone())
+            } else {
+                "assert-equal failed: expected ${Value.to_text(right)}, got ${Value.to_text(left)}"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    if name == "assert-not-equal" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "assert-not-equal requires (left, right, message?)", trace: [] }
+        }
+        let left = vals[0u64].clone()
+        let right = vals[1u64].clone()
+        if deep_strict_equal(left.clone(), right.clone()) {
+            let msg = if vals.len() >= 3u64 {
+                Value.to_text(vals[2u64].clone())
+            } else {
+                "assert-not-equal failed: expected values to differ, both were ${Value.to_text(left)}"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    if name == "assert-throws" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "assert-throws requires (action, match?, message?)", trace: [] }
+        }
+        let action_blk = match coerce_to_block(vals[0u64].clone()) {
+            .Some(b) => b,
+            .None => fail .RuntimeError { code: 1i64, message: "assert-throws requires a block action", trace: [] },
+        }
+        let match_blk: Option<Value> = .None
+        let msg_opt: Option<str> = .None
+        if vals.len() == 2u64 {
+            match vals[1u64].clone() {
+                .Str(s) => { msg_opt = .Some(s) },
+                .Null => (),
+                other => {
+                    match_blk = coerce_to_block(other.clone())
+                    if match_blk.is_none() {
+                        fail .RuntimeError { code: 1i64, message: "assert-throws match predicate must be a block", trace: [] }
+                    }
+                },
+            }
+        } else if vals.len() >= 3u64 {
+            match vals[1u64].clone() {
+                .Null => (),
+                other => {
+                    match_blk = coerce_to_block(other.clone())
+                    if match_blk.is_none() {
+                        fail .RuntimeError { code: 1i64, message: "assert-throws match predicate must be a block", trace: [] }
+                    }
+                },
+            }
+            msg_opt = .Some(Value.to_text(vals[2u64].clone()))
+        }
+
+        let saved_depth = ev.scopes.len()
+        let caught_err: Option<(str, i64, Vec<str>)> = try {
+            let _ = ev.invoke_block_value(action_blk, [])?
+            Option.None
+        } catch {
+            VshError.RuntimeError { code, message, trace } => Option.Some((message, code, trace)),
+            VshError.LexError { message, .. } => Option.Some((message, 1i64, [])),
+            VshError.ParseError { message, .. } => Option.Some((message, 1i64, [])),
+            VshError.CheckError { message, .. } => Option.Some((message, 1i64, [])),
+            VshError.ExitSignal { code } => Option.Some(("exited with code ${code}", code.to_i64(), [])),
+        }
+        while ev.scopes.len() > saved_depth {
+            ev.pop_scope()
+        }
+
+        if caught_err is .Some(info) {
+            let err_msg = info.0
+            let err_code = info.1
+            let err_trace = info.2
+            if match_blk is .Some(mblk) {
+                let tvals: Vec<Value> = []
+                for t in err_trace { tvals.push(Value.Str(t.clone())) }
+                let em: Map<str, Value> = Map.new()
+                em.insert("message", Value.Str(err_msg.clone()))
+                em.insert("code", Value.Long(err_code))
+                em.insert("trace", Value.List(tvals))
+                let matched = ev.invoke_block_value(mblk, [Value.Record(em)])?
+                let is_true = match matched {
+                    .Bool(b) => b,
+                    _ => false,
+                }
+                if !is_true {
+                    let msg = msg_opt ?? "assert-throws failed: error did not match predicate (${err_msg})"
+                    fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+                }
+            }
+            return Value.Bool(true)
+        }
+
+        let msg = msg_opt ?? "assert-throws failed: expected block to throw"
+        fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+    }
+
+    if name == "assert-null" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "assert-null requires (value, message?)", trace: [] }
+        }
+        let is_n = match vals[0u64] { .Null => true, _ => false }
+        if !is_n {
+            let msg = if vals.len() >= 2u64 {
+                Value.to_text(vals[1u64].clone())
+            } else {
+                "assert-null failed: expected null, got ${value_type_name(vals[0u64].clone())}"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    if name == "assert-not-null" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "assert-not-null requires (value, message?)", trace: [] }
+        }
+        let is_n = match vals[0u64] { .Null => true, _ => false }
+        if is_n {
+            let msg = if vals.len() >= 2u64 {
+                Value.to_text(vals[1u64].clone())
+            } else {
+                "assert-not-null failed: expected non-null value"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    if name == "assert-type" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "assert-type requires (value, type, message?)", trace: [] }
+        }
+        let actual = value_type_name(vals[0u64].clone())
+        let raw_expected = Value.to_text(vals[1u64].clone())
+        let expected = if raw_expected == "object" { "record" } else { raw_expected.clone() }
+        if actual != expected {
+            let msg = if vals.len() >= 3u64 {
+                Value.to_text(vals[2u64].clone())
+            } else {
+                "assert-type failed: expected ${raw_expected}, got ${actual}"
+            }
+            fail .RuntimeError { code: 1i64, message: msg, trace: [] }
+        }
+        return Value.Bool(true)
+    }
+
+    fail .RuntimeError { code: 1i64, message: "unknown std/assert function '${name}'", trace: [] }
+}

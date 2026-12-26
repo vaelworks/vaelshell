@@ -1336,3 +1336,83 @@ println "$p|$t|$j|$has_env|$teed"
         assert !std.sys.Fs.exists("/work/d1")?
     }
 }
+
+test "block type, anonymous closures, and is-not-empty" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+import std/assert
+
+var log := ""
+fn my-runner(name: string, action: block, skip: bool = false) {
+  if !$skip {
+    log = "$log$name:$($action())|"
+  }
+}
+
+let b: block = { 42 }
+assert-type($b, "block")
+let r1 = $b()
+let r2 = b()
+
+my-runner("a", { "ok-a" })
+my-runner("b", { "ok-b" }, false)
+my-runner("c", { "skip-c" }, true)
+my-runner("empty", {})
+
+let ne1 = is-not-empty("hi")
+let ne2 = is-not-empty("")
+let ne3 = is-not-empty([1])
+let ne4 = is-not-empty([])
+let ne5 = "val" | is-not-empty
+
+println "$r1|$r2|$log|$ne1|$ne2|$ne3|$ne4|$ne5"
+"#, test_opts())?
+        assert out.stdout == "42|42|a:ok-a|b:ok-b|empty:||true|false|true|false|true\n"
+    }
+}
+
+test "test runner and std/assert assertions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+import std/assert
+
+test "pass assertions" {
+  ok(true)
+  fail(false)
+  assert-equal(1, 1)
+  assert-equal({ a: [1, 2], b: true }, { a: [1, 2], b: true })
+  assert-not-equal(1, "1")
+  assert-not-equal(1, 1.0)
+  assert-not-equal(null, undefined)
+  assert-null(null)
+  assert-not-null(0)
+  assert-type("hi", "string")
+  assert-type({ k: 1 }, "object")
+  assert-type({ k: 1 }, "record")
+  assert-throws({ fail "boom" })
+  assert-throws({ fail "kaboom" }, { |e| $e.message == "kaboom" })
+}
+
+test "skip cond" --skip ($host.OS != "") {
+  fail "should not run"
+}
+
+test "skip bare" --skip {
+  fail "should not run"
+}
+
+test "fail strict" {
+  assert-equal(1, "1")
+}
+
+test("fn-style pass", { ok(true) }, false)
+test("fn-style skip", { fail "nope" }, skip: true)
+test("fn-style empty", {})
+
+let all = run-tests()
+let filtered = run-tests("pass*")
+println "$($all.passed)|$($all.failed)|$($all.skipped)|$($all.total)|$($filtered.passed)|$($filtered.failed)|$($filtered.total)"
+"#, test_opts())?
+        assert out.stdout == "3|1|3|7|1|0|1\n"
+    }
+}

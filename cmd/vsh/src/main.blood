@@ -22,6 +22,12 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         return vaelshell.engine.run_pkg_cli(rest)
     }
 
+    if args[0] == "test" {
+        let rest: Vec<str> = []
+        for idx in 1..args.len() { rest.push(args[idx].clone()) }
+        return run_test_cli(rest)
+    }
+
     let opts = vaelshell.engine.RunOptions.default()
     let mode = ""
     let target = ""
@@ -30,7 +36,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh test [paths...] [--filter <glob>]\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -179,4 +185,149 @@ priv fn write_out(s: str) needs { std.sys.Stdio } {
 
 priv fn write_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
+}
+
+priv fn discover_test_files(path: str, is_explicit: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if entries_opt is .Some(entries) {
+        let names: Vec<str> = []
+        for ent in entries {
+            names.push(ent.name.clone())
+        }
+        let sorted = vaelshell.engine.sort_strings(names)
+        for ent in sorted {
+            if ent == ".git" || ent == ".blood" || ent == "node_modules" {
+                continue
+            }
+            let child = if path == "." { ent.clone() } else { std.path.join(path, ent) }
+            discover_test_files(child, false, mut out)
+        }
+        return
+    }
+    if is_explicit {
+        out.push(path.clone())
+    } else if path.ends_with("_test.vsh") || path.ends_with(".test.vsh") {
+        out.push(path.clone())
+    }
+}
+
+priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let filter = ""
+    let paths: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            write_out("Usage: vsh test [paths...] [--filter <glob>]\n")
+            return 0u8
+        }
+        if a == "--filter" || a == "-f" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh test: --filter requires a glob pattern\n")
+                return 2u8
+            }
+            filter = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--filter=") {
+            filter = a[9u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        paths.push(a.clone())
+        i += 1u64
+    }
+    if paths.is_empty() {
+        paths.push(".")
+    }
+
+    let files: Vec<str> = []
+    for p in paths {
+        discover_test_files(p, true, mut files)
+    }
+
+    let total_passed = 0i64
+    let total_failed = 0i64
+    let total_skipped = 0i64
+
+    for file in files {
+        let src_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(file)?)
+        } catch {
+            std.sys.IoError { .. } => {
+                write_err("vsh test: cannot read '${file}'\n")
+                total_failed += 1i64
+                Option.None
+            },
+            std.Malformed { .. } => {
+                write_err("vsh test: invalid UTF-8 in '${file}'\n")
+                total_failed += 1i64
+                Option.None
+            },
+        }
+        if src_opt is .Some(src) {
+            let opts = vaelshell.engine.RunOptions.default()
+            opts.script_file = file.clone()
+            let res_opt: Option<vaelshell.engine.Value> = try {
+                Option.Some(vaelshell.engine.run_test_source(src, opts, filter)?)
+            } catch {
+                vaelshell.engine.VshError.LexError { line, col, message } => {
+                    write_out("FAIL ${file}: lex error at ${line}:${col}: ${message}\n")
+                    total_failed += 1i64
+                    Option.None
+                },
+                vaelshell.engine.VshError.ParseError { line, col, message } => {
+                    write_out("FAIL ${file}: parse error at ${line}:${col}: ${message}\n")
+                    total_failed += 1i64
+                    Option.None
+                },
+                vaelshell.engine.VshError.CheckError { line, col, message } => {
+                    write_out("FAIL ${file}: check error at ${line}:${col}: ${message}\n")
+                    total_failed += 1i64
+                    Option.None
+                },
+                vaelshell.engine.VshError.RuntimeError { message, .. } => {
+                    write_out("FAIL ${file}: ${message}\n")
+                    total_failed += 1i64
+                    Option.None
+                },
+                vaelshell.engine.VshError.ExitSignal { code } => {
+                    if code != 0i32 {
+                        write_out("FAIL ${file}: exited with code ${code}\n")
+                        total_failed += 1i64
+                    }
+                    Option.None
+                },
+            }
+            if res_opt is .Some(vaelshell.engine.Value.Record(m)) {
+                if m.lookup("passed") is .Some(vaelshell.engine.Value.Long(n)) { total_passed += n }
+                if m.lookup("failed") is .Some(vaelshell.engine.Value.Long(n)) { total_failed += n }
+                if m.lookup("skipped") is .Some(vaelshell.engine.Value.Long(n)) { total_skipped += n }
+                if m.lookup("results") is .Some(vaelshell.engine.Value.List(items)) {
+                    for it in items {
+                        if it is vaelshell.engine.Value.Record(rm) {
+                            let rname = if rm.lookup("name") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
+                            let rstatus = if rm.lookup("status") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
+                            let rerr = if rm.lookup("error") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
+                            if rstatus == "passed" {
+                                write_out("PASS ${rname}\n")
+                            } else if rstatus == "skipped" {
+                                write_out("SKIP ${rname}\n")
+                            } else {
+                                write_out("FAIL ${rname}: ${rerr}\n")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    write_out("${total_passed} passed, ${total_failed} failed, ${total_skipped} skipped\n")
+    if total_failed == 0i64 { 0u8 } else { 1u8 }
 }

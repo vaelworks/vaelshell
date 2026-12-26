@@ -1022,6 +1022,12 @@ priv fn Parser.parse_cmd_word(mut p: Parser) -> Expr fails { VshError } {
     if t.kind == .Dollar {
         return p.parse_dollar_expr()?
     }
+    if t.kind == .LParen {
+        let _ = p.advance()
+        let inner = p.parse_expr()?
+        let _ = p.expect(.RParen, "expected ')'")?
+        return inner
+    }
     if t.kind == .LBrace {
         if p.looks_like_closure() {
             return p.parse_closure_expr()?
@@ -1029,6 +1035,8 @@ priv fn Parser.parse_cmd_word(mut p: Parser) -> Expr fails { VshError } {
         if p.looks_like_record_lit() {
             return p.parse_record_lit()?
         }
+        let body = p.parse_block()?
+        return Expr.ClosureExpr { params: [], body: body }
     }
     if t.kind == .LBracket {
         return p.parse_primary()?
@@ -1224,6 +1232,14 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Expr fails { VshError } {
     expr
 }
 
+priv fn Parser.parse_call_arg_expr(mut p: Parser) -> Expr fails { VshError } {
+    if p.peek().kind == .LBrace && !p.looks_like_closure() && !p.looks_like_record_lit() {
+        let body = p.parse_block()?
+        return Expr.ClosureExpr { params: [], body: body }
+    }
+    p.parse_expr()?
+}
+
 priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { VshError } {
     let _ = p.expect(.LParen, "expected '('")?
     let args: Vec<CallArg> = []
@@ -1232,7 +1248,7 @@ priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { VshError }
         if p.peek().kind == .Ident && p.peek_at(1u64).kind == .Colon {
             let k = p.advance().text
             let _ = p.advance() // :
-            let v = p.parse_expr()?
+            let v = p.parse_call_arg_expr()?
             args.push(.Named { name: k, value: v })
         } else if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Minus && !p.peek_at(1u64).preceded_by_space && p.peek_at(2u64).kind == .Ident && !p.peek_at(2u64).preceded_by_space {
             let _ = p.advance() // -
@@ -1240,16 +1256,16 @@ priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { VshError }
             let k = p.advance().text
             if p.peek().kind == .Eq && !p.peek().preceded_by_space {
                 let _ = p.advance() // =
-                let v = p.parse_expr()?
+                let v = p.parse_call_arg_expr()?
                 args.push(.Named { name: k, value: v })
             } else if p.peek().kind == .Comma || p.peek().kind == .RParen {
                 args.push(.Named { name: k, value: Expr.BoolLit(true) })
             } else {
-                let v = p.parse_expr()?
+                let v = p.parse_call_arg_expr()?
                 args.push(.Named { name: k, value: v })
             }
         } else {
-            args.push(.Positional(p.parse_expr()?))
+            args.push(.Positional(p.parse_call_arg_expr()?))
         }
         if p.peek().kind == .Comma {
             let _ = p.advance()
@@ -1307,6 +1323,10 @@ priv fn Parser.parse_dollar_expr(mut p: Parser) -> Expr fails { VshError } {
         return Expr.EnvField(f.text)
     }
     let name = p.expect(.Ident, "expected variable name after '$'")?
+    if p.peek().kind == .LParen && !p.peek().preceded_by_space {
+        let args = p.parse_call_args()?
+        return Expr.Call { name: name.text, args: args, builtin_only: false }
+    }
     let expr: Expr = Expr.DollarIdent(name.text)
     while p.peek().kind == .Dot {
         let _ = p.advance()
