@@ -211,7 +211,8 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         let Some(spec) = spec_opt else { return 2u8 }
 
         let _ = try { std.sys.Fs.make_dir_all(mod_dir)? } catch { std.sys.IoError { .. } => () }
-        let dest = std.path.join(mod_dir, spec.name)
+        let dir_name = if spec.version.is_empty() { spec.name.clone() } else { "${spec.name}@${spec.version}" }
+        let dest = std.path.join(mod_dir, dir_name)
         let clone_target = if spec.subpath.is_empty() {
             dest.clone()
         } else {

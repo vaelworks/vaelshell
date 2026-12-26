@@ -79,6 +79,7 @@ priv fn write_json_value(mut w: std.json.Writer, v: Value) {
         .Secret { .. } => w.str("*******"),
         .ClosureVal { .. } => w.str("<closure>"),
         .FnRef(n) => w.str("<fn:${n}>"),
+        .StyleFn { .. } => w.str("<style-fn>"),
         .List(xs) => {
             w.begin_array()
             for x in xs {

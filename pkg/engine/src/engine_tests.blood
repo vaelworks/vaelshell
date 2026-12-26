@@ -154,6 +154,7 @@ test "json yaml toml ini roundtrip and file as array of strings" {
 import std/json
 import std/yaml
 import std/toml
+import std/ini
 let obj = '{"name":"vsh","ver":1}' | parse json
 let jpretty = $obj | emit json --indent 4
 let y = $obj | emit-yaml
@@ -469,6 +470,7 @@ test "csv tsv headers no-headers columns and read/write-file encodings" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/work")?
         let out = eval_source(r#"
+import std/csv
 let csv_raw = "id,name,zip\n1,\"Ada, L.\",00123\n2,Bob,90210\n"
 let rows = $csv_raw | parse-csv
 let r0 = $rows[0]
@@ -601,5 +603,53 @@ let back_utc = $local_dt | to-utc
 println "$d0|$d1|$d2|$local_dt|$back_utc"
 "#, test_opts())?
         assert dout.stdout == "2026-01-31T10:00:00Z|2026-02-28T10:00:00Z|2027-03-02T13:15:45Z|2027-03-02T07:15:45-06:00|2027-03-02T13:15:45Z\n"
+    }
+}
+
+test "std/ansi style emit-code, csv/ini gating, and versioned/selective imports" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // csv and ini require import std/csv and import std/ini
+        let no_csv = eval_source("res := try { 'a,b\n1,2' | parse-csv }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert no_csv.stdout == "true\n"
+        let no_ini = eval_source("res := try { 'k=v' | parse-ini }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert no_ini.stdout == "true\n"
+
+        // std/ansi: red, rgb-ansi, hex-ansi, reusable style(), emit-code
+        let aout = eval_source(r##"
+import std/ansi
+let r = red("test")
+let h = hex-ansi("#FF1100", "hot")
+let rgb = rgb-ansi(10, 20, 30, "cool")
+let fancy = style({ underline: true, color: "#FF1100" })
+let f1 = fancy("hi")
+let f2 = "yo" | fancy
+let c1 = emit-code --color "red"
+let c2 = emit-code --hex "#FF1100" --font-style bold
+println "$r|$h|$rgb|$f1|$f2|$c1|$c2"
+"##, test_opts())?
+        assert aout.stdout.contains("\x1b[31mtest\x1b[0m")
+        assert aout.stdout.contains("\x1b[38;2;255;17;0mhot\x1b[0m")
+        assert aout.stdout.contains("\x1b[38;2;10;20;30mcool\x1b[0m")
+        assert aout.stdout.contains("\x1b[4m\x1b[38;2;255;17;0mhi\x1b[0m")
+        assert aout.stdout.contains("\x1b[4m\x1b[38;2;255;17;0myo\x1b[0m")
+        assert aout.stdout.contains("\x1b[31m")
+        assert aout.stdout.contains("\x1b[38;2;255;17;0m\x1b[1m")
+
+        // Versioned & selective imports (latest SemVer default + explicit @v1.0.0 + `import { a } from ...`)
+        std.sys.Fs.make_dir_all("/mods/my/mod@v1.0.0")?
+        std.sys.write_text("/mods/my/mod@v1.0.0/module.vshm", "export module {\n  name: \"mod\",\n  version: \"1.0.0\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/my/mod@v1.0.0/mod.vsh", "export let ver := \"1.0.0\"\nexport let other := \"extra1\"\n")?
+
+        std.sys.Fs.make_dir_all("/mods/my/mod@v2.0.0")?
+        std.sys.write_text("/mods/my/mod@v2.0.0/module.vshm", "export module {\n  name: \"mod\",\n  version: \"2.0.0\",\n  files: [\"mod.vsh\"]\n}\n")?
+        std.sys.write_text("/mods/my/mod@v2.0.0/mod.vsh", "export let ver := \"2.0.0\"\nexport let other := \"extra2\"\n")?
+
+        // Default import picks latest SemVer (v2.0.0)
+        let latest_out = eval_source("export VSH_MODULES_DIR := \"/mods\"\nimport my/mod\nprintln \"$$ver|$$other\"\n", test_opts())?
+        assert latest_out.stdout == "2.0.0|extra2\n"
+
+        // Selective + pinned version imports ONLY `ver` from v1.0.0 (`other` stays undefined)
+        let pinned_out = eval_source("export VSH_MODULES_DIR := \"/mods\"\nimport { ver } from my/mod@v1.0.0\nprintln \"$$ver|$(is-undefined($$other))\"\n", test_opts())?
+        assert pinned_out.stdout == "1.0.0|true\n"
     }
 }

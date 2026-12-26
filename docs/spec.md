@@ -387,7 +387,10 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/json`:** `parse-json` / `parse json`, `emit-json` / `emit json` (`--indent N`)
 - **`std/yaml`:** `parse-yaml` / `parse yaml`, `emit-yaml` / `emit yaml`
 - **`std/toml`:** `parse-toml` / `parse toml`, `emit-toml` / `emit toml`
-- **`std/ini`, `std/csv`, `std/tsv`, `std/semver`:** `parse-*` / `emit-*` (CSV/TSV support `--no-headers`, `--columns`, `--delimiter`; SemVer supports `bump-semver`)
+- **`std/ini`:** `parse-ini` / `parse ini`, `emit-ini` / `emit ini`
+- **`std/csv`:** `parse-csv` / `parse-tsv` / `emit-csv` / `emit-tsv` (`--no-headers`, `--columns`, `--delimiter`)
+- **`std/semver`:** `parse-semver`, `emit-semver`, `bump-semver`
+- **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), and `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`)
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
 - **`std/datetime`:** Calendar & UTC utilities (`new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
 
@@ -443,7 +446,15 @@ vsh pkg remove mod1
 vsh pkg sync [dir]      # scans `files` in module.vshm and updates `functions`/`vars` allowlists
 ```
 
-`import <name>` resolves in order: (1) built-in `std/*` modules, (2) `<modules_dir>/<name>/module.vshm`, (3) local `<name>/module.vsh` / `module.vshm`, and (4) local `.vsh` files.
+### Importing Modules (Versioned & Selective)
+```vsh
+import my/mod@v1.0.0                      // imports all exports from v1.0.0
+import my/mod                             // imports latest installed version
+import { name, name2 } from my/mod@v1.0.0 // selective import
+import std/ansi                           // std/* always ships with vsh (works in REPL too)
+```
+
+`import <name>` resolves in order: (1) built-in `std/*` modules, (2) `<modules_dir>/<name>@<ver>/module.vshm` (or latest SemVer `<name>@*`), (3) local `<name>/module.vshm`, and (4) local `.vsh` files.
 
 ---
 

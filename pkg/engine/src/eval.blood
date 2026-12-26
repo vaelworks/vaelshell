@@ -697,7 +697,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let v = ev.eval_expr(manifest, .None)?
             .Normal(v)
         },
-        .ImportStmt { path, .. } => {
+        .ImportStmt { path, version, names, .. } => {
             if path.starts_with("std/") {
                 let mod_name = path[4u64..path.len()].clone()
                 let known_std = mod_name == "json"
@@ -707,27 +707,38 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     || mod_name == "csv"
                     || mod_name == "tsv"
                     || mod_name == "semver"
+                    || mod_name == "ansi"
                     || mod_name == "log"
                     || mod_name == "datetime"
                     || mod_name == "util"
                     || mod_name == "help"
                 if known_std {
-                    let _ = ev.imported_std.insert(mod_name)
+                    let _ = ev.imported_std.insert(mod_name.clone())
+                    if mod_name == "tsv" { let _ = ev.imported_std.insert("csv") }
                     return .Normal(Value.Void)
                 }
             }
             let mod_dir = resolve_modules_dir(ev.env_vars)
 
-            // 1. Check for `module.vshm` manifest in device modules dir or local dir
-            let manifest_dirs: Vec<str> = [
-                std.path.join(mod_dir, path),
-                ev.resolve_user_path(path),
-            ]
+            // 1. Check for `module.vshm` manifest (versioned `@ver` or latest SemVer or unversioned)
+            let manifest_dirs: Vec<str> = []
+            if !version.is_empty() {
+                manifest_dirs.push(std.path.join(mod_dir, "${path}@${version}"))
+                manifest_dirs.push(ev.resolve_user_path("${path}@${version}"))
+            } else {
+                // Check latest SemVer `<path>@*` in modules_dir first, then unversioned `<path>`
+                if find_latest_versioned_dir(mod_dir, path) is .Some(latest_dir) {
+                    manifest_dirs.push(latest_dir)
+                }
+            }
+            manifest_dirs.push(std.path.join(mod_dir, path))
+            manifest_dirs.push(ev.resolve_user_path(path))
+
             for mdir in manifest_dirs {
                 let mfile = std.path.join(mdir, "module.vshm")
                 let ex = std.sys.Fs.exists(mfile) catch { std.sys.IoError { .. } => false }
                 if ex && !check_is_dir(ev.cwd, mfile) {
-                    ev.import_module_manifest(mdir, mfile)?
+                    ev.import_module_manifest(mdir, mfile, names)?
                     return .Normal(Value.Void)
                 }
             }
@@ -756,7 +767,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${found_path}'", trace: [] },
             }
             let stmts = parse_program(src)?
-            ev.import_module_stmts(stmts, [], [])?
+            ev.import_module_stmts(stmts, [], [], names)?
             .Normal(Value.Void)
         },
         .SourceStmt { path, .. } => {
@@ -1897,6 +1908,94 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         }
         return eval_datetime_op(name, vals)?
     }
+    if is_ansi_named_style(name) {
+        ev.require_std_mod("ansi", name)?
+        let txt = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return Value.Str(apply_ansi_named_style(name, txt)?)
+    }
+    if name == "rgb-ansi" {
+        ev.require_std_mod("ansi", name)?
+        let vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { value: e, .. } => vals.push(ev.eval_expr(e, .None)?),
+            }
+        }
+        if vals.len() < 3u64 {
+            fail .RuntimeError { code: 1i64, message: "rgb-ansi requires (r, g, b [, text])", trace: [] }
+        }
+        let r = match vals[0u64] { .Long(n) => n, _ => 0i64 }
+        let g = match vals[1u64] { .Long(n) => n, _ => 0i64 }
+        let b = match vals[2u64] { .Long(n) => n, _ => 0i64 }
+        let code = ansi_rgb_code(r, g, b, false)
+        if vals.len() >= 4u64 {
+            return Value.Str(ansi_wrap(code, Value.to_text(vals[3u64].clone())))
+        }
+        if piped_in is .Some(pv) {
+            return Value.Str(ansi_wrap(code, Value.to_text(pv)))
+        }
+        return Value.Str(code)
+    }
+    if name == "hex-ansi" {
+        ev.require_std_mod("ansi", name)?
+        let vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { value: e, .. } => vals.push(ev.eval_expr(e, .None)?),
+            }
+        }
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "hex-ansi requires (hex [, text])", trace: [] }
+        }
+        let code = ansi_hex_code(Value.to_text(vals[0u64].clone()), false)?
+        if vals.len() >= 2u64 {
+            return Value.Str(ansi_wrap(code, Value.to_text(vals[1u64].clone())))
+        }
+        if piped_in is .Some(pv) {
+            return Value.Str(ansi_wrap(code, Value.to_text(pv)))
+        }
+        return Value.Str(code)
+    }
+    if name == "style" {
+        ev.require_std_mod("ansi", name)?
+        if args.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "style requires a record argument", trace: [] }
+        }
+        let v = match args[0].clone() {
+            .Positional(e) => ev.eval_expr(e, .None)?,
+            .Named { value, .. } => ev.eval_expr(value, .None)?,
+        }
+        return build_style_fn(v)?
+    }
+    if name == "emit-code" {
+        ev.require_std_mod("ansi", name)?
+        let buf = std.bytes.Bytes.new()
+        for a in args {
+            match a {
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "color" { buf.push_str(ansi_color_code(Value.to_text(v), false)?) }
+                    else if k == "bg" { buf.push_str(ansi_color_code(Value.to_text(v), true)?) }
+                    else if k == "hex" { buf.push_str(ansi_hex_code(Value.to_text(v), false)?) }
+                    else if k == "font-style" || k == "font_style" { buf.push_str(ansi_font_style_code(Value.to_text(v))?) }
+                },
+                .Positional(e) => {
+                    let v = Value.to_text(ev.eval_expr(e, .None)?)
+                    buf.push_str(ansi_color_code(v, false)?)
+                },
+            }
+        }
+        return Value.Str(buf.to_str() catch { std.Malformed { .. } => "" })
+    }
     if name == "ok" {
         let v = if !args.is_empty() {
             match args[0].clone() {
@@ -2191,8 +2290,19 @@ priv fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<Call
         return Value.Str(joined)
     }
 
-    // User-defined function (skipped when invoked as `builtin:<name>`)
+    // User-defined function or callable StyleFn variable (skipped when invoked as `builtin:<name>`)
     if !builtin_only {
+        if ev.lookup_var(name) is .StyleFn { prefix } {
+            let txt = if !args.is_empty() {
+                match args[0].clone() {
+                    .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                    .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+                }
+            } else if piped_in is .Some(pv) {
+                Value.to_text(pv)
+            } else { "" }
+            return Value.Str(ansi_wrap(prefix, txt))
+        }
         if ev.funcs.lookup(name) is .Some(fdef) {
             let positional: Vec<Value> = []
             let named: Map<str, Value> = Map.new()
@@ -2413,8 +2523,19 @@ priv fn Evaluator.eval_command(
         }
     }
 
-    // 1. User-defined function in scope (skipped when invoked as `builtin:<name>`)
+    // 1. User-defined function or callable StyleFn variable in scope (skipped when invoked as `builtin:<name>`)
     if !builtin_only {
+        if ev.lookup_var(eff_name) is .StyleFn { prefix } {
+            let parts: Vec<str> = []
+            if piped_in is .Some(pv) { parts.push(Value.to_text(pv)) }
+            for a in eff_args {
+                match a {
+                    .Positional(e) => parts.push(Value.to_text(ev.eval_expr(e, .None)?)),
+                    _ => (),
+                }
+            }
+            return ev.apply_output_redirects(Value.Str(ansi_wrap(prefix, std.text.join(parts, " "))), redirects)?
+        }
         if ev.funcs.lookup(eff_name) is .Some(fdef) {
             return ev.dispatch_cmd_to_user_fn(fdef, eff_args, piped_in)?
         }
@@ -3120,6 +3241,11 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "add-second"
         || name == "to-utc"
         || name == "from-utc"
+        || name == "rgb-ansi"
+        || name == "hex-ansi"
+        || name == "style"
+        || name == "emit-code"
+        || is_ansi_named_style(name)
         || name == "read-file"
         || name == "write-file"
         || name == "append"
@@ -3145,6 +3271,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let sv_pre: Option<str> = .None
     let sv_build: Option<str> = .None
     let sv_prefix: Option<str> = .None
+    let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
     let ai = 0u64
@@ -3154,6 +3281,29 @@ priv fn Evaluator.try_value_pipeline_builtin(
                 if oname == "insensitive" { insensitive = true }
                 if oname == "no-headers" { no_headers_flag = true }
                 if oname == "no-color" { no_color_flag = true }
+                if name == "emit-code" && (oname == "color" || oname == "bg" || oname == "hex" || oname == "font-style" || oname == "rgb") {
+                    let arg_v = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    if oname == "color" { ansi_codes.push_str(ansi_color_code(Value.to_text(arg_v), false)?) }
+                    else if oname == "bg" { ansi_codes.push_str(ansi_color_code(Value.to_text(arg_v), true)?) }
+                    else if oname == "hex" { ansi_codes.push_str(ansi_hex_code(Value.to_text(arg_v), false)?) }
+                    else if oname == "font-style" { ansi_codes.push_str(ansi_font_style_code(Value.to_text(arg_v))?) }
+                    else if oname == "rgb" {
+                        let rparts = Value.to_text(arg_v).split(",")
+                        if rparts.len() == 3u64 {
+                            let r = std.num.parse_i64(rparts[0u64].trim()) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+                            let g = std.num.parse_i64(rparts[1u64].trim()) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+                            let b = std.num.parse_i64(rparts[2u64].trim()) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+                            ansi_codes.push_str(ansi_rgb_code(r, g, b, false))
+                        }
+                    }
+                }
                 if oname == "major" || oname == "minor" || oname == "patch" {
                     let amt = if value is .Some(ve) {
                         match ev.eval_expr(ve, .None)? { .Long(n) => n, _ => 1i64 }
@@ -3267,6 +3417,62 @@ priv fn Evaluator.try_value_pipeline_builtin(
             },
         }
         ai += 1u64
+    }
+
+    if is_ansi_named_style(name) {
+        ev.require_std_mod("ansi", name)?
+        let txt = if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else { "" }
+        return .Some(Value.Str(apply_ansi_named_style(name, txt)?))
+    }
+
+    if name == "rgb-ansi" {
+        ev.require_std_mod("ansi", name)?
+        if vals.len() < 3u64 {
+            fail .RuntimeError { code: 1i64, message: "rgb-ansi requires r g b [text]", trace: [] }
+        }
+        let r = match vals[0u64] { .Long(n) => n, _ => 0i64 }
+        let g = match vals[1u64] { .Long(n) => n, _ => 0i64 }
+        let b = match vals[2u64] { .Long(n) => n, _ => 0i64 }
+        let code = ansi_rgb_code(r, g, b, false)
+        if vals.len() >= 4u64 {
+            return .Some(Value.Str(ansi_wrap(code, Value.to_text(vals[3u64].clone()))))
+        }
+        if piped_in is .Some(pv) {
+            return .Some(Value.Str(ansi_wrap(code, Value.to_text(pv))))
+        }
+        return .Some(Value.Str(code))
+    }
+
+    if name == "hex-ansi" {
+        ev.require_std_mod("ansi", name)?
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "hex-ansi requires hex [text]", trace: [] }
+        }
+        let code = ansi_hex_code(Value.to_text(vals[0u64].clone()), false)?
+        if vals.len() >= 2u64 {
+            return .Some(Value.Str(ansi_wrap(code, Value.to_text(vals[1u64].clone()))))
+        }
+        if piped_in is .Some(pv) {
+            return .Some(Value.Str(ansi_wrap(code, Value.to_text(pv))))
+        }
+        return .Some(Value.Str(code))
+    }
+
+    if name == "style" {
+        ev.require_std_mod("ansi", name)?
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "style requires a record argument", trace: [] }
+        }
+        return .Some(build_style_fn(vals[0u64].clone())?)
+    }
+
+    if name == "emit-code" {
+        ev.require_std_mod("ansi", name)?
+        return .Some(Value.Str(ansi_codes.to_str() catch { std.Malformed { .. } => "" }))
     }
 
     if name == "log-debug" || name == "log-info" || name == "log-success" || name == "log-warn" || name == "log-error" {
@@ -3932,7 +4138,7 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
 /// Loads a `module.vshm` manifest, executes all listed `files` in a shared private scope,
 /// and exposes exported functions/vars according to Option 2 (manifest allowlist if non-empty,
 /// otherwise `export fn`/`export let`/`export var`/`export const` declarations).
-priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -3989,7 +4195,7 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
         for fs in fstmts { all_stmts.push(fs.clone()) }
     }
 
-    ev.import_module_stmts(all_stmts, allow_fns, allow_vars)?
+    ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected)?
 }
 
 priv fn Evaluator.import_module_stmts(
@@ -3997,6 +4203,7 @@ priv fn Evaluator.import_module_stmts(
     body: Vec<Stmt>,
     allow_fns: Vec<str>,
     allow_vars: Vec<str>,
+    selected: Vec<str>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let keyword_exported_vars: Vec<str> = []
     let keyword_exported_fns: Vec<str> = []
@@ -4062,7 +4269,9 @@ priv fn Evaluator.import_module_stmts(
     ev.pop_scope()
 
     for pair in extracted_slots {
-        ev.define_slot(pair.0, pair.1)
+        if selected.is_empty() || selected.contains(pair.0) {
+            ev.define_slot(pair.0, pair.1)
+        }
     }
 
     let mod_id = "mod_${ev.mod_priv_funcs.len()}"
@@ -4083,11 +4292,57 @@ priv fn Evaluator.import_module_stmts(
 
     let next_funcs = prev_funcs
     for fn_name in final_fns {
-        if mod_all_fns.lookup(fn_name) is .Some(fd) {
-            next_funcs.insert(fn_name.clone(), fd)
+        if selected.is_empty() || selected.contains(fn_name) {
+            if mod_all_fns.lookup(fn_name) is .Some(fd) {
+                next_funcs.insert(fn_name.clone(), fd)
+            }
         }
     }
     ev.funcs = next_funcs
+
+    // Validate selective import names exist in the module's exports
+    for req in selected {
+        let in_vars = final_vars.contains(req)
+        let in_fns = final_fns.contains(req)
+        if !in_vars && !in_fns {
+            fail .RuntimeError { code: 1i64, message: "import: symbol '${req}' is not exported by module", trace: [] }
+        }
+    }
+}
+
+priv fn find_latest_versioned_dir(mod_dir: str, mod_path: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = std.path.parent(mod_path) catch { NotFound { .. } => "" }
+    let leaf = if parent.is_empty() || parent == "." {
+        mod_path.clone()
+    } else {
+        mod_path[(parent.len() + 1u64)..mod_path.len()].clone()
+    }
+    let search_dir = if parent.is_empty() || parent == "." { mod_dir.clone() } else { std.path.join(mod_dir, parent) }
+    let entries = std.sys.Fs.list(search_dir) catch { std.sys.IoError { .. } => return .None }
+    let prefix = "${leaf}@"
+    let best_name = ""
+    let best_ver: Option<Value> = .None
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            let ver_str = e.name[prefix.len()..e.name.len()].clone()
+            let sv_opt: Option<Value> = try { Option.Some(parse_semver_value(ver_str)?) } catch { _ => Option.None }
+            if sv_opt is .Some(sv) {
+                let is_newer = match (best_ver.clone(), sv.clone()) {
+                    (.None, _) => true,
+                    (.Some(.SemVer { major: a1, minor: b1, patch: c1, pre: p1, .. }), .SemVer { major: a2, minor: b2, patch: c2, pre: p2, .. }) => {
+                        compare_semver(a2, b2, c2, p2, a1, b1, c1, p1) > 0i64
+                    },
+                    _ => false,
+                }
+                if is_newer {
+                    best_ver = .Some(sv)
+                    best_name = e.name.clone()
+                }
+            }
+        }
+    }
+    if best_name.is_empty() { return .None }
+    .Some(std.path.join(search_dir, best_name))
 }
 
 // --- std/* Module Gating, std/log & std/datetime Helpers ---
@@ -4099,8 +4354,10 @@ priv fn Evaluator.require_std_mod(ev: Evaluator, mod_name: str, cmd: str) fails 
 }
 
 priv fn Evaluator.require_std_format(ev: Evaluator, fmt: str, cmd: str) fails { VshError } {
-    if fmt == "json" || fmt == "yaml" || fmt == "toml" {
+    if fmt == "json" || fmt == "yaml" || fmt == "toml" || fmt == "ini" {
         ev.require_std_mod(fmt, cmd)?
+    } else if fmt == "csv" || fmt == "tsv" {
+        ev.require_std_mod("csv", cmd)?
     }
 }
 

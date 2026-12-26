@@ -235,12 +235,37 @@ priv fn Parser.try_parse_ident_assign(mut p: Parser) -> Option<Stmt> fails { Vsh
 
 priv fn Parser.parse_import(mut p: Parser) -> Stmt fails { VshError } {
     let kw = p.advance()
+    let names: Vec<str> = []
+    if p.peek().kind == .LBrace {
+        let _ = p.advance() // {
+        p.skip_newlines()
+        while p.peek().kind != .RBrace && p.peek().kind != .Eof {
+            let n = p.expect(.Ident, "expected symbol name in import { ... }")?
+            names.push(n.text)
+            if p.peek().kind == .Comma { let _ = p.advance() }
+            p.skip_newlines()
+        }
+        let _ = p.expect(.RBrace, "expected '}' closing import list")?
+        let from_tok = p.expect(.Ident, "expected 'from' after import { ... }")?
+        if from_tok.text != "from" {
+            fail .ParseError { line: from_tok.line, col: from_tok.col, message: "expected 'from' after import { ... }, got '${from_tok.text}'" }
+        }
+    }
     let path = if p.peek().kind == .StrDouble || p.peek().kind == .StrSingle {
         p.advance().text
     } else {
         p.parse_module_path()?
     }
-    Stmt.ImportStmt { path: path, line: kw.line, col: kw.col }
+    let version = ""
+    if p.peek().kind == .At {
+        let _ = p.advance() // @
+        let vbuf = std.bytes.Bytes.new()
+        while !is_cmd_terminator(p.peek().kind) && !p.peek().preceded_by_space {
+            vbuf.push_str(p.advance().text)
+        }
+        version = vbuf.to_str() catch { std.Malformed { .. } => "" }
+    }
+    Stmt.ImportStmt { path: path, version: version, names: names, line: kw.line, col: kw.col }
 }
 
 priv fn Parser.parse_module_path(mut p: Parser) -> str fails { VshError } {

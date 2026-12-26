@@ -11,3 +11,14 @@ test "repl persists state across lines and respects $host.prompt" {
         assert out.contains("42\n")
     }
 }
+
+test "repl supports interactive import std/ansi across lines" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("import std/ansi\nred(\"hi\")\nexit\n")
+        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [] }
+        let code = run_repl(opts)
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("\x1b[31mhi\x1b[0m\n")
+    }
+}

@@ -1,0 +1,147 @@
+namespace vaelshell.engine
+
+priv fn ansi_esc() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(27u8)
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn ansi_reset() -> str {
+    "${ansi_esc()}[0m"
+}
+
+pub fn ansi_wrap(code: str, text: str) -> str {
+    if code.is_empty() { return text.clone() }
+    "${code}${text}${ansi_reset()}"
+}
+
+pub fn ansi_color_code(name: str, is_bg: bool) -> str fails { VshError } {
+    let n = ascii_lower_fmt(name.trim())
+    if n.starts_with("#") {
+        return ansi_hex_code(n, is_bg)?
+    }
+    let fg: Option<str> = if n == "black" { .Some(if is_bg { "40" } else { "30" }) }
+        else if n == "red" { .Some(if is_bg { "41" } else { "31" }) }
+        else if n == "green" { .Some(if is_bg { "42" } else { "32" }) }
+        else if n == "yellow" { .Some(if is_bg { "43" } else { "33" }) }
+        else if n == "blue" { .Some(if is_bg { "44" } else { "34" }) }
+        else if n == "magenta" { .Some(if is_bg { "45" } else { "35" }) }
+        else if n == "cyan" { .Some(if is_bg { "46" } else { "36" }) }
+        else if n == "white" { .Some(if is_bg { "47" } else { "37" }) }
+        else if n == "gray" || n == "grey" { .Some(if is_bg { "100" } else { "90" }) }
+        else { .None }
+    if fg is .Some(c) {
+        return "${ansi_esc()}[${c}m"
+    }
+    fail .RuntimeError { code: 1i64, message: "unknown ansi color '${name}'", trace: [] }
+}
+
+pub fn ansi_font_style_code(style: str) -> str fails { VshError } {
+    let s = ascii_lower_fmt(style.trim())
+    if s == "reset" { return "${ansi_esc()}[0m" }
+    if s == "bold" { return "${ansi_esc()}[1m" }
+    if s == "dim" { return "${ansi_esc()}[2m" }
+    if s == "italic" { return "${ansi_esc()}[3m" }
+    if s == "underline" { return "${ansi_esc()}[4m" }
+    if s == "blink" { return "${ansi_esc()}[5m" }
+    if s == "inverse" || s == "reverse" { return "${ansi_esc()}[7m" }
+    if s == "strikethrough" { return "${ansi_esc()}[9m" }
+    fail .RuntimeError { code: 1i64, message: "unknown ansi font style '${style}'", trace: [] }
+}
+
+pub fn ansi_rgb_code(r: i64, g: i64, b: i64, is_bg: bool) -> str {
+    let mode = if is_bg { "48" } else { "38" }
+    "${ansi_esc()}[${mode};2;${r};${g};${b}m"
+}
+
+priv fn parse_hex_byte(s: str, pos: u64, raw: str) -> i64 fails { VshError } {
+    let h1 = hex_nibble(s.byte(pos))
+    let h2 = hex_nibble(s.byte(pos + 1u64))
+    if h1 < 0i64 || h2 < 0i64 {
+        fail .RuntimeError { code: 1i64, message: "invalid hex color '${raw}'", trace: [] }
+    }
+    h1 * 16i64 + h2
+}
+
+priv fn hex_nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1i64
+}
+
+pub fn ansi_hex_code(raw: str, is_bg: bool) -> str fails { VshError } {
+    let s = raw.trim()
+    let hex = if s.starts_with("#") { s[1u64..s.len()].clone() } else { s.clone() }
+    if hex.len() != 6u64 {
+        fail .RuntimeError { code: 1i64, message: "hex color '${raw}' must have 6 hex digits (e.g. '#FF1100')", trace: [] }
+    }
+    let r = parse_hex_byte(hex, 0u64, raw)?
+    let g = parse_hex_byte(hex, 2u64, raw)?
+    let b = parse_hex_byte(hex, 4u64, raw)?
+    ansi_rgb_code(r, g, b, is_bg)
+}
+
+/// Builds a reusable `Value.StyleFn` from a style record:
+/// `{ bold: true, dim: true, italic: true, underline: true, color: "red" | "#FF1100" | [r,g,b], bg: ... }`.
+pub fn build_style_fn(v: Value) -> Value fails { VshError } {
+    let m = match v {
+        .Record(rm) => rm,
+        _ => fail .RuntimeError { code: 1i64, message: "style() requires a record argument", trace: [] },
+    }
+    let buf = std.bytes.Bytes.new()
+    if Value.is_truthy(m.lookup("bold") ?? Value.Bool(false)) { buf.push_str(ansi_font_style_code("bold")?) }
+    if Value.is_truthy(m.lookup("dim") ?? Value.Bool(false)) { buf.push_str(ansi_font_style_code("dim")?) }
+    if Value.is_truthy(m.lookup("italic") ?? Value.Bool(false)) { buf.push_str(ansi_font_style_code("italic")?) }
+    if Value.is_truthy(m.lookup("underline") ?? Value.Bool(false)) { buf.push_str(ansi_font_style_code("underline")?) }
+    if Value.is_truthy(m.lookup("strikethrough") ?? Value.Bool(false)) { buf.push_str(ansi_font_style_code("strikethrough")?) }
+
+    if m.lookup("color") is .Some(cv) {
+        buf.push_str(style_color_value(cv, false)?)
+    }
+    if m.lookup("bg") is .Some(bv) {
+        buf.push_str(style_color_value(bv, true)?)
+    }
+    let prefix = buf.to_str() catch { std.Malformed { .. } => "" }
+    Value.StyleFn { prefix: prefix }
+}
+
+priv fn style_color_value(v: Value, is_bg: bool) -> str fails { VshError } {
+    match v {
+        .Str(s) => ansi_color_code(s, is_bg)?,
+        .List(xs) => {
+            if xs.len() == 3u64 {
+                let r = match xs[0u64] { .Long(n) => n, _ => 0i64 }
+                let g = match xs[1u64] { .Long(n) => n, _ => 0i64 }
+                let b = match xs[2u64] { .Long(n) => n, _ => 0i64 }
+                return ansi_rgb_code(r, g, b, is_bg)
+            }
+            fail .RuntimeError { code: 1i64, message: "RGB color list must have 3 integers [r, g, b]", trace: [] }
+        },
+        _ => fail .RuntimeError { code: 1i64, message: "style color must be a color name, hex string, or [r, g, b]", trace: [] },
+    }
+}
+
+pub fn is_ansi_named_style(name: str) -> bool {
+    name == "black"
+        || name == "red"
+        || name == "green"
+        || name == "yellow"
+        || name == "blue"
+        || name == "magenta"
+        || name == "cyan"
+        || name == "white"
+        || name == "gray"
+        || name == "grey"
+        || name == "bold"
+        || name == "dim"
+        || name == "italic"
+        || name == "underline"
+}
+
+pub fn apply_ansi_named_style(name: str, text: str) -> str fails { VshError } {
+    if name == "bold" || name == "dim" || name == "italic" || name == "underline" {
+        return ansi_wrap(ansi_font_style_code(name)?, text)
+    }
+    ansi_wrap(ansi_color_code(name, false)?, text)
+}
