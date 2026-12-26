@@ -1,5 +1,150 @@
 namespace vaelshell.engine
 
+/// Metadata describing a module currently loaded into an `Evaluator` scope.
+pub struct LoadedModule {
+    pub name: str,
+    pub version: str,
+    pub kind: str,
+    pub path: str,
+    pub functions: Vec<str>,
+    pub vars: Vec<str>,
+}
+
+/// Case-sensitive glob matcher supporting `*` (0 or more characters) and `?` (single character).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi = 0u64
+    let ti = 0u64
+    let star_idx: Option<u64> = .None
+    let match_idx = 0u64
+    let plen = pattern.len()
+    let tlen = text.len()
+
+    while ti < tlen {
+        if pi < plen && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < plen && pattern.byte(pi) == 42u8 {
+            star_idx = .Some(pi)
+            match_idx = ti
+            pi += 1u64
+        } else if star_idx is .Some(si) {
+            pi = si + 1u64
+            match_idx += 1u64
+            ti = match_idx
+        } else {
+            return false
+        }
+    }
+
+    while pi < plen && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0..lim {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i64 }
+        if ab > bb { return 1i64 }
+    }
+    if al < bl { return -1i64 }
+    if al > bl { return 1i64 }
+    0i64
+}
+
+/// Returns a new vector of strings sorted in ascending lexicographic order.
+pub fn sort_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && str_cmp(out[j - 1u64], key) > 0i64 {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Returns the canonical list of built-in `std/*` module short names.
+pub fn all_std_modules() -> Vec<str> {
+    [
+        "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
+        "ansi", "log", "datetime", "paths", "winreg",
+        "workers", "progress", "help", "util",
+    ]
+}
+
+/// Returns the exported function names for a built-in `std/*` module.
+pub fn std_module_functions(mod_name: str) -> Vec<str> {
+    if mod_name == "json" { return ["parse-json", "emit-json"] }
+    if mod_name == "yaml" { return ["parse-yaml", "emit-yaml"] }
+    if mod_name == "toml" { return ["parse-toml", "emit-toml"] }
+    if mod_name == "ini" { return ["parse-ini", "emit-ini"] }
+    if mod_name == "csv" { return ["parse-csv", "emit-csv", "parse-tsv", "emit-tsv"] }
+    if mod_name == "tsv" { return ["parse-tsv", "emit-tsv"] }
+    if mod_name == "semver" { return ["parse-semver", "emit-semver", "bump-semver"] }
+    if mod_name == "ansi" {
+        return [
+            "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "gray", "grey",
+            "bold", "dim", "italic", "underline",
+            "rgb-ansi", "hex-ansi", "style", "emit-code",
+            "is-color-enabled", "color-mode", "color-support", "set-color-mode",
+            "status-line", "clear-line", "progress-bar", "spinner-frame", "spinner-update", "spinner-done",
+        ]
+    }
+    if mod_name == "log" { return ["log-debug", "log-info", "log-success", "log-warn", "log-error"] }
+    if mod_name == "datetime" {
+        return [
+            "new-datetime", "add-year", "add-month", "add-day",
+            "add-hour", "add-minute", "add-second", "to-utc", "from-utc",
+        ]
+    }
+    if mod_name == "paths" {
+        return ["add-path", "remove-path", "has-path", "resolve-path", "is-absolute-path", "join-path", "pop-path"]
+    }
+    if mod_name == "winreg" {
+        return ["reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
+    }
+    if mod_name == "workers" {
+        return ["add-work", "start-work", "wait-work", "cancel-work", "remove-work", "get-work-info", "queue-work"]
+    }
+    if mod_name == "progress" {
+        return ["status-line", "clear-line", "progress-bar", "spinner-frame", "spinner-update", "spinner-done"]
+    }
+    if mod_name == "help" { return ["help", "help-info"] }
+    if mod_name == "util" { return [] }
+    []
+}
+
+/// Returns the list of global builtin functions always available in scope without `import`.
+pub fn global_builtin_functions() -> Vec<str> {
+    [
+        "cd", "pwd", "cwd", "pushd", "popd", "alias",
+        "echo", "print", "println", "eprint", "eprintln",
+        "read-file", "write-file",
+        "is-file", "is-dir", "is-empty", "is-null", "is-undefined", "is-elevated",
+        "length", "contains", "index-of", "split", "join", "first", "where",
+        "append", "prepend", "slice", "format-table",
+        "add-cd-hook", "rm-cd-hook",
+        "readline", "history", "prompt-string", "prompt-choice", "prompt-secret",
+        "unprotect", "ok", "fail", "exit",
+        "list-functions", "get-function", "list-modules", "get-module",
+    ]
+}
+
 /// Formats an optional `TypeHint` for help output (`"any"` when omitted).
 pub fn format_type_hint(th: Option<TypeHint>) -> str {
     match th {
@@ -118,17 +263,9 @@ priv fn strip_param_prefix(raw: str) -> str {
     raw.clone()
 }
 
-/// Builds the structured `Value.Record` returned by `help-info`.
-pub fn user_func_help_record(name: str, uf: FnDef) -> Value {
-    let help_lines = collect_fn_helps(uf.attrs.clone())
-    let example_lines = collect_fn_examples(uf.attrs.clone())
-    let ex_vals: Vec<Value> = []
-    for ex in example_lines {
-        ex_vals.push(Value.Str(ex.clone()))
-    }
-
+priv fn build_param_records(params: Vec<FnParam>) -> Vec<Value> {
     let param_vals: Vec<Value> = []
-    for p in uf.params {
+    for p in params {
         let pm: Map<str, Value> = Map.new()
         let p_aliases = collect_param_aliases(p.attrs.clone())
         let alias_vals: Vec<Value> = []
@@ -152,6 +289,18 @@ pub fn user_func_help_record(name: str, uf: FnDef) -> Value {
         pm.insert("examples", Value.List(p_ex_vals))
         param_vals.push(Value.Record(pm))
     }
+    param_vals
+}
+
+/// Builds the structured `Value.Record` returned by `help-info`.
+pub fn user_func_help_record(name: str, uf: FnDef) -> Value {
+    let help_lines = collect_fn_helps(uf.attrs.clone())
+    let example_lines = collect_fn_examples(uf.attrs.clone())
+    let ex_vals: Vec<Value> = []
+    for ex in example_lines {
+        ex_vals.push(Value.Str(ex.clone()))
+    }
+    let param_vals = build_param_records(uf.params.clone())
 
     let rec: Map<str, Value> = Map.new()
     rec.insert("name", Value.Str(name.clone()))
@@ -159,6 +308,61 @@ pub fn user_func_help_record(name: str, uf: FnDef) -> Value {
     rec.insert("help", Value.Str(std.text.join(help_lines, "\n")))
     rec.insert("examples", Value.List(ex_vals))
     rec.insert("params", Value.List(param_vals))
+    Value.Record(rec)
+}
+
+/// Builds the structured `Value.Record` returned by `get-function` and `list-functions --as-records` for a user function.
+pub fn user_func_introspect_record(name: str, uf: FnDef) -> Value {
+    let help_lines = collect_fn_helps(uf.attrs.clone())
+    let example_lines = collect_fn_examples(uf.attrs.clone())
+    let ex_vals: Vec<Value> = []
+    for ex in example_lines {
+        ex_vals.push(Value.Str(ex.clone()))
+    }
+    let param_vals = build_param_records(uf.params.clone())
+
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("name", Value.Str(name.clone()))
+    rec.insert("kind", Value.Str("user"))
+    rec.insert("signature", Value.Str(format_fn_signature(name, uf.clone())))
+    rec.insert("return_type", Value.Str(format_type_hint(uf.return_type.clone())))
+    rec.insert("params", Value.List(param_vals))
+    rec.insert("help", Value.Str(std.text.join(help_lines, "\n")))
+    rec.insert("examples", Value.List(ex_vals))
+    Value.Record(rec)
+}
+
+/// Builds the structured `Value.Record` returned by `get-function` and `list-functions --as-records` for a builtin function.
+pub fn builtin_introspect_record(name: str, module_name: str) -> Value {
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("name", Value.Str(name.clone()))
+    rec.insert("kind", Value.Str("builtin"))
+    rec.insert("module", Value.Str(module_name.clone()))
+    rec.insert("signature", Value.Str(name.clone()))
+    rec.insert("return_type", Value.Str("any"))
+    rec.insert("params", Value.List([]))
+    rec.insert("help", Value.Str(format_builtin_help(name) ?? ""))
+    rec.insert("examples", Value.List([]))
+    Value.Record(rec)
+}
+
+/// Converts a `LoadedModule` into a structured `Value.Record` for `get-module` and `list-modules --as-records`.
+pub fn loaded_module_to_value(m: LoadedModule) -> Value {
+    let fn_vals: Vec<Value> = []
+    for f in m.functions {
+        fn_vals.push(Value.Str(f.clone()))
+    }
+    let var_vals: Vec<Value> = []
+    for v in m.vars {
+        var_vals.push(Value.Str(v.clone()))
+    }
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("name", Value.Str(m.name.clone()))
+    rec.insert("version", Value.Str(m.version.clone()))
+    rec.insert("kind", Value.Str(m.kind.clone()))
+    rec.insert("path", Value.Str(m.path.clone()))
+    rec.insert("functions", Value.List(fn_vals))
+    rec.insert("vars", Value.List(var_vals))
     Value.Record(rec)
 }
 
@@ -360,5 +564,9 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "status-line" { return .Some("status-line <text> — Render a live single-line status update (std/progress).") }
     if name == "help" { return .Some("help [<function>] [--param <name>] — Display help for functions, parameters, or builtins (std/help).") }
     if name == "help-info" { return .Some("help-info <function> — Return structured help metadata record for a user function (std/help).") }
+    if name == "list-functions" { return .Some("list-functions [glob] [--as-records|-r] — List functions currently in scope, optionally filtered by a glob pattern.") }
+    if name == "get-function" { return .Some("get-function <name> — Return introspection metadata record for an in-scope function, or null if not in scope.") }
+    if name == "list-modules" { return .Some("list-modules [glob] [--as-records|-r] — List modules currently loaded in scope, optionally filtered by a glob pattern.") }
+    if name == "get-module" { return .Some("get-module <name> — Return metadata record for a loaded module, or null if not loaded.") }
     .None
 }

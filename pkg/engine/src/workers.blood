@@ -93,6 +93,7 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         funcs: ev.funcs.clone(),
         mod_priv_funcs: ev.mod_priv_funcs.clone(),
         imported_std: ev.imported_std.clone(),
+        loaded_modules: ev.loaded_modules.clone(),
         aliases: ev.aliases.clone(),
         history_items: [],
         cd_hooks: [],

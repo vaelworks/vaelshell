@@ -347,6 +347,11 @@ let ok = $count > 0 ? true : false
   - Collections & strings: `length`, `first [N]`, `append`, `prepend` (`--index N`), `slice($list, offset [, length])`, `format-table` (`--columns { "Header": "field" }` or `["field1", "field2"]`), `contains` (`-i`/`--insensitive` or `{ |o| ... }`), `where { |o| ... }`, `index-of` (`-i`/`--insensitive` or `{ |o| ... }`), `split`, `join` (separator string/char or `{ |a, b| ... }` / `{ |o| ... }`), `clear` / `clear-all`, `match`.
   - Predicates: `is-file`, `is-dir`, `is-elevated` (checks admin/root elevation across Linux, macOS, and Windows), `is-empty`, `is-null`, `is-undefined`.
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
+  - Scope introspection (always available globally, reflecting only what is currently in scope):
+    - `list-functions [glob] [--as-records | -r]` — lists in-scope user functions, global builtins, and functions from imported `std/*` modules (sorted alphabetically; optional `*`/`?` glob filter; returns names by default or metadata records with `--as-records`).
+    - `get-function <name>` — returns the introspection metadata record (`name`, `kind`, `signature`, `return_type`, `params`, `help`, `examples`, plus `module` for builtins) if `<name>` is in scope, or `null` otherwise.
+    - `list-modules [glob] [--as-records | -r]` — lists modules currently loaded/imported in scope (sorted alphabetically; optional glob filter; returns names by default or module records with `--as-records`).
+    - `get-module <name>` — returns the module metadata record (`name`, `version`, `kind`, `path`, `functions`, `vars`) if loaded in scope, or `null` otherwise.
   - Secrets: `secret(...)`, `unprotect($secret)`.
   - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
     - `cd` hooks receive `(oldpath, newpath)` and may return `void`, `null`, or `string`. When `pre = true` and a `string` is returned, it overrides the actual destination path.

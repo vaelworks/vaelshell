@@ -1,0 +1,10 @@
+namespace vaelshell.cli
+
+test "cli help returns 0" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let code = run_cli(["--help"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("VaelShell (vsh)")
+    }
+}

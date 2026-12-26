@@ -65,6 +65,7 @@ pub struct Evaluator {
     priv funcs: Map<str, FnDef>,
     priv mod_priv_funcs: Map<str, Map<str, FnDef>>,
     priv imported_std: Set<str>,
+    priv loaded_modules: Map<str, LoadedModule>,
     priv aliases: Map<str, str>,
     priv history_items: Vec<str>,
     priv cd_hooks: Vec<CdHook>,
@@ -166,6 +167,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         funcs: Map.new(),
         mod_priv_funcs: Map.new(),
         imported_std: Set.new(),
+        loaded_modules: Map.new(),
         aliases: Map.new(),
         history_items: [],
         cd_hooks: [],
@@ -757,6 +759,14 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     || mod_name == "help"
                 if known_std {
                     let _ = ev.imported_std.insert(mod_name.clone())
+                    ev.loaded_modules.insert("std/${mod_name}", LoadedModule {
+                        name: "std/${mod_name}",
+                        version: "0.1.0",
+                        kind: "std",
+                        path: "",
+                        functions: std_module_functions(mod_name.clone()),
+                        vars: [],
+                    })
                     if mod_name == "tsv" { let _ = ev.imported_std.insert("csv") }
                     return .Normal(Value.Void)
                 }
@@ -781,7 +791,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 let mfile = std.path.join(mdir, "module.vshm")
                 let ex = std.sys.Fs.exists(mfile) catch { std.sys.IoError { .. } => false }
                 if ex && !check_is_dir(ev.cwd, mfile) {
-                    ev.import_module_manifest(mdir, mfile, names)?
+                    ev.import_module_manifest(mdir, mfile, path, names)?
                     return .Normal(Value.Void)
                 }
             }
@@ -813,8 +823,16 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let prev_file = ev.lookup_var("SCRIPT_FILE")
             let prev_dir = ev.lookup_var("SCRIPT_DIR")
             ev.set_script_location(found_path)
-            ev.import_module_stmts(stmts, [], [], names)?
+            let (imp_fns, imp_vars) = ev.import_module_stmts(stmts, [], [], names)?
             ev.restore_script_location(prev_file, prev_dir)
+            ev.loaded_modules.insert(path.clone(), LoadedModule {
+                name: path.clone(),
+                version: version.clone(),
+                kind: "file",
+                path: found_path.clone(),
+                functions: imp_fns,
+                vars: imp_vars,
+            })
             .Normal(Value.Void)
         },
         .SourceStmt { path, .. } => {
@@ -1943,6 +1961,94 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         let target = target_opt ?? ""
         return ev.eval_help_info_op(target)?
+    }
+    if name == "list-functions" {
+        let pat_opt: Option<str> = if piped_in is .Some(pv) { .Some(Value.to_text(pv)) } else { .None }
+        let as_records = false
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if pat_opt.is_none() {
+                        pat_opt = .Some(Value.to_text(v))
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "as-records" || k == "as_records" || k == "r" || k == "records" {
+                        as_records = Value.is_truthy(v)
+                    } else if pat_opt.is_none() {
+                        pat_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        return ev.eval_list_functions_op(pat_opt, as_records)
+    }
+    if name == "get-function" {
+        let target_opt: Option<str> = if piped_in is .Some(pv) { .Some(help_value_to_name(pv)) } else { .None }
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(help_value_to_name(v))
+                    }
+                },
+                .Named { value: e, .. } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(help_value_to_name(v))
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? ""
+        return ev.eval_get_function_op(target)
+    }
+    if name == "list-modules" {
+        let pat_opt: Option<str> = if piped_in is .Some(pv) { .Some(Value.to_text(pv)) } else { .None }
+        let as_records = false
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if pat_opt.is_none() {
+                        pat_opt = .Some(Value.to_text(v))
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "as-records" || k == "as_records" || k == "r" || k == "records" {
+                        as_records = Value.is_truthy(v)
+                    } else if pat_opt.is_none() {
+                        pat_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        return ev.eval_list_modules_op(pat_opt, as_records)
+    }
+    if name == "get-module" {
+        let target_opt: Option<str> = if piped_in is .Some(pv) { .Some(Value.to_text(pv)) } else { .None }
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(Value.to_text(v))
+                    }
+                },
+                .Named { value: e, .. } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() {
+                        target_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? ""
+        return ev.eval_get_module_op(target)
     }
     if name == "append" || name == "prepend" {
         let target_opt: Option<Value> = piped_in.clone()
@@ -3719,6 +3825,10 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "queue-work"
         || name == "help"
         || name == "help-info"
+        || name == "list-functions"
+        || name == "get-function"
+        || name == "list-modules"
+        || name == "get-module"
     if !is_pipe_builtin {
         return .None
     }
@@ -3755,6 +3865,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let prog_style = "line"
     let prog_fail = false
     let help_param_opt: Option<str> = .None
+    let as_records_flag = false
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -3971,9 +4082,15 @@ priv fn Evaluator.try_value_pipeline_builtin(
                     } else { Value.Str("") }
                     help_param_opt = .Some(Value.to_text(pv))
                 }
+                if oname == "as-records" || oname == "as_records" {
+                    as_records_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
             },
             .ShortFlag { flag, value } => {
                 if flag == "i" { insensitive = true }
+                if flag == "r" && (name == "list-functions" || name == "list-modules") {
+                    as_records_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
                 if flag == "p" && name == "help" {
                     let pv = if value is .Some(ve) {
                         ev.eval_expr(ve, .None)?
@@ -4316,6 +4433,50 @@ priv fn Evaluator.try_value_pipeline_builtin(
             ""
         }
         return .Some(ev.eval_help_info_op(target)?)
+    }
+
+    if name == "list-functions" {
+        let pat_opt: Option<str> = if piped_in is .Some(pv) {
+            .Some(Value.to_text(pv))
+        } else if !vals.is_empty() {
+            .Some(Value.to_text(vals[0u64].clone()))
+        } else {
+            .None
+        }
+        return .Some(ev.eval_list_functions_op(pat_opt, as_records_flag))
+    }
+
+    if name == "get-function" {
+        let target = if piped_in is .Some(pv) {
+            help_value_to_name(pv)
+        } else if !vals.is_empty() {
+            help_value_to_name(vals[0u64].clone())
+        } else {
+            ""
+        }
+        return .Some(ev.eval_get_function_op(target))
+    }
+
+    if name == "list-modules" {
+        let pat_opt: Option<str> = if piped_in is .Some(pv) {
+            .Some(Value.to_text(pv))
+        } else if !vals.is_empty() {
+            .Some(Value.to_text(vals[0u64].clone()))
+        } else {
+            .None
+        }
+        return .Some(ev.eval_list_modules_op(pat_opt, as_records_flag))
+    }
+
+    if name == "get-module" {
+        let target = if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else {
+            ""
+        }
+        return .Some(ev.eval_get_module_op(target))
     }
 
     if name == "append" || name == "prepend" {
@@ -4835,7 +4996,7 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
 /// Loads a `module.vshm` manifest, executes all listed `files` in a shared private scope,
 /// and exposes exported functions/vars according to Option 2 (manifest allowlist if non-empty,
 /// otherwise `export fn`/`export let`/`export var`/`export const` declarations).
-priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -4896,8 +5057,25 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     let prev_dir = ev.lookup_var("SCRIPT_DIR")
     let first_file = if !files.is_empty() { std.path.join(mdir, files[0u64]) } else { mfile.clone() }
     ev.set_script_location(first_file)
-    ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected)?
+    let (imp_fns, imp_vars) = ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected)?
     ev.restore_script_location(prev_file, prev_dir)
+    let mod_name = match mrec.lookup("name") {
+        .Some(v) => Value.to_text(v),
+        .None => "",
+    }
+    let mod_version = match mrec.lookup("version") {
+        .Some(v) => Value.to_text(v),
+        .None => "",
+    }
+    let reg_name = if !mod_name.is_empty() { mod_name } else { fallback_name.clone() }
+    ev.loaded_modules.insert(reg_name.clone(), LoadedModule {
+        name: reg_name,
+        version: mod_version,
+        kind: "manifest",
+        path: mdir.clone(),
+        functions: imp_fns,
+        vars: imp_vars,
+    })
 }
 
 priv fn Evaluator.import_module_stmts(
@@ -4906,7 +5084,7 @@ priv fn Evaluator.import_module_stmts(
     allow_fns: Vec<str>,
     allow_vars: Vec<str>,
     selected: Vec<str>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { VshError } {
     let keyword_exported_vars: Vec<str> = []
     let keyword_exported_fns: Vec<str> = []
     let all_mod_vars: Vec<str> = []
@@ -4970,8 +5148,10 @@ priv fn Evaluator.import_module_stmts(
     }
     ev.pop_scope()
 
+    let imported_vars: Vec<str> = []
     for pair in extracted_slots {
         if selected.is_empty() || selected.contains(pair.0) {
+            imported_vars.push(pair.0.clone())
             ev.define_slot(pair.0, pair.1)
         }
     }
@@ -4993,10 +5173,12 @@ priv fn Evaluator.import_module_stmts(
     }
     ev.mod_priv_funcs.insert(mod_id.clone(), mod_all_fns.clone())
 
+    let imported_fns: Vec<str> = []
     let next_funcs = prev_funcs
     for fn_name in final_fns {
         if selected.is_empty() || selected.contains(fn_name) {
             if mod_all_fns.lookup(fn_name) is .Some(fd) {
+                imported_fns.push(fn_name.clone())
                 next_funcs.insert(fn_name.clone(), fd)
             }
         }
@@ -5011,6 +5193,7 @@ priv fn Evaluator.import_module_stmts(
             fail .RuntimeError { code: 1i64, message: "import: symbol '${req}' is not exported by module", trace: [] }
         }
     }
+    (imported_fns, imported_vars)
 }
 
 priv fn find_latest_versioned_dir(mod_dir: str, mod_path: str) -> Option<str> needs { std.sys.Fs } {
@@ -5094,6 +5277,112 @@ priv fn Evaluator.eval_help_info_op(ev: Evaluator, target: str) -> Value fails {
         return user_func_help_record(target, uf)
     }
     fail .RuntimeError { code: 1i64, message: "help-info: unknown function '${target}'", trace: [] }
+}
+
+priv fn Evaluator.eval_get_function_op(ev: Evaluator, name: str) -> Value {
+    if name.is_empty() {
+        return Value.Null
+    }
+    if ev.funcs.lookup(name) is .Some(uf) {
+        return user_func_introspect_record(name, uf)
+    }
+    if global_builtin_functions().contains(name) {
+        return builtin_introspect_record(name, "")
+    }
+    for m in all_std_modules() {
+        if ev.imported_std.contains(m) {
+            if std_module_functions(m.clone()).contains(name) {
+                return builtin_introspect_record(name, "std/${m}")
+            }
+        }
+    }
+    Value.Null
+}
+
+priv fn Evaluator.eval_list_functions_op(ev: Evaluator, pattern_opt: Option<str>, as_records: bool) -> Value {
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+
+    for k in ev.funcs.keys_view() {
+        if !seen.contains(k) {
+            let _ = seen.insert(k.clone())
+            names.push(k.clone())
+        }
+    }
+    for b in global_builtin_functions() {
+        if !seen.contains(b) {
+            let _ = seen.insert(b.clone())
+            names.push(b.clone())
+        }
+    }
+    for m in all_std_modules() {
+        if ev.imported_std.contains(m) {
+            for f in std_module_functions(m.clone()) {
+                if !seen.contains(f) {
+                    let _ = seen.insert(f.clone())
+                    names.push(f.clone())
+                }
+            }
+        }
+    }
+
+    let filtered: Vec<str> = []
+    for n in names {
+        let keep = match pattern_opt.clone() {
+            .Some(pat) => if pat.is_empty() { true } else { glob_match(pat, n) },
+            .None => true,
+        }
+        if keep {
+            filtered.push(n.clone())
+        }
+    }
+
+    let sorted = sort_strings(filtered)
+    let out: Vec<Value> = []
+    for n in sorted {
+        if as_records {
+            out.push(ev.eval_get_function_op(n))
+        } else {
+            out.push(Value.Str(n.clone()))
+        }
+    }
+    Value.List(out)
+}
+
+priv fn Evaluator.eval_get_module_op(ev: Evaluator, name: str) -> Value {
+    if name.is_empty() {
+        return Value.Null
+    }
+    if ev.loaded_modules.lookup(name) is .Some(m) {
+        return loaded_module_to_value(m)
+    }
+    Value.Null
+}
+
+priv fn Evaluator.eval_list_modules_op(ev: Evaluator, pattern_opt: Option<str>, as_records: bool) -> Value {
+    let filtered: Vec<str> = []
+    for k in ev.loaded_modules.keys_view() {
+        let keep = match pattern_opt.clone() {
+            .Some(pat) => if pat.is_empty() { true } else { glob_match(pat, k) },
+            .None => true,
+        }
+        if keep {
+            filtered.push(k.clone())
+        }
+    }
+
+    let sorted = sort_strings(filtered)
+    let out: Vec<Value> = []
+    for n in sorted {
+        if as_records {
+            if ev.loaded_modules.lookup(n) is .Some(m) {
+                out.push(loaded_module_to_value(m))
+            }
+        } else {
+            out.push(Value.Str(n.clone()))
+        }
+    }
+    Value.List(out)
 }
 
 priv fn Evaluator.require_progress_mod(ev: Evaluator, cmd: str) fails { VshError } {

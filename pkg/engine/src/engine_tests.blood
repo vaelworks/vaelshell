@@ -1086,3 +1086,70 @@ println "INFO:$info.name|$(length $info.examples)|$p0.name|$p0.type|$p0.index|$p
         assert out.stdout.contains("INFO:greet|2|name|string|0|true|1|2|loud|Shout the greeting in uppercase.\n")
     }
 }
+
+test "list-functions, get-function, list-modules, and get-module scope introspection" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+let before_parse = get-function("parse-json")
+let before_list = list-functions "parse-*"
+let before_mods = list-modules()
+let global_cd = get-function("cd")
+
+import std/json
+import std/log
+
+let after_parse = get-function("parse-json")
+let after_list = list-functions "parse-*"
+
+@help("Compute a greeting message.")
+@example("my-fn --who vael")
+fn my-fn(
+    @index(0)
+    @alias("w")
+    @help("Target name.")
+    who: string = "world"
+) string {
+    "hi $who"
+}
+
+let my_recs = list-functions "my-*" --as-records
+let my_rec0 = $my_recs[0]
+let my_get = get-function("my-fn")
+let my_p0 = $my_get.params[0]
+let my_recs_short = list-functions "my-*" -r
+let my_recs_call = list-functions("my-*", as_records: true)
+
+let mods_all = list-modules()
+let mods_glob = list-modules "std/j*"
+let mods_recs = list-modules --as-records
+let mod_json = get-module("std/json")
+let mod_yaml = get-module("std/yaml")
+
+println "BEFORE_PARSE:$(is-null $before_parse)|BEFORE_LIST:$(length $before_list)|BEFORE_MODS:$(length $before_mods)"
+println "GLOBAL_CD:$global_cd.name|$global_cd.kind|$global_cd.module"
+println "AFTER_PARSE:$after_parse.name|$after_parse.kind|$after_parse.module"
+println "AFTER_LIST:$(length $after_list)|$($after_list[0])"
+println "MY_REC:$my_rec0.name|$my_rec0.kind|$my_rec0.return_type|$my_rec0.help|$(length $my_rec0.examples)|$(length $my_rec0.params)"
+println "MY_GET:$my_get.name|$my_get.return_type|$my_p0.name|$my_p0.type|$my_p0.help"
+println "MY_FORMS:$(length $my_recs_short)|$(length $my_recs_call)"
+println "MODS_ALL:$(join $mods_all ',')"
+println "MODS_GLOB:$(join $mods_glob ',')"
+println "MODS_RECS:$(length $mods_recs)|$($mods_recs[0].name)|$($mods_recs[0].kind)"
+println "MOD_JSON:$mod_json.name|$mod_json.version|$mod_json.kind|$(contains $mod_json.functions 'parse-json')"
+println "MOD_YAML_NULL:$(is-null $mod_yaml)"
+"#, test_opts())?
+
+        assert out.stdout.contains("BEFORE_PARSE:true|BEFORE_LIST:0|BEFORE_MODS:0\n")
+        assert out.stdout.contains("GLOBAL_CD:cd|builtin|\n")
+        assert out.stdout.contains("AFTER_PARSE:parse-json|builtin|std/json\n")
+        assert out.stdout.contains("AFTER_LIST:1|parse-json\n")
+        assert out.stdout.contains("MY_REC:my-fn|user|string|Compute a greeting message.|1|1\n")
+        assert out.stdout.contains("MY_GET:my-fn|string|who|string|Target name.\n")
+        assert out.stdout.contains("MY_FORMS:1|1\n")
+        assert out.stdout.contains("MODS_ALL:std/json,std/log\n")
+        assert out.stdout.contains("MODS_GLOB:std/json\n")
+        assert out.stdout.contains("MODS_RECS:2|std/json|std\n")
+        assert out.stdout.contains("MOD_JSON:std/json|0.1.0|std|true\n")
+        assert out.stdout.contains("MOD_YAML_NULL:true\n")
+    }
+}
