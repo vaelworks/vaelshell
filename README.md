@@ -51,11 +51,13 @@ blood build vaelshell.cli.main -o ./vsh
 ./vsh -c 'println "$host.OS $host.version.SEMVER"'
 ```
 
-## Milestones
+## Milestones & TODO
 
-- **Milestone 1 (current):** `.vsh` script runner, static checker (`vsh check`), interpreter, builtins, JSON/YAML/TOML, `neotales.exec`/`env`/`dotenv`.
-- **Milestone 2:** Interactive REPL, history, completion, job control.
-- **Milestone 3:** Git / `github.com`-first package manager (`vsh.toml`, `vsh.lock`) and auto-generated `--help` docs.
+- **Milestone 1 (done):** `.vsh` script runner, static checker (`vsh check`), interpreter, `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver`, `ansi`, `log`, `datetime`), `pkg/posix`, `module.vshm` + `vsh pkg`.
+- **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`), completion, job control.
+- **Milestone 3 (TODO):**
+  - Auto-generated `--help` docs from `@desc` / `@alias` / `@index` attributes.
+  - **Code signing & signed-only execution policy:** sign `.vsh` scripts and `module.vshm` modules, and support an execution policy that only allows signed scripts/modules to run or be imported.
 
 ## License
 

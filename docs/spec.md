@@ -467,7 +467,16 @@ import std/ansi                           // std/* always ships with vsh (works 
   - `ast` — typed AST for statements, expressions, commands, pipelines, redirections, `typedef`, attributes.
   - `parser` — recursive-descent parser with command/expression disambiguation.
   - `checker` — static type hints, definite assignment, `const` evaluation, `env` protection.
-  - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `list`, `record`, `map`, `result`, `error`, `fn`, `null`, `undefined`).
+  - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `semver`, `secret`, `list`, `slice`, `record`, `result`, `error`, `fn`, `null`, `undefined`).
   - `eval` — interpreter, scope/closures, `try`/`catch`/`result`, path traversal `$.`, command & option-flag dispatch.
-  - `builtins` — core builtins, JSON/YAML/TOML, optional POSIX fallbacks (Windows-default).
-  - `cli` — `vsh` entrypoint (`vsh run`, `vsh -c`, `vsh check`, `--no-runtime-types`, `--posix-fallbacks`).
+  - `builtins` — core builtins, `std/*` modules, optional `vaelshell.posix` fallbacks (Windows-default).
+  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh check`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`).
+
+---
+
+## 11. TODO / Planned Security & Features
+
+- [ ] **Code signing & signed-only execution policy:**
+  - Sign individual `.vsh` scripts and `module.vshm` module bundles (verifying `module.vshm` + all listed `files`).
+  - Enforce a signed-only execution policy (e.g. `AllSigned` / `--require-signed` / system policy config) that refuses to run or `import`/`source` any unsigned or tampered script/module.
+  - Trusted public-key / keyring management (`vsh trust ...` / `vsh sign ...`), backed by audited cryptography (do not rely on Blood's pre-alpha unaudited `std.crypto`).
