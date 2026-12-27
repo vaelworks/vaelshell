@@ -2,3 +2,5 @@
 /vsh
 *.o
 *.obj
+/dist/
+/vsh-*

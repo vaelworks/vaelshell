@@ -1,0 +1,13 @@
+/// `vaelshell.e2e`: standalone prebuilt E2E test binary for the packaged
+/// `vsh` executable. Takes the `vsh` path as its first argument (or the
+/// `VSH_BIN` env var, or a sibling `vsh`/`vsh.exe` next to itself) and
+/// spawns it — no Blood compiler is needed on the test runner.
+Package {
+    name: "vaelshell.e2e"
+    version: "0.1.0"
+    entry: "vaelshell.e2e.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+    ]
+}

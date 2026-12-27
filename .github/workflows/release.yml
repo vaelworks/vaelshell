@@ -1,0 +1,329 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+# Never cancel a release that may already be uploading artifacts.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify exact tag checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git describe --tags --exact-match HEAD)" = "$RELEASE_TAG"
+      - name: Ensure clang >= 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+      - name: Install pinned Blood v0.0.25
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Run Blood check and test gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood check
+          blood test
+
+  # Build all 8 release archives (+ prebuilt vsh-e2e) on ubuntu-24.04.
+  build:
+    name: build (${{ matrix.slug }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64-gnu
+            linker: zig
+            ext: ""
+          - slug: linux-arm64-gnu
+            linker: zig
+            ext: ""
+          - slug: linux-amd64-musl
+            linker: zig
+            ext: ""
+          - slug: linux-arm64-musl
+            linker: zig
+            ext: ""
+          - slug: darwin-amd64
+            linker: zig
+            ext: ""
+          - slug: darwin-arm64
+            linker: zig
+            ext: ""
+          - slug: windows-amd64
+            linker: xwin
+            ext: ".exe"
+          - slug: windows-arm64
+            linker: xwin
+            ext: ".exe"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      SLUG: ${{ matrix.slug }}
+      EXT: ${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install clang, llvm-link, lld, and zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils zip
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vaelshell-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.cache/vaelshell-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
+            fi
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+      - name: Cache xwin Windows SDK/CRT sysroot
+        if: matrix.linker == 'xwin'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vaelshell-xwin
+          key: xwin-${{ env.XWIN_VERSION }}-${{ env.XWIN_SHA256 }}-x86_64-aarch64-v1
+      - name: Install SHA-256 verified xwin and splat Windows sysroot
+        if: matrix.linker == 'xwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          XWIN_ROOT="$HOME/.cache/vaelshell-xwin"
+          if [ ! -d "$XWIN_ROOT/sysroot/crt/lib/x86_64" ] || [ ! -d "$XWIN_ROOT/sysroot/crt/lib/aarch64" ]; then
+            url="https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "$url" -o "$RUNNER_TEMP/xwin.tar.gz"
+            echo "${XWIN_SHA256}  $RUNNER_TEMP/xwin.tar.gz" | sha256sum --check --strict
+            mkdir -p "$RUNNER_TEMP/xwin-bin" "$XWIN_ROOT"
+            tar -xzf "$RUNNER_TEMP/xwin.tar.gz" -C "$RUNNER_TEMP/xwin-bin" --strip-components=1
+            "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
+          fi
+          echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
+      - name: Install pinned Blood v0.0.25
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+      - name: Build and package release archive + E2E binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x eng/build-target.sh
+          bundle="vsh-${RELEASE_TAG}-${SLUG}"
+          mkdir -p "dist/$bundle" "$RUNNER_TEMP/e2e"
+          ./eng/build-target.sh "$SLUG" vaelshell.cli.main "dist/$bundle/vsh${EXT}"
+          ./eng/build-target.sh "$SLUG" vaelshell.e2e.main "$RUNNER_TEMP/e2e/vsh-e2e${EXT}"
+          cp LICENSE.md README.md "dist/$bundle/"
+          if [ -z "$EXT" ]; then
+            chmod 0755 "dist/$bundle/vsh" "$RUNNER_TEMP/e2e/vsh-e2e"
+            tar -czf "dist/$bundle.tar.gz" -C dist "$bundle"
+            (cd dist && sha256sum "$bundle.tar.gz" > "$bundle.sha256")
+            tar -czf "$RUNNER_TEMP/e2e/e2e-${SLUG}.tar.gz" -C "$RUNNER_TEMP/e2e" vsh-e2e
+          else
+            (cd dist && zip -rq "$bundle.zip" "$bundle")
+            (cd dist && sha256sum "$bundle.zip" > "$bundle.sha256")
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vsh-${{ matrix.slug }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vsh-e2e-${{ matrix.slug }}
+          path: |
+            ${{ runner.temp }}/e2e/e2e-*.tar.gz
+            ${{ runner.temp }}/e2e/vsh-e2e.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  # Verify the exact packaged release binaries natively on each OS
+  # (zero compiler toolchains; musl runs inside an alpine:3.21 container).
+  e2e:
+    name: e2e (${{ matrix.slug }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64-gnu
+            runner: ubuntu-24.04
+          - slug: linux-amd64-musl
+            runner: ubuntu-24.04
+          - slug: darwin-arm64
+            runner: macos-15
+          - slug: windows-amd64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      SLUG: ${{ matrix.slug }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsh-${{ matrix.slug }}
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsh-e2e-${{ matrix.slug }}
+          path: ${{ runner.temp }}/e2e
+      - name: Verify checksum and run Unix release E2E
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="vsh-${RELEASE_TAG}-${SLUG}"
+          (cd "$RUNNER_TEMP/dist" && (sha256sum --check "$bundle.sha256" || shasum -a 256 -c "$bundle.sha256"))
+          tar -xzf "$RUNNER_TEMP/dist/$bundle.tar.gz" -C "$RUNNER_TEMP/dist"
+          tar -xzf "$RUNNER_TEMP/e2e/e2e-${SLUG}.tar.gz" -C "$RUNNER_TEMP/e2e"
+          bin="$RUNNER_TEMP/dist/$bundle/vsh"
+          e2e="$RUNNER_TEMP/e2e/vsh-e2e"
+          chmod +x "$bin" "$e2e"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - "$bin"
+            codesign --force --sign - "$e2e"
+          fi
+          case "$SLUG" in
+            *-musl)
+              file "$bin" | grep -qi "statically linked"
+              mkdir -p "$RUNNER_TEMP/alpine-bin"
+              cp "$bin" "$e2e" "$RUNNER_TEMP/alpine-bin/"
+              docker run --rm -v "$RUNNER_TEMP/alpine-bin:/bin-test:ro" alpine:3.21 /bin-test/vsh-e2e /bin-test/vsh
+              docker run --rm -v "$RUNNER_TEMP/alpine-bin:/bin-test:ro" alpine:3.21 /bin-test/vsh --version
+              ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/e2e-work"
+          VSH_E2E_WORK_DIR="$RUNNER_TEMP/e2e-work" "$e2e" "$bin"
+          "$bin" --version
+          "$bin" -c 'println "release-smoke"'
+      - name: Verify checksum and run Windows release E2E
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundle = "vsh-$env:RELEASE_TAG-$env:SLUG"
+          $zipPath = Join-Path "$env:RUNNER_TEMP\dist" "$bundle.zip"
+          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\dist" -Force
+          $bin = Join-Path "$env:RUNNER_TEMP\dist\$bundle" "vsh.exe"
+          $e2e = Join-Path "$env:RUNNER_TEMP\e2e" "vsh-e2e.exe"
+          & $e2e $bin
+          if ($LASTEXITCODE -ne 0) { throw "vsh-e2e.exe failed ($LASTEXITCODE)" }
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { throw "vsh.exe --version failed ($LASTEXITCODE)" }
+
+  publish:
+    needs: [gate, build, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vsh-*
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums and publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f e2e-*.tar.gz vsh-e2e.exe
+          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 8
+          cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          args=(--verify-tag --title "$RELEASE_TAG" --generate-notes)
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease --latest=false)
+          else
+            args+=(--latest)
+          fi
+          gh release create "$RELEASE_TAG" "${args[@]}" ./*.tar.gz ./*.zip SHA256SUMS.txt

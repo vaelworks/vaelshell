@@ -1,0 +1,379 @@
+namespace vaelshell.e2e
+
+/// Why an E2E check failed: a spawned `vsh` run mismatched expectations,
+/// or the `vsh` binary could not be spawned at all.
+pub enum E2eError {
+    Check { message: str },
+    Spawn { message: str },
+}
+
+pub fn E2eError.error_message(err: E2eError) -> str {
+    match err {
+        .Check { message } => message.clone(),
+        .Spawn { message } => message.clone(),
+    }
+}
+
+/// Captured result of one spawned `vsh` invocation.
+pub struct RunOut {
+    pub code: i32 = 0,
+    pub out: str = "",
+    pub err: str = "",
+}
+
+/// Runs a fast, thorough E2E suite against the packaged `vsh` binary:
+/// the path is the first argument, else `$$VSH_BIN`, else a sibling
+/// `vsh`/`vsh.exe` next to this binary. Prints PASS/FAIL per check and
+/// exits `0` iff every check passes.
+///
+///     vsh-e2e /path/to/vsh
+///     VSH_BIN=/path/to/vsh vsh-e2e
+///
+/// Runs natively on Linux GNU, Alpine musl, macOS, and Windows with no
+/// Blood compiler installed.
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let args = std.os.args()
+    let bin = absolutize(resolve_bin(args))
+    if bin.is_empty() {
+        std.sys.Stdio.eprintln("vsh-e2e: no vsh binary found — pass its path as the first argument, set VSH_BIN, or place vsh next to vsh-e2e")
+        return 1u8
+    }
+    write_out("vsh-e2e: testing ${bin}\n")
+
+    let passed: u64 = 0
+    let failed: u64 = 0
+
+    let r1: Result<(), E2eError> = try check_version_help(bin.clone())
+    if report("version_and_help", r1) { passed += 1 } else { failed += 1 }
+
+    let r2: Result<(), E2eError> = try check_arithmetic_interp(bin.clone())
+    if report("arithmetic_and_interpolation", r2) { passed += 1 } else { failed += 1 }
+
+    let r3: Result<(), E2eError> = try check_functions_closures(bin.clone())
+    if report("functions_and_closures", r3) { passed += 1 } else { failed += 1 }
+
+    let r4: Result<(), E2eError> = try check_defer_heredoc(bin.clone())
+    if report("defer_and_heredoc", r4) { passed += 1 } else { failed += 1 }
+
+    let r5: Result<(), E2eError> = try check_formats_binary(bin.clone())
+    if report("std_json_yaml_binary", r5) { passed += 1 } else { failed += 1 }
+
+    let r6: Result<(), E2eError> = try check_protect_roundtrip(bin.clone())
+    if report("protect_unprotect_roundtrip", r6) { passed += 1 } else { failed += 1 }
+
+    let r7: Result<(), E2eError> = try check_regex(bin.clone())
+    if report("std_regex", r7) { passed += 1 } else { failed += 1 }
+
+    let r8: Result<(), E2eError> = try check_fs_tempdir(bin.clone())
+    if report("std_fs_tempdir", r8) { passed += 1 } else { failed += 1 }
+
+    let r9: Result<(), E2eError> = try check_cli_json_surfaces(bin.clone())
+    if report("cli_json_surfaces", r9) { passed += 1 } else { failed += 1 }
+
+    let r10: Result<(), E2eError> = try check_sandbox(bin.clone())
+    if report("sandbox_no_exec_and_readonly_fs", r10) { passed += 1 } else { failed += 1 }
+
+    let r11: Result<(), E2eError> = try check_untrusted_vshrc(bin.clone())
+    if report("untrusted_vshrc_skipped", r11) { passed += 1 } else { failed += 1 }
+
+    write_out("vsh-e2e: passed=${passed} failed=${failed}\n")
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv fn report(name: str, res: Result<(), E2eError>) -> bool needs { std.sys.Stdio } {
+    match res {
+        .Ok(_) => {
+            write_out("  PASS ${name}\n")
+            true
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("  FAIL ${name}: ${err.error_message()}")
+            false
+        }
+    }
+}
+
+priv fn write_out(msg: str) needs { std.sys.Stdio } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())
+    if res is .Err(_) {
+        std.sys.Stdio.eprintln("vsh-e2e: stdout write error")
+    }
+}
+
+priv fn ensure(cond: bool, move msg: str) fails { E2eError } {
+    if !cond {
+        fail E2eError.Check { message: msg }
+    }
+}
+
+/// Resolves the `vsh` binary under test: first positional argument, else
+/// `$$VSH_BIN`, else a sibling `vsh`/`vsh.exe` of this executable.
+priv fn resolve_bin(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !args.is_empty() {
+        let first = args[0].clone()
+        if !first.is_empty() && !first.starts_with("-") {
+            return first
+        }
+    }
+    if std.sys.Env.var("VSH_BIN") is .Some(bin_env) {
+        if !bin_env.trim().is_empty() {
+            return bin_env
+        }
+    }
+    let self_path = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    if !self_path.is_empty() {
+        let dir = try { std.path.parent(self_path.clone())? } catch { _ => "" }
+        if !dir.is_empty() {
+            let plain = std.path.join(dir.clone(), "vsh")
+            let plain_exists = std.sys.Fs.exists(plain.clone()) catch { std.sys.IoError { .. } => false }
+            if plain_exists {
+                return plain
+            }
+            let exe = std.path.join(dir, "vsh.exe")
+            let exe_exists = std.sys.Fs.exists(exe.clone()) catch { std.sys.IoError { .. } => false }
+            if exe_exists {
+                return exe
+            }
+        }
+    }
+    let local_exists = std.sys.Fs.exists("./vsh") catch { std.sys.IoError { .. } => false }
+    if local_exists {
+        return "./vsh"
+    }
+    ""
+}
+
+/// Makes a slash-containing relative `vsh` path absolute (against
+/// `$PWD`) so subprocesses spawned in other working directories still
+/// find it. Bare names are left alone for `$PATH` lookup.
+priv fn absolutize(bin: str) -> str needs { std.sys.Env } {
+    if bin.is_empty() || bin.starts_with("/") || bin.starts_with("\\") {
+        return bin.clone()
+    }
+    if bin.len() >= 2u64 && bin[1u64..2u64] == ":" {
+        return bin.clone()
+    }
+    if !bin.contains("/") && !bin.contains("\\") {
+        return bin.clone()
+    }
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    std.path.normalize(std.path.join(cwd, bin))
+}
+
+/// Spawns `vsh` with `args`, capturing exit code and output. Non-zero
+/// exits are data (`RunOut.code`), not failures. `VSH_CLEAN=1` isolates
+/// the run from the developer's startup files unless the caller passes
+/// explicit env pairs (then the caller owns the environment).
+priv fn run_vsh(bin: str, args: Vec<str>) -> RunOut needs { std.sys.Process } fails { E2eError } {
+    run_vsh_env(bin, args, "", [("VSH_CLEAN", "1")])?
+}
+
+/// Like `run_vsh`, but in a specific working directory with explicit env
+/// pairs (used by the untrusted-`.vshrc` check, which must control
+/// `PWD`/`HOME` itself and must not set `VSH_CLEAN`).
+priv fn run_vsh_env(bin: str, args: Vec<str>, cwd: str, envs: Vec<(str, str)>) -> RunOut needs { std.sys.Process } fails { E2eError } {
+    let cmd = neotales.exec.Command.new(bin.clone()).args(args.clone())
+    if !cwd.is_empty() {
+        cmd = cmd.cwd(cwd.clone())
+    }
+    for pair in envs.clone() {
+        cmd = cmd.env(pair.0.clone(), pair.1.clone())
+    }
+    let res: Result<neotales.exec.Output, neotales.exec.ExecError> = try cmd.output()
+    match res {
+        .Ok(out) => RunOut { code: out.code, out: out.text(), err: out.error_text() },
+        .Err(err) => fail E2eError.Spawn { message: "cannot run '${bin}': ${err.describe()}" },
+    }
+}
+
+/// Runs `vsh -c <script>` and requires exit 0; returns captured stdout.
+priv fn run_c(bin: str, script: str) -> str needs { std.sys.Process } fails { E2eError } {
+    let out = run_vsh(bin, ["-c", script.clone()])?
+    ensure(out.code == 0, "vsh -c exited ${out.code}: ${out.err.trim()} (script: ${script})")?
+    out.out
+}
+
+priv fn make_work_dir(sub: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    // Always absolute: checks spawn `vsh` with other cwds, and `.vshrc`
+    // ancestor discovery + std/fs copies misbehave on relative bases.
+    if std.sys.Env.var("VSH_E2E_WORK_DIR") is .Some(pre) {
+        if !pre.trim().is_empty() {
+            let dir = absolutize(std.path.join(pre, sub))
+            let _ = try std.sys.Fs.make_dir_all(dir.clone())
+            return dir
+        }
+    }
+    let mut_base = std.sys.Env.var("RUNNER_TEMP")
+        ?? std.sys.Env.var("TMPDIR")
+        ?? std.sys.Env.var("TEMP")
+        ?? ""
+    let base = if mut_base.trim().is_empty() {
+        let tmp_exists = std.sys.Fs.exists("/tmp") catch { std.sys.IoError { .. } => false }
+        if tmp_exists { "/tmp" } else { "." }
+    } else {
+        mut_base
+    }
+    let dir = absolutize(std.path.join(base, sub))
+    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    dir
+}
+
+/// Escapes a filesystem path for embedding in a double-quoted vsh string.
+priv fn esc_path(p: str) -> str {
+    p.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn check_version_help(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let ver = run_vsh(bin.clone(), ["--version"])?
+    ensure(ver.code == 0, "--version exited ${ver.code}: ${ver.err.trim()}")?
+    ensure(ver.out.trim() == "vsh 0.1.0", "--version printed '${ver.out.trim()}', expected 'vsh 0.1.0'")?
+    let help = run_vsh(bin.clone(), ["--help"])?
+    ensure(help.code == 0, "--help exited ${help.code}")?
+    ensure(help.out.contains("VaelShell (vsh)"), "--help missing banner")?
+    ensure(help.out.contains("vsh complete"), "--help missing 'vsh complete' usage")?
+    ensure(help.out.contains("--readonly-fs"), "--help missing sandbox flags")?
+}
+
+priv fn check_arithmetic_interp(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let arith = run_c(bin.clone(), "println (1 + 2 * 3)")?
+    ensure(arith.trim() == "7", "1 + 2 * 3 printed '${arith.trim()}', expected '7'")?
+    let interp = run_c(bin.clone(), "let x = 20; println \"sum=$($$x + 22)\"")?
+    ensure(interp.trim() == "sum=42", "interpolation printed '${interp.trim()}', expected 'sum=42'")?
+    let name = run_c(bin.clone(), "let who = \"vsh\"; println \"hello $$who\"")?
+    ensure(name.trim() == "hello vsh", "string interpolation printed '${name.trim()}'")?
+}
+
+priv fn check_functions_closures(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let add = run_c(bin.clone(), "fn add(a, b) { $$a + $$b }; println (add(40, 2))")?
+    ensure(add.trim() == "42", "function add printed '${add.trim()}', expected '42'")?
+    let captured = run_c(bin.clone(), "let n = 10; let f = { |x| $$x + $$n }; println (f(5))")?
+    ensure(captured.trim() == "15", "closure capture printed '${captured.trim()}', expected '15'")?
+    let piped = run_c(bin.clone(), "let total = [1, 2, 3] | reduce 0 { |acc, x| $$acc + $$x }; println $$total")?
+    ensure(piped.trim() == "6", "reduce pipeline printed '${piped.trim()}', expected '6'")?
+}
+
+priv fn check_defer_heredoc(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let deferred = run_c(bin.clone(), "defer { println \"deferred\" }; println \"body\"")?
+    ensure(deferred.contains("body\ndeferred"), "defer did not run after body: '${deferred}'")?
+    let heredoc_script = "let s = <<EOF\nhello heredoc\nEOF\nprintln $$s"
+    let heredoc = run_c(bin.clone(), heredoc_script)?
+    ensure(heredoc.contains("hello heredoc"), "heredoc printed '${heredoc}'")?
+}
+
+priv fn check_formats_binary(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let json = run_c(bin.clone(), "import std/json; let v = parse-json(\"{\\\"name\\\": \\\"vsh\\\", \\\"n\\\": 7}\"); println $$v.name; println $$v.n")?
+    ensure(json.contains("vsh"), "std/json name printed '${json}'")?
+    ensure(json.contains("7"), "std/json n printed '${json}'")?
+    let yaml = run_c(bin.clone(), "import std/yaml; let v = parse-yaml(\"name: vsh\\ncount: 3\\n\"); println $$v.name; println $$v.count")?
+    ensure(yaml.contains("vsh"), "std/yaml name printed '${yaml}'")?
+    ensure(yaml.contains("3"), "std/yaml count printed '${yaml}'")?
+    let binary = run_c(bin.clone(), "import std/binary; println (encode-hex(to-bytes(\"hi\"))); println (from-bytes(decode-hex(\"6869\"))); println (encode-base64(to-bytes(\"hi\"))); println (sha256(\"abc\"))")?
+    ensure(binary.contains("6869"), "std/binary hex roundtrip printed '${binary}'")?
+    ensure(binary.contains("hi"), "std/binary decode printed '${binary}'")?
+    ensure(binary.contains("aGk="), "std/binary base64 printed '${binary}'")?
+    ensure(binary.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "std/binary sha256(abc) mismatch: '${binary}'")?
+}
+
+priv fn check_protect_roundtrip(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let ok = run_c(bin.clone(), "let e = protect(\"secret42\", --key \"e2e-key\"); println $$e; println (unprotect($$e, --key \"e2e-key\"))")?
+    ensure(ok.contains("vshp1:"), "protect envelope missing 'vshp1:' prefix: '${ok}'")?
+    ensure(ok.contains("secret42"), "protect/unprotect roundtrip printed '${ok}'")?
+    let wrong = run_vsh(bin.clone(), ["-c", "let e = protect(\"secret42\", --key \"right\"); println (unprotect($$e, --key \"wrong\"))"])?
+    ensure(wrong.code != 0, "unprotect with wrong key unexpectedly succeeded: '${wrong.out}'")?
+}
+
+priv fn check_regex(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let matched = run_c(bin.clone(), "import std/regex; println (regex-match(\"^a+$\", \"aaa\")); println (regex-find(\"[0-9]+\", \"id=42\")); println (regex-find-all(\"[0-9]+\", \"a1 b22 c333\")); println (regex-split(\"[,;]\", \"a,b;c\"))")?
+    ensure(matched.contains("true"), "regex-match printed '${matched}'")?
+    ensure(matched.contains("42"), "regex-find printed '${matched}'")?
+    ensure(matched.contains("22"), "regex-find-all printed '${matched}'")?
+    ensure(matched.contains("333"), "regex-find-all printed '${matched}'")?
+    ensure(matched.contains("a, b, c"), "regex-split printed '${matched}'")?
+}
+
+priv fn check_fs_tempdir(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-fs")
+    let src = std.path.join(base, "src")
+    let dst = std.path.join(base, "dst")
+    let script = "import std/fs\nprintln (mkdir-all(\"${esc_path(src.clone())}/sub\"))\nwrite-file \"${esc_path(std.path.join(src.clone(), "a.txt"))}\" \"alpha\"\nwrite-file \"${esc_path(std.path.join(std.path.join(src.clone(), "sub"), "b.log"))}\" \"beta\"\nprintln (glob(\"${esc_path(base.clone())}/src/**/*.txt\"))\nprintln (cp-all(\"${esc_path(src.clone())}\", \"${esc_path(dst.clone())}\"))\nprintln (stat-file(\"${esc_path(std.path.join(dst.clone(), "a.txt"))}\"))\nprintln (rm-all(\"${esc_path(dst.clone())}\"))\nprintln (stat-file(\"${esc_path(dst.clone())}\"))\nprintln \"fs-done\""
+    let out = run_c(bin.clone(), script)?
+    ensure(out.contains("fs-done"), "std/fs script did not finish: '${out}'")?
+    ensure(out.contains("a.txt"), "glob did not find a.txt: '${out}'")?
+    ensure(!out.contains("b.log"), "glob leaked b.log into *.txt results: '${out}'")?
+    ensure(out.contains("is_file: true"), "stat-file after cp-all: '${out}'")?
+    ensure(out.contains("size: 5"), "stat-file size after cp-all: '${out}'")?
+    let dst_exists = std.sys.Fs.exists(dst.clone()) catch { std.sys.IoError { .. } => false }
+    let dst_gone = !dst_exists
+    ensure(dst_gone, "rm-all left ${dst} behind")?
+}
+
+priv fn check_cli_json_surfaces(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let dir = make_work_dir("vsh-e2e-cli")
+    let prog = std.path.join(dir.clone(), "prog.vsh")
+    let prog_src = "fn greet(name: string) string { \"hi $$name\" }\n"
+    let _w1 = try std.sys.write_text(prog.clone(), prog_src)
+    let test_file = std.path.join(dir.clone(), "sample_test.vsh")
+    let test_src = "import std/assert\ntest \"alpha passes\" { assert-ok(true) }\n"
+    let _w2 = try std.sys.write_text(test_file.clone(), test_src)
+
+    let check = run_vsh(bin.clone(), ["check", "--json", prog.clone()])?
+    ensure(check.code == 0, "vsh check --json exited ${check.code}: ${check.err.trim()}")?
+    ensure(check.out.contains("\"ok\":true"), "vsh check --json printed '${check.out}'")?
+
+    let inspect = run_vsh(bin.clone(), ["inspect", "--json", prog.clone()])?
+    ensure(inspect.code == 0, "vsh inspect --json exited ${inspect.code}: ${inspect.err.trim()}")?
+    ensure(inspect.out.contains("\"name\":\"greet\""), "vsh inspect --json printed '${inspect.out}'")?
+
+    let test_out = run_vsh(bin.clone(), ["test", "--json", "--clean", test_file.clone()])?
+    ensure(test_out.code == 0, "vsh test --json exited ${test_out.code}: ${test_out.err.trim()} ${test_out.out.trim()}")?
+    ensure(test_out.out.contains("\"passed\":1"), "vsh test --json printed '${test_out.out}'")?
+    ensure(test_out.out.contains("\"failed\":0"), "vsh test --json printed '${test_out.out}'")?
+
+    let complete = run_vsh(bin.clone(), ["complete", "list-", "--clean"])?
+    ensure(complete.code == 0, "vsh complete exited ${complete.code}: ${complete.err.trim()}")?
+    ensure(complete.out.contains("list-functions"), "vsh complete printed '${complete.out}'")?
+    ensure(complete.out.contains("list-modules"), "vsh complete printed '${complete.out}'")?
+}
+
+priv fn check_sandbox(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let noexec = run_vsh(bin.clone(), ["--no-exec", "--error-format=json", "-c", "ls"])?
+    ensure(noexec.code != 0, "--no-exec unexpectedly ran external 'ls'")?
+    ensure(noexec.err.contains("\"kind\":\"runtime\""), "--no-exec stderr not JSON runtime error: '${noexec.err}'")?
+    ensure(noexec.err.contains("sandbox: external command execution is disabled"), "--no-exec stderr: '${noexec.err}'")?
+
+    let dir = make_work_dir("vsh-e2e-sandbox")
+    let target = std.path.join(dir.clone(), "ro.txt")
+    let ro = run_vsh(bin.clone(), ["--readonly-fs", "-c", "write-file \"${esc_path(target.clone())}\" \"x\""])?
+    ensure(ro.code != 0, "--readonly-fs unexpectedly allowed write-file")?
+    ensure(ro.err.contains("read-only"), "--readonly-fs stderr: '${ro.err}'")?
+    let target_exists = std.sys.Fs.exists(target.clone()) catch { std.sys.IoError { .. } => false }
+    let still_absent = !target_exists
+    ensure(still_absent, "--readonly-fs created ${target}")?
+}
+
+priv fn check_untrusted_vshrc(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-untrusted")
+    let proj = std.path.join(base.clone(), "proj")
+    let home = std.path.join(base.clone(), "home")
+    let state = std.path.join(base.clone(), "state")
+    let _m1 = try std.sys.Fs.make_dir_all(proj.clone())
+    let _m2 = try std.sys.Fs.make_dir_all(home.clone())
+    let _m3 = try std.sys.Fs.make_dir_all(state.clone())
+    let rc_path = std.path.join(proj.clone(), ".vshrc")
+    let _w = try std.sys.write_text(rc_path.clone(), "println \"VSHRC_LOADED_MARKER\"\n")
+    let out = run_vsh_env(bin.clone(), ["-c", "println \"main-ran\""], proj.clone(), [
+        ("PWD", proj.clone()),
+        ("HOME", home.clone()),
+        ("XDG_STATE_HOME", state.clone()),
+        ("XDG_CONFIG_HOME", std.path.join(home.clone(), ".config")),
+    ])?
+    ensure(out.code == 0, "untrusted .vshrc run exited ${out.code}: ${out.err.trim()}")?
+    ensure(out.out.contains("main-ran"), "main script did not run: '${out.out}'")?
+    ensure(!out.out.contains("VSHRC_LOADED_MARKER"), "untrusted .vshrc executed in -c mode: '${out.out}'")?
+    ensure(out.err.contains("skipping untrusted .vshrc"), "expected skip notice on stderr, got: '${out.err}'")?
+}
