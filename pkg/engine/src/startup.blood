@@ -26,39 +26,38 @@ priv fn startup_home_dir(env_vars: Map<str, str>) -> str {
 
 /// Resolves the VaelShell configuration directory.
 ///
-/// Priority: `$VSH_CONFIG_DIR` (if non-empty), then on Windows
-/// `%APPDATA%/vsh`, then `$XDG_CONFIG_HOME/vsh` (if set), then `~/.config/vsh`.
+/// Priority: `$VSH_CONFIG_DIR` (if non-empty), then `$XDG_CONFIG_HOME/vsh`
+/// (if set, on all platforms including Windows), then on Windows
+/// `%APPDATA%/vsh`, then `~/.config/vsh`.
 pub fn resolve_config_dir(env_vars: Map<str, str>) -> str {
     if startup_env_nonempty(env_vars.clone(), "VSH_CONFIG_DIR") is .Some(v) {
         return v
+    }
+    if startup_env_nonempty(env_vars.clone(), "XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "vsh")
     }
     let plat = neotales.os.env.Platform.host()
     if plat == .Windows {
         if startup_env_nonempty(env_vars.clone(), "APPDATA") is .Some(appdata) {
             return std.path.join(appdata, "vsh")
         }
-        return std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".config"), "vsh")
-    }
-    if startup_env_nonempty(env_vars.clone(), "XDG_CONFIG_HOME") is .Some(xdg) {
-        return std.path.join(xdg, "vsh")
     }
     std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".config"), "vsh")
 }
 
 /// Resolves the VaelShell state directory (history lives here by default).
 ///
-/// Priority: on Windows `%LOCALAPPDATA%/vsh`, then `$XDG_STATE_HOME/vsh`
-/// (if set), then `~/.local/state/vsh`.
+/// Priority: `$XDG_STATE_HOME/vsh` (if set, on all platforms including
+/// Windows), then on Windows `%LOCALAPPDATA%/vsh`, then `~/.local/state/vsh`.
 pub fn resolve_state_dir(env_vars: Map<str, str>) -> str {
+    if startup_env_nonempty(env_vars.clone(), "XDG_STATE_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "vsh")
+    }
     let plat = neotales.os.env.Platform.host()
     if plat == .Windows {
         if startup_env_nonempty(env_vars.clone(), "LOCALAPPDATA") is .Some(localappdata) {
             return std.path.join(localappdata, "vsh")
         }
-        return std.path.join(std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".local"), "state"), "vsh")
-    }
-    if startup_env_nonempty(env_vars.clone(), "XDG_STATE_HOME") is .Some(xdg) {
-        return std.path.join(xdg, "vsh")
     }
     std.path.join(std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".local"), "state"), "vsh")
 }

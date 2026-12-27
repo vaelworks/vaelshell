@@ -504,8 +504,8 @@ import std/json@^0.1.0                    // validates current vsh engine SemVer
 
 | Directory | Resolution order |
 | --- | --- |
-| Config dir (`$host.CONFIG_DIR`) | `$VSH_CONFIG_DIR` if non-empty → on Windows `%APPDATA%/vsh` → `$XDG_CONFIG_HOME/vsh` if set → `~/.config/vsh` |
-| State dir (`$host.STATE_DIR`) | on Windows `%LOCALAPPDATA%/vsh` → `$XDG_STATE_HOME/vsh` if set → `~/.local/state/vsh` |
+| Config dir (`$host.CONFIG_DIR`) | `$VSH_CONFIG_DIR` if non-empty → `$XDG_CONFIG_HOME/vsh` if set (on all platforms, including Windows) → on Windows `%APPDATA%/vsh` → `~/.config/vsh` |
+| State dir (`$host.STATE_DIR`) | `$XDG_STATE_HOME/vsh` if set (on all platforms, including Windows) → on Windows `%LOCALAPPDATA%/vsh` → `~/.local/state/vsh` |
 | History file (`$host.HISTORY_FILE`) | `$VSH_HISTORY_FILE` if non-empty → `<state_dir>/history` |
 | System config dir | on Windows `%ProgramData%/vsh` → `/etc/vsh` |
 

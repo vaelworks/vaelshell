@@ -57,7 +57,7 @@ blood build vaelshell.cli.main -o ./vsh
 
 `vsh` follows the classic login-shell bootstrap scheme (full details in [docs/spec.md §10](docs/spec.md)):
 
-- **Config/state dirs:** `$host.CONFIG_DIR` (`$VSH_CONFIG_DIR` → Windows `%APPDATA%/vsh` → `$XDG_CONFIG_HOME/vsh` → `~/.config/vsh`), `$host.STATE_DIR` (Windows `%LOCALAPPDATA%/vsh` → `$XDG_STATE_HOME/vsh` → `~/.local/state/vsh`), and `$host.HISTORY_FILE` (`$VSH_HISTORY_FILE` → `<state>/history`).
+- **Config/state dirs:** `$host.CONFIG_DIR` (`$VSH_CONFIG_DIR` → `$XDG_CONFIG_HOME/vsh` → Windows `%APPDATA%/vsh` → `~/.config/vsh`), `$host.STATE_DIR` (`$XDG_STATE_HOME/vsh` → Windows `%LOCALAPPDATA%/vsh` → `~/.local/state/vsh`), and `$host.HISTORY_FILE` (`$VSH_HISTORY_FILE` → `<state>/history`). `$XDG_CONFIG_HOME`/`$XDG_STATE_HOME` take precedence on all platforms, including Windows when set.
 - **Login profile** (`--login`/`-l`): system `/etc/vsh/profile.vsh|profile`, then `<config>/profile.vsh`, `<config>/profile`, `~/.profile.vsh`. Logout files (`logout.vsh`, `logout`, `~/.logout.vsh`) run on clean login exit.
 - **Interactive rc:** system `/etc/vsh/vshrc.vsh|vshrc.sh|vshrc`, then `<config>/vshrc.vsh`, `<config>/vshrc.sh`, `~/.vshrc` — or `--rc <file>` for a custom file.
 - **Flags:** `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, and `--clean` (both) skip loading. Scripts (`vsh <file>`, `vsh -c`) stay clean unless `--login` or `--rc` is passed explicitly.
