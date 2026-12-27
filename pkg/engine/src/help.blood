@@ -83,7 +83,7 @@ pub fn all_std_modules() -> Vec<str> {
     [
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
-        "workers", "progress", "help", "util", "assert", "keychain",
+        "workers", "progress", "help", "util", "assert", "keychain", "binary",
     ]
 }
 
@@ -159,6 +159,12 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "keychain" {
         return ["keychain-get", "keychain-set", "keychain-delete", "keychain-exists"]
     }
+    if mod_name == "binary" {
+        return [
+            "encode-base64", "decode-base64", "encode-hex", "decode-hex",
+            "sha256", "to-bytes", "from-bytes", "slice-bytes", "concat-bytes",
+        ]
+    }
     if mod_name == "workers" {
         return ["add-work", "start-work", "wait-work", "cancel-work", "remove-work", "get-work-info", "queue-work"]
     }
@@ -184,7 +190,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "append", "prepend", "slice", "format-table",
         "add-cd-hook", "rm-cd-hook",
         "readline", "history", "prompt-string", "prompt-choice", "prompt-secret",
-        "unprotect", "ok", "fail", "exit",
+        "protect", "unprotect", "ok", "fail", "exit",
         "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
         "register-completer", "unregister-completer", "complete-line",
@@ -585,7 +591,7 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("")
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
-    lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain")
+    lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
     lines.push("OS Modules (top-level imports):")
     lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
@@ -677,5 +683,16 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "keychain-set" { return .Some("keychain-set <service> <account> <secret> [--label <label>] — Store a secret in the platform keychain (std/keychain).") }
     if name == "keychain-delete" { return .Some("keychain-delete <service> <account> — Delete a platform keychain secret; true if removed (std/keychain).") }
     if name == "keychain-exists" { return .Some("keychain-exists <service> <account> — Return whether a platform keychain secret exists (std/keychain).") }
+    if name == "protect" { return .Some("protect <value> [--key <k>] [--iterations <n>] [--chunk-size <n>] [--kdf <pbkdf2|hkdf>] — Encrypt a string/binary/secret into a self-contained VSHP envelope (AES-256-GCM; \"vshp1:<base64>\" for strings, binary for binary/secret-bytes). Without --key, uses the per-user master key from the OS keychain or <state_dir>/protect.key.") }
+    if name == "unprotect" { return .Some("unprotect <value> [--key <k>] — Decrypt a VSHP envelope from protect (string \"vshp1:...\" or binary) and authenticate it; unmask a secret value to string/binary. Fails cleanly on tampering or a wrong key.") }
+    if name == "encode-base64" { return .Some("encode-base64 <string|binary> — Encode bytes as standard base64 text (std/binary).") }
+    if name == "decode-base64" { return .Some("decode-base64 <string> — Decode base64 text to binary; fails cleanly on invalid input (std/binary).") }
+    if name == "encode-hex" { return .Some("encode-hex <string|binary> — Encode bytes as lowercase hex (std/binary).") }
+    if name == "decode-hex" { return .Some("decode-hex <string> — Decode hex text to binary; fails cleanly on invalid input (std/binary).") }
+    if name == "sha256" { return .Some("sha256 <string|binary> — SHA-256 digest of the value's bytes as lowercase hex (std/binary).") }
+    if name == "to-bytes" { return .Some("to-bytes <string> — UTF-8 bytes of a string as binary (std/binary).") }
+    if name == "from-bytes" { return .Some("from-bytes <binary> — Interpret binary bytes as a UTF-8 string (lossy) (std/binary).") }
+    if name == "slice-bytes" { return .Some("slice-bytes <binary> <offset> [length] — Subrange of a binary value (std/binary).") }
+    if name == "concat-bytes" { return .Some("concat-bytes <binary...> — Concatenate two or more binary values (std/binary).") }
     .None
 }

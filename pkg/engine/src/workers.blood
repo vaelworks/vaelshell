@@ -137,7 +137,7 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
 }
 
 /// Executes the worker job at `idx` in an isolated child `Evaluator`, capturing result, stdout, stderr, exit_code, and error.
-priv fn Evaluator.execute_worker_at(mut ev: Evaluator, idx: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } {
+priv fn Evaluator.execute_worker_at(mut ev: Evaluator, idx: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
     let job = ev.workers[idx].clone()
     job.state = "running"
     ev.workers[idx] = job.clone()
@@ -284,7 +284,7 @@ priv fn Evaluator.worker_add_job(
     name_opt: Option<str>,
     arg_opt: Option<Value>,
     start_now: bool,
-) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } {
+) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
     let id = ev.next_worker_id
     ev.next_worker_id += 1i64
 
@@ -336,7 +336,7 @@ pub fn Evaluator.eval_workers_builtin(
     start_flag: bool,
     all_flag: bool,
     concurrency_opt: Option<i64>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     ev.require_std_mod("workers", name)?
 
     if name == "add-work" {

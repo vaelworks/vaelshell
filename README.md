@@ -46,6 +46,16 @@ keychain-set "git.example.com" "ted" "my-token" --label "work token"
 let stored = keychain-get "git.example.com" "ted"   // secret, prints *******
 ```
 
+`protect` / `unprotect` encrypt values into self-contained AES-256-GCM envelopes (60-byte authenticated `VSHP` header; chunked AEAD for large payloads), keyed by `--key` (PBKDF2/HKDF-SHA256) or an automatic per-user master key from the OS keychain / `<state_dir>/protect.key` fallback (0600). `std/binary` adds base64/hex/SHA-256/byte utilities. See `docs/spec.md` §8.2 for the envelope format:
+
+```vsh
+import std/binary
+let enc = protect("my-token", --key "correct horse", --iterations 1000)  // "vshp1:<base64>"
+let tok = unprotect($enc, --key "correct horse")                            // "my-token"
+let blob = protect(to-bytes("raw"), --key "k", --chunk-size 64)              // binary envelope
+let raw = unprotect($blob, --key "k")                                         // binary "raw"
+```
+
 ## Workspace layout
 
 - **`pkg/posix` (`vaelshell.posix`)**: Standalone, `std`-only portable POSIX utilities (`echo`, `cat`, `mkdir`, `touch`, `rm`, `cp`, `mv`, `ls`, `stat`, `head`, `tail`, `wc`, `grep`, `basename`, `dirname`, `which`, `tee`, `env`, `sort`, `join`, `tr`, `rmdir`, `ln`, `printf`, `nohup`, `sleep`). Reusable independently by any Blood app (e.g. `vaeljs`).
@@ -107,7 +117,7 @@ printf 'fn f() {\n  1\n}\nf\n' | ./vsh --clean   # multi-line input works piped 
 
 ## Milestones & TODO
 
-- **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), first-class `block` closures + built-in test runner (`test`, `run-tests`, `vsh test`) and `std/assert`, interpreter, global predicates (including `is-elevated` and `is-not-empty`), scope-aware introspection (`list-functions`, `get-function`, `list-modules`, `get-module`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver` including `semver-satisfies` range matching, `ansi` including color capability detection, `progress` with live `\r` status lines / progress bars / spinners, `workers` with PowerShell-style background jobs and bounded `queue-work`, `help` with `@help` / `@example` attributes and `help` / `help-info`, `log`, `datetime`, `paths`, `winreg`, `assert`, plus the uniform `keychain` facade), top-level OS modules (`win/registry` alias of `std/winreg`, `win/acl`, `win/scheduler`, `win/accounts`, `win/creds`, `linux/systemd`, `linux/mounts` reading `/proc/mounts` directly, `linux/libsecret` via a Blood C FFI shim that `dlopen`s libsecret at runtime — zero subprocess, zero hard link dependency, `darwin/launchd`, `darwin/plists`, `darwin/keychain`), `std/*` engine version validation (`import std/<mod>@<range>`), `pkg/posix`, `module.vshm` typed `dep`/`deps` dependencies with SemVer range resolution + `vsh pkg` (`add`, `install`, `list`, `update`, `remove`, `sync`).
+- **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), first-class `block` closures + built-in test runner (`test`, `run-tests`, `vsh test`) and `std/assert`, interpreter, global predicates (including `is-elevated` and `is-not-empty`), scope-aware introspection (`list-functions`, `get-function`, `list-modules`, `get-module`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver` including `semver-satisfies` range matching, `ansi` including color capability detection, `progress` with live `\r` status lines / progress bars / spinners, `workers` with PowerShell-style background jobs and bounded `queue-work`, `help` with `@help` / `@example` attributes and `help` / `help-info`, `log`, `datetime`, `paths`, `winreg`, `assert`, plus the uniform `keychain` facade, `binary` (base64/hex/SHA-256/byte operations), and global `protect`/`unprotect` AES-256-GCM VSHP envelopes), top-level OS modules (`win/registry` alias of `std/winreg`, `win/acl`, `win/scheduler`, `win/accounts`, `win/creds`, `linux/systemd`, `linux/mounts` reading `/proc/mounts` directly, `linux/libsecret` via a Blood C FFI shim that `dlopen`s libsecret at runtime — zero subprocess, zero hard link dependency, `darwin/launchd`, `darwin/plists`, `darwin/keychain`), `std/*` engine version validation (`import std/<mod>@<range>`), `pkg/posix`, `module.vshm` typed `dep`/`deps` dependencies with SemVer range resolution + `vsh pkg` (`add`, `install`, `list`, `update`, `remove`, `sync`).
 - **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`) with profile/vshrc/logout startup bootstrap, multi-line buffering, persistent history, raw-mode Tab completion (`@tab`/`register-completer`/`complete-line`/`vsh complete`) and arrow-key history navigation; job control still TODO.
 - **Milestone 3 (TODO):**
   - **Code signing & signed-only execution policy:** sign `.vsh` scripts and `module.vshm` modules, and support an execution policy that only allows signed scripts/modules to run or be imported.

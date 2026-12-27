@@ -122,7 +122,7 @@ pub struct Evaluator {
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
-pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let stmts = parse_program(src)?
     check_program(stmts)?
     eval_stmts_root(stmts, opts)?
@@ -158,6 +158,7 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "help"
         || mod_name == "assert"
         || mod_name == "keychain"
+        || mod_name == "binary"
 }
 
 priv fn build_host_record(host_name: str, prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
@@ -293,7 +294,7 @@ pub fn Evaluator.prompt(ev: Evaluator) -> str {
 }
 
 /// Evaluates one chunk of source inside a persistent `Evaluator` session (preserving variables, functions, cwd, env, and history).
-pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     ev.stdout_buf.clear()
     ev.stderr_buf.clear()
     let stmts = parse_program(src)?
@@ -313,13 +314,13 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
     }
 }
 
-pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let ev = Evaluator.new(opts)
     ev.run_startup_files()
     eval_stmts_with_evaluator(stmts, mut ev)?
 }
 
-fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let final_val = Value.Void
     let exit_code = 0i32
     let exec_res: Option<VshError> = try {
@@ -504,7 +505,7 @@ priv fn Evaluator.clear_var_in_place(mut ev: Evaluator, name: str) -> Value fail
     ev.lookup_var(name)
 }
 
-fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if new_scope {
         ev.push_scope()
     }
@@ -537,7 +538,7 @@ fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bo
     .Normal(last_val)
 }
 
-priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
             if init is .Some(expr) {
@@ -1024,7 +1025,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
     }
 }
 
-fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     match expr {
         .StrLit(s) => Value.Str(s.clone()),
         .InterpStr(raw) => Value.Str(ev.interpolate_str(raw)?),
@@ -1400,7 +1401,7 @@ priv fn cmp_str(op: str, a: str, b: str) -> bool {
     a >= b
 }
 
-priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let out = std.bytes.Bytes.new()
     let len = raw.len()
     let i = 0u64
@@ -1506,7 +1507,7 @@ priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { st
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
     ev.capture_depth += 1u64
     let stmts = parse_program(inner)?
@@ -1537,7 +1538,7 @@ priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs {
     text[0u64..end].clone()
 }
 
-priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     // Parse NAME [op word] where op is one of :-, -, :=, =, :+, +, :?, ?
     let len = inner.len()
     let i = 0u64
@@ -1737,7 +1738,7 @@ priv fn Evaluator.resolve_interp_path(ev: Evaluator, path: str) -> Value {
 
 // --- Format & method builtins ---
 
-priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if args.is_empty() {
         fail .RuntimeError { code: 1i64, message: "${ns}.${method} expects 1 argument", trace: [] }
     }
@@ -1760,7 +1761,7 @@ priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args
     fail .RuntimeError { code: 1i64, message: "unknown method '${ns}.${method}'", trace: [] }
 }
 
-priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if method == "len" || method == "length" {
         return Value.Long(value_length(recv))
     }
@@ -1828,7 +1829,340 @@ priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, 
 
 // --- Builtin & User Function Calls (Expression Style) ---
 
-fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+/// Extracts the raw bytes of a value for `std/binary` operations:
+/// strings as UTF-8, binary and secret bytes as-is, everything else
+/// via its text rendering.
+priv fn value_to_bytes(v: Value) -> Vec<u8> {
+    match v {
+        .Str(s) => std.bytes.of_str(s),
+        .Binary(b) => b.clone(),
+        .Secret { bytes, .. } => bytes.clone(),
+        .Long(n) => std.bytes.of_str("${n}"),
+        .Bool(b) => std.bytes.of_str(if b { "true" } else { "false" }),
+        other => std.bytes.of_str(Value.to_text(other)),
+    }
+}
+
+/// Best-effort integer extraction from a value (numbers as-is, strings
+/// parsed, anything else 0); used for offsets and option values.
+priv fn value_to_i64(v: Value) -> i64 {
+    match v {
+        .Long(n) => n,
+        .Str(s) => std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
+        other => std.num.parse_i64(Value.to_text(other).trim()) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
+    }
+}
+
+/// Evaluates a `std/binary` function over already-evaluated positional
+/// values `vals` plus an optional piped input (which counts as the
+/// first argument). Fails cleanly on invalid base64/hex input.
+priv fn binary_builtin_value(name: str, vals: Vec<Value>, piped: Option<Value>) -> Value fails { VshError } {
+    if name == "concat-bytes" {
+        let out: Vec<u8> = []
+        if piped is .Some(pv) {
+            for b in value_to_bytes(pv.clone()) {
+                out.push(b)
+            }
+        }
+        for v in vals.clone() {
+            for b in value_to_bytes(v.clone()) {
+                out.push(b)
+            }
+        }
+        if piped.is_none() && vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "concat-bytes requires at least one value", trace: [] }
+        }
+        return Value.Binary(out)
+    }
+    let arg0 = match piped.clone() {
+        .Some(pv) => pv.clone(),
+        .None => {
+            if vals.is_empty() {
+                fail .RuntimeError { code: 1i64, message: "${name} requires a value", trace: [] }
+            }
+            vals[0u64].clone()
+        },
+    }
+    if name == "encode-base64" {
+        return Value.Str(base64_encode(value_to_bytes(arg0.clone())))
+    }
+    if name == "decode-base64" {
+        let txt = Value.to_text(arg0.clone())
+        let decoded = match base64_decode(txt.clone()) {
+            .Some(d) => d,
+            .None => fail .RuntimeError { code: 1i64, message: "decode-base64: invalid base64 input", trace: [] },
+        }
+        return Value.Binary(decoded)
+    }
+    if name == "encode-hex" {
+        return Value.Str(hex_encode(value_to_bytes(arg0.clone())))
+    }
+    if name == "decode-hex" {
+        let txt = Value.to_text(arg0.clone())
+        let decoded = match hex_decode(txt.clone()) {
+            .Some(d) => d,
+            .None => fail .RuntimeError { code: 1i64, message: "decode-hex: invalid hex input", trace: [] },
+        }
+        return Value.Binary(decoded)
+    }
+    if name == "sha256" {
+        return Value.Str(sha256_hex(value_to_bytes(arg0.clone())))
+    }
+    if name == "to-bytes" {
+        return Value.Binary(value_to_bytes(arg0.clone()))
+    }
+    if name == "from-bytes" {
+        return Value.Str(std.text.from_utf8_lossy(value_to_bytes(arg0.clone())))
+    }
+    if name == "slice-bytes" {
+        let bytes = value_to_bytes(arg0.clone())
+        let off_idx: u64 = if piped.is_some() { 0u64 } else { 1u64 }
+        let raw_off: i64 = if vals.len() > off_idx { value_to_i64(vals[off_idx].clone()) } else { 0i64 }
+        let offset: u64 = if raw_off < 0i64 {
+            0u64
+        } else if raw_off.to_u64() > bytes.len() {
+            bytes.len()
+        } else {
+            raw_off.to_u64()
+        }
+        let avail = bytes.len() - offset
+        let raw_len: i64 = if vals.len() > off_idx + 1u64 { value_to_i64(vals[off_idx + 1u64].clone()) } else { -1i64 }
+        let take: u64 = if raw_len < 0i64 {
+            avail
+        } else if raw_len.to_u64() > avail {
+            avail
+        } else {
+            raw_len.to_u64()
+        }
+        return Value.Binary(bytes_range(bytes, offset, take))
+    }
+    fail .RuntimeError { code: 1i64, message: "${name}: unknown binary builtin (import std/binary)", trace: [] }
+}
+
+/// Derives key material from a user-supplied `--key` value: secret and
+/// binary values contribute their raw bytes; strings are base64-decoded
+/// when they are valid base64, otherwise their UTF-8 bytes are used.
+priv fn protect_key_material(v: Value) -> Vec<u8> {
+    match v {
+        .Secret { bytes, .. } => bytes.clone(),
+        .Binary(b) => b.clone(),
+        .Str(s) => match base64_decode(s.clone()) {
+            .Some(d) => d,
+            .None => std.bytes.of_str(s),
+        },
+        .Long(n) => std.bytes.of_str("${n}"),
+        other => std.bytes.of_str(Value.to_text(other)),
+    }
+}
+
+/// Decodes a stored master-key value (from the OS keychain) into key
+/// material; base64 text is decoded first. `.None` when empty/absent.
+priv fn protect_master_from_value(v: Value) -> Option<Vec<u8>> {
+    let raw = match v {
+        .Secret { bytes, .. } => {
+            let txt = std.text.from_utf8_lossy(bytes.clone()).trim()
+            match base64_decode(txt.clone()) {
+                .Some(d) => d,
+                .None => bytes.clone(),
+            }
+        },
+        .Binary(b) => b.clone(),
+        .Str(s) => match base64_decode(s.trim()) {
+            .Some(d) => d,
+            .None => std.bytes.of_str(s),
+        },
+        _ => [],
+    }
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+/// Resolves the automatic per-user protect master key: the OS keychain
+/// entry (`vaelshell.protect` / `master-key`) when available — minting
+/// and storing a fresh 32-byte key there on first use — otherwise the
+/// `<state_dir>/protect.key` fallback file (base64 text, chmod 0600
+/// best-effort on Unix, minted on first use).
+priv fn Evaluator.protect_master_key(ev: Evaluator) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Random, VshLibsecret } fails { VshError } {
+    // Headless/container opt-out: `$VSH_PROTECT_KEYFILE_ONLY` skips the OS
+    // keychain entirely and uses only the 0600 keyfile fallback below.
+    let skip_keychain = match ev.env_vars.lookup("VSH_PROTECT_KEYFILE_ONLY") {
+        .Some(v) => !v.is_empty() && v != "0",
+        .None => false,
+    }
+    let kc_opt: Option<Value> = if skip_keychain {
+        .None
+    } else {
+        try {
+            Option.Some(keychain_get_value("vaelshell.protect".clone(), "keychain-get".clone(), "vaelshell.protect".clone(), "master-key".clone())?)
+        } catch {
+            _ => Option.None,
+        }
+    }
+    if kc_opt is .Some(kcv) {
+        match protect_master_from_value(kcv.clone()) {
+            .Some(k) => return k,
+            .None => {
+                let fresh = random_bytes(32u64)?
+                let secret_bytes = std.bytes.of_str(base64_encode(fresh.clone()))
+                let stored = try {
+                    keychain_set_value("vaelshell.protect".clone(), "keychain-set".clone(), "vaelshell.protect".clone(), "master-key".clone(), "".clone(), secret_bytes)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if stored {
+                    return fresh
+                }
+            },
+        }
+    }
+    let key_path = std.path.join(ev.state_dir.clone(), "protect.key")
+    let path_exists = try { std.sys.Fs.exists(key_path.clone())? } catch { _ => false }
+    let existing: Option<str> = if path_exists {
+        try { Option.Some(std.sys.Fs.read_text(key_path.clone())?) } catch { _ => Option.None }
+    } else {
+        .None
+    }
+    if existing is .Some(txt) {
+        let trimmed = txt.trim()
+        match base64_decode(trimmed.clone()) {
+            .Some(d) => {
+                if !d.is_empty() {
+                    return d
+                }
+            },
+            .None => (),
+        }
+        if !trimmed.is_empty() {
+            return std.bytes.of_str(trimmed)
+        }
+    }
+    if !ev.state_dir.is_empty() {
+        let _made = try { std.sys.Fs.make_dir_all(ev.state_dir.clone())?; true } catch { _ => false }
+    }
+    let fresh = random_bytes(32u64)?
+    let _written = try { std.sys.write_text(key_path.clone(), base64_encode(fresh.clone()))?; true } catch { _ => false }
+    if os_is_linux() || os_is_macos() {
+        let _chmodded = try {
+            run_os_cmd("protect".clone(), "chmod".clone(), ["chmod".clone(), "600".clone(), key_path.clone()])?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    fresh
+}
+
+/// Decrypts a VSHP blob into a string (payload type 1) or binary
+/// (payload type 2) value, resolving key material from `--key` when
+/// given and from the automatic master key otherwise.
+priv fn Evaluator.protect_decrypt_to_value(ev: Evaluator, blob: Vec<u8>, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, VshLibsecret } fails { VshError } {
+    let material = match key_opt.clone() {
+        .Some(kv) => protect_key_material(kv),
+        .None => ev.protect_master_key()?,
+    }
+    let result = vshp_decrypt(blob, material)?
+    if result.0 == 1u8 {
+        Value.Str(std.text.from_utf8_lossy(result.1))
+    } else {
+        Value.Binary(result.1)
+    }
+}
+
+/// Implements the `protect` builtin (see `docs/spec.md` for the VSHP
+/// envelope format and key-resolution rules).
+priv fn Evaluator.do_protect(ev: Evaluator, target: Value, key_opt: Option<Value>, iterations_opt: Option<i64>, chunk_opt: Option<i64>, kdf_opt: Option<str>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, VshLibsecret } fails { VshError } {
+    let plaintext: Vec<u8> = []
+    let payload_type = 1u8
+    let as_binary = false
+    match target.clone() {
+        .Str(s) => {
+            plaintext = std.bytes.of_str(s)
+        },
+        .Binary(b) => {
+            plaintext = b.clone()
+            payload_type = 2u8
+            as_binary = true
+        },
+        .Secret { bytes, is_string } => {
+            plaintext = bytes.clone()
+            payload_type = if is_string { 1u8 } else { 2u8 }
+            as_binary = !is_string
+        },
+        other => {
+            plaintext = std.bytes.of_str(Value.to_text(other))
+        },
+    }
+    let kdf_id = if key_opt.is_some() { 1u8 } else { 2u8 }
+    if kdf_opt is .Some(ks) {
+        if ks == "pbkdf2" {
+            kdf_id = 1u8
+        } else if ks == "hkdf" {
+            kdf_id = 2u8
+        } else {
+            fail .RuntimeError { code: 1i64, message: "protect: --kdf must be \"pbkdf2\" or \"hkdf\"", trace: [] }
+        }
+    }
+    let material = match key_opt.clone() {
+        .Some(kv) => protect_key_material(kv),
+        .None => ev.protect_master_key()?,
+    }
+    let iterations: u32 = match iterations_opt {
+        .Some(n) => if n > 0i64 { n.to_u32() } else { 0u32 },
+        .None => 0u32,
+    }
+    let chunk_size: u32 = match chunk_opt {
+        .Some(n) => if n > 0i64 { n.to_u32() } else { 0u32 },
+        .None => 0u32,
+    }
+    let blob = vshp_encrypt(plaintext.clone(), payload_type, material.clone(), kdf_id, iterations, chunk_size)?
+    if as_binary {
+        Value.Binary(blob)
+    } else {
+        Value.Str("vshp1:${base64_encode(blob)}")
+    }
+}
+
+/// Implements the `unprotect` builtin: secret values unmask to
+/// string/binary (backwards compatible), VSHP envelopes (binary,
+/// `"vshp1:..."` strings, or raw base64 of a VSHP blob) decrypt and
+/// authenticate, and any other value passes through unchanged.
+priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, VshLibsecret } fails { VshError } {
+    match target.clone() {
+        .Secret { bytes, is_string } => {
+            if is_string {
+                Value.Str(std.text.from_utf8_lossy(bytes))
+            } else {
+                Value.Binary(bytes)
+            }
+        },
+        .Binary(blob) => ev.protect_decrypt_to_value(blob.clone(), key_opt.clone())?,
+        .Str(s) => {
+            if s.starts_with("vshp1:") {
+                let encoded = s[6u64..s.len()].clone()
+                let blob = match base64_decode(encoded) {
+                    .Some(b) => b,
+                    .None => fail .RuntimeError { code: 1i64, message: "unprotect: invalid base64 in protected value", trace: [] },
+                }
+                ev.protect_decrypt_to_value(blob, key_opt.clone())?
+            } else {
+                match base64_decode(s.clone()) {
+                    .Some(b) => {
+                        let is_vshp = b.len() >= 60u64 && b[0u64] == 0x56u8 && b[1u64] == 0x53u8 && b[2u64] == 0x48u8 && b[3u64] == 0x50u8
+                        if is_vshp {
+                            ev.protect_decrypt_to_value(b.clone(), key_opt.clone())?
+                        } else {
+                            Value.Str(s.clone())
+                        }
+                    },
+                    .None => Value.Str(s.clone()),
+                }
+            }
+        },
+        other => other,
+    }
+}
+
+fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if name == "builtin" {
         fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
     }
@@ -2777,21 +3111,52 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             other => Value.Secret { bytes: std.bytes.of_str(Value.to_text(other)), is_string: true },
         }
     }
-    if name == "unprotect" {
-        let v = if !args.is_empty() {
-            match args[0].clone() {
-                .Positional(e) => ev.eval_expr(e, .None)?,
-                .Named { value, .. } => ev.eval_expr(value, .None)?,
+    if name == "encode-base64" || name == "decode-base64" || name == "encode-hex" || name == "decode-hex" || name == "sha256" || name == "to-bytes" || name == "from-bytes" || name == "slice-bytes" || name == "concat-bytes" {
+        ev.require_std_mod("binary", name)?
+        let pos_vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => pos_vals.push(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => pos_vals.push(ev.eval_expr(value, .None)?),
             }
-        } else if piped_in is .Some(pv) {
-            pv.clone()
-        } else { Value.Undefined }
-        return match v {
-            .Secret { bytes, is_string } => {
-                if is_string { Value.Str(std.text.from_utf8_lossy(bytes)) } else { Value.Binary(bytes) }
-            },
-            other => other,
         }
+        return binary_builtin_value(name.clone(), pos_vals, piped_in.clone())?
+    }
+    if name == "protect" || name == "unprotect" {
+        let target_opt: Option<Value> = piped_in.clone()
+        let key_opt: Option<Value> = .None
+        let iter_opt: Option<i64> = .None
+        let chunk_opt: Option<i64> = .None
+        let kdf_opt: Option<str> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    if target_opt.is_none() {
+                        target_opt = .Some(ev.eval_expr(e, .None)?)
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    let key_name = if k.starts_with("--") { k[2u64..k.len()].clone() } else { k.clone() }
+                    if key_name == "key" {
+                        key_opt = .Some(v)
+                    } else if key_name == "iterations" {
+                        iter_opt = .Some(value_to_i64(v.clone()))
+                    } else if key_name == "chunk-size" || key_name == "chunk_size" {
+                        chunk_opt = .Some(value_to_i64(v.clone()))
+                    } else if key_name == "kdf" {
+                        kdf_opt = .Some(Value.to_text(v.clone()))
+                    } else if target_opt.is_none() {
+                        target_opt = .Some(v)
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? fail .RuntimeError { code: 1i64, message: "${name} requires a value", trace: [] }
+        if name == "protect" {
+            return ev.do_protect(target, key_opt, iter_opt, chunk_opt, kdf_opt)?
+        }
+        return ev.do_unprotect(target, key_opt)?
     }
     if name == "is-file" {
         let p = if !args.is_empty() {
@@ -3106,7 +3471,7 @@ fn Evaluator.invoke_user_fn(
     named: Map<str, Value>,
     raw_args: Vec<Value>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     ev.push_scope()
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: Value.List(raw_args.clone()), assigned: true })
 
@@ -3269,7 +3634,7 @@ priv fn Evaluator.eval_command(
     redirects: Vec<Redirect>,
     piped_in: Option<Value>,
     builtin_only: bool,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     ev.set_last_code(0i64)
     ev.history_items.push(name.clone())
 
@@ -3638,7 +4003,7 @@ priv fn Evaluator.dispatch_cmd_to_user_fn(
     fdef: FnDef,
     args: Vec<CmdArg>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let positional: Vec<Value> = []
     let named: Map<str, Value> = Map.new()
     let raw_args: Vec<Value> = []
@@ -3729,7 +4094,7 @@ priv fn resolve_alias(params: Vec<FnParam>, short_flag: str) -> Option<str> {
     .None
 }
 
-priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let wrote_file = false
     for r in redirects {
         if r.kind == .StdoutTrunc || r.kind == .BothTrunc {
@@ -3760,7 +4125,7 @@ priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirect
     val.clone()
 }
 
-priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if name == "true" {
         ev.set_last_code(0i64)
         return .Some(Value.Bool(true))
@@ -3868,7 +4233,7 @@ fn resolve_path(cwd: str, path: str) -> str {
     std.path.normalize(std.path.join(cwd, path))
 }
 
-priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let dest = if target.is_empty() {
         ev.env_vars.lookup("HOME") ?? "."
     } else if target == "-" {
@@ -3880,12 +4245,12 @@ priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys
     ev.change_dir_with_hooks(resolved, "cd", false)?
 }
 
-priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let resolved = ev.resolve_user_path(target)
     ev.change_dir_with_hooks(resolved, "pushd", true)?
 }
 
-priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if ev.dir_stack.is_empty() {
         ev.last_code = 1i64
         fail .RuntimeError { code: 1i64, message: "popd: directory stack empty", trace: [] }
@@ -3920,7 +4285,7 @@ priv fn Evaluator.remove_cd_hook(mut ev: Evaluator, handle: i64) -> bool {
     removed
 }
 
-priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     match cb {
         .ClosureVal { params, body } => ev.invoke_closure(params, body, call_vals)?,
         .FnRef(fname) => {
@@ -3934,7 +4299,7 @@ priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<V
     }
 }
 
-priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let old = ev.cwd.clone()
     let target = initial_target.clone()
 
@@ -4106,7 +4471,7 @@ priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
     }
 }
 
-fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     ev.push_scope()
     for i in 0..params.len() {
         let v = if i < call_vals.len() { call_vals[i].clone() } else { Value.Undefined }
@@ -4126,7 +4491,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     name: str,
     args: Vec<CmdArg>,
     piped_in: Option<Value>,
-) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let is_pipe_builtin = name == "length"
         || name == "first"
         || name == "contains"
@@ -4136,7 +4501,17 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "join"
         || name == "clear"
         || name == "clear-all"
+        || name == "protect"
         || name == "unprotect"
+        || name == "encode-base64"
+        || name == "decode-base64"
+        || name == "encode-hex"
+        || name == "decode-hex"
+        || name == "sha256"
+        || name == "to-bytes"
+        || name == "from-bytes"
+        || name == "slice-bytes"
+        || name == "concat-bytes"
         || name == "is-file"
         || name == "is-dir"
         || name == "is-elevated"
@@ -4367,6 +4742,10 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let skip_flag = false
     let filter_opt: Option<str> = .None
     let cursor_opt: Option<u64> = .None
+    let protect_key_opt: Option<Value> = .None
+    let protect_iter_opt: Option<i64> = .None
+    let protect_chunk_opt: Option<i64> = .None
+    let protect_kdf_opt: Option<str> = .None
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -4633,6 +5012,25 @@ priv fn Evaluator.try_value_pipeline_builtin(
                     match cv {
                         .Long(n) => { if n >= 0i64 { cursor_opt = .Some(n.to_u64()) } },
                         _ => (),
+                    }
+                }
+                if (name == "protect" || name == "unprotect") && (oname == "key" || oname == "iterations" || oname == "chunk-size" || oname == "chunk_size" || oname == "kdf") {
+                    let pv2 = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Str("") }
+                    } else { Value.Str("") }
+                    if oname == "key" {
+                        protect_key_opt = .Some(pv2.clone())
+                    } else if oname == "iterations" {
+                        protect_iter_opt = .Some(value_to_i64(pv2.clone()))
+                    } else if oname == "chunk-size" || oname == "chunk_size" {
+                        protect_chunk_opt = .Some(value_to_i64(pv2.clone()))
+                    } else {
+                        protect_kdf_opt = .Some(Value.to_text(pv2.clone()))
                     }
                 }
             },
@@ -5132,14 +5530,23 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
     }
 
-    if name == "unprotect" {
-        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
-        return match target {
-            .Secret { bytes, is_string } => {
-                if is_string { .Some(Value.Str(std.text.from_utf8_lossy(bytes))) } else { .Some(Value.Binary(bytes)) }
-            },
-            other => .Some(other),
+    if name == "encode-base64" || name == "decode-base64" || name == "encode-hex" || name == "decode-hex" || name == "sha256" || name == "to-bytes" || name == "from-bytes" || name == "slice-bytes" || name == "concat-bytes" {
+        ev.require_std_mod("binary", name)?
+        return .Some(binary_builtin_value(name.clone(), vals.clone(), piped_in.clone())?)
+    }
+
+    if name == "protect" || name == "unprotect" {
+        let target = if piped_in is .Some(pv) {
+            pv.clone()
+        } else if !vals.is_empty() {
+            vals[0u64].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "${name} requires a value", trace: [] }
         }
+        if name == "protect" {
+            return .Some(ev.do_protect(target, protect_key_opt.clone(), protect_iter_opt, protect_chunk_opt, protect_kdf_opt.clone())?)
+        }
+        return .Some(ev.do_unprotect(target, protect_key_opt.clone())?)
     }
 
     if name == "is-file" {
@@ -5663,7 +6070,7 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
 /// Loads a `module.vshm` manifest, resolves its typed `dep`/`deps` dependencies,
 /// executes all listed `files` in a shared private scope, and exposes exported functions/vars
 /// according to Option 2 (manifest allowlist if non-empty, otherwise `export fn`/`export let`/`export var`/`export const`).
-priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let canon_dir = std.path.normalize(mdir)
     if ev.loading_modules.contains(canon_dir) {
         fail .RuntimeError { code: 1i64, message: "import: circular module dependency detected for '${canon_dir}'", trace: [] }
@@ -5682,7 +6089,7 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     }
 }
 
-priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -5911,7 +6318,7 @@ priv fn Evaluator.import_module_stmts(
     allow_fns: Vec<str>,
     allow_vars: Vec<str>,
     selected: Vec<str>,
-) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let keyword_exported_vars: Vec<str> = []
     let keyword_exported_fns: Vec<str> = []
     let all_mod_vars: Vec<str> = []

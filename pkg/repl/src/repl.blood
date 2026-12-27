@@ -251,7 +251,7 @@ priv fn repl_common_prefix(texts: Vec<str>) -> str {
 /// space at end-of-line unless the candidate ends with `/`), or inserting
 /// the longest common prefix and listing the candidates below the line when
 /// there are several. Returns the new buffer and cursor.
-priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, buf: Vec<u8>, cursor: u64) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
+priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, buf: Vec<u8>, cursor: u64) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
     let line = std.text.from_utf8_lossy(buf.clone())
     let cands = ev.complete_input(line.clone(), cursor)
     let texts: Vec<str> = []
@@ -333,7 +333,7 @@ priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, b
 /// on EOF/Ctrl-C), so commands run in cooked mode. Leftover input bytes and
 /// the escape-sequence state persist in `queue`/`esc_state` across lines so
 /// pasted input spanning lines is not lost.
-priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, history: Vec<str>, mut queue: Vec<u8>, mut esc_state: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
+priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, history: Vec<str>, mut queue: Vec<u8>, mut esc_state: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
     let saved_opt = repl_terminal_enter_raw()
     let saved_state = match saved_opt {
         .Some(s) => s,
@@ -504,7 +504,7 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
 /// Ctrl-A/Ctrl-E/Ctrl-C/Ctrl-D editing. When stdin is not a TTY — piped
 /// input or `Stdio.Capture` in tests — the cooked-line loop below runs
 /// unchanged; any failure to enter raw mode also falls back to it.
-pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
+pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
     let repl_opts = opts.clone()
     repl_opts.stream_stdout = true
     let ev = vaelshell.engine.Evaluator.new(repl_opts)

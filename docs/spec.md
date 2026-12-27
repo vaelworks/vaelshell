@@ -399,7 +399,7 @@ let ok = $count > 0 ? true : false
     - `get-function <name>` — returns the introspection metadata record (`name`, `kind`, `signature`, `return_type`, `params`, `help`, `examples`, plus `module` for builtins) if `<name>` is in scope, or `null` otherwise.
     - `list-modules [glob] [--as-records | -r]` — lists modules currently loaded/imported in scope under their full keys (`std/json`, `win/registry`, `linux/systemd`, …; sorted alphabetically; optional glob filter; returns names by default or module records with `--as-records`).
     - `get-module <name>` — returns the module metadata record (`name`, `version`, `kind`, `path`, `functions`, `vars`) if loaded in scope, or `null` otherwise.
-  - Secrets: `secret(...)`, `unprotect($secret)`.
+  - Secrets: `secret(...)`, `unprotect($secret)` (unmasks a secret to string/binary), plus the `protect` / `unprotect` encrypted-envelope builtins (see §8.2).
   - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
   - Completion: `register-completer <target> <block>`, `unregister-completer <target> -> bool`, `complete-line <line> [--cursor <n>] -> list[record]` (see §5 "Parameter Completion").
     - `cd` hooks receive `(oldpath, newpath)` and may return `void`, `null`, or `string`. When `pre = true` and a `string` is returned, it overrides the actual destination path.
@@ -455,6 +455,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/help`:** Interactive & programmatic documentation generated from `@help`, `@desc`, `@example`, `@alias`, `@index`, and `@in` attributes: `help` (index of user functions & `std/*` modules), `help <fn>` (full function help), `help <fn> --param <name>` / `help <fn> -p <alias>` (focused parameter help), and `help-info <fn>` (structured record with `name`, `signature`, `help`, `examples`, and `params`)
 - **`std/assert`:** Test assertions: `ok(cond, message?)`, `fail(cond, message?)`, `assert-equal(left, right, message?)` (deep strict equality), `assert-not-equal(left, right, message?)`, `assert-throws(action, match?, message?)`, `assert-null(value, message?)`, `assert-not-null(value, message?)`, and `assert-type(value, type, message?)`
 - **`std/keychain`:** Uniform cross-platform secret storage (see §8.1): `keychain-get(service, account)` → `secret` or `null`, `keychain-set(service, account, secret, --label <label>)`, `keychain-delete(service, account)` → `bool`, `keychain-exists(service, account)` → `bool`. Dispatches to the Linux Secret Service (libsecret FFI), the macOS Keychain (`/usr/bin/security`), or the Windows Credential Manager, depending on the host OS.
+- **`std/binary`:** Byte/text codec and digest utilities (see §8.2): `encode-base64`, `decode-base64`, `encode-hex`, `decode-hex`, `sha256` (hex digest), `to-bytes`, `from-bytes`, `slice-bytes(bin, offset, length?)`, `concat-bytes(bin1, bin2, ...)`.
 
 ```vsh
 import std/json
@@ -496,6 +497,40 @@ let tok = keychain-get "git.example.com" "ted"   // secret: prints *******
 import win/registry                              // alias of std/winreg
 let v = reg-get "HKCU\Software\VaelTest" --name "Count"
 ```
+
+### 8.2 `protect` / `unprotect`, the VSHP Envelope & `std/binary`
+
+`protect` and `unprotect` are global builtins (available in function-call, command, and pipeline forms) that encrypt values into a **self-contained binary envelope** using pure-Blood AES-256-GCM (FIPS 197 / SP 800-38D; SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, and HKDF-SHA256 are likewise implemented in `pkg/engine/src/crypto.blood` and verified against NIST/RFC test vectors):
+
+```vsh
+let enc = protect("my-token", --key "correct horse", --iterations 1000)  // "vshp1:<base64>"
+let tok = unprotect($enc, --key "correct horse")                            // "my-token"
+let blob = protect(to-bytes("raw"), --key "k")                              // binary envelope
+let plain = unprotect($blob, --key "k")                                     // binary
+```
+- `protect(val, --key <k>?, --iterations <n>?, --chunk-size <n>?, --kdf <pbkdf2|hkdf>?)`: a `string` encrypts its UTF-8 bytes (payload type 1) and returns `"vshp1:" + base64(envelope)`; a `binary` value (payload type 2) returns the raw envelope bytes; a `secret` encrypts its underlying bytes (payload type 1 for `secret[string]`, 2 for `secret[byte]`) and returns a `vshp1:` string (string secret) or binary envelope (byte secret).
+- `unprotect(val, --key <k>?)`: a `secret` unmasks to string/binary exactly as before (backwards compatible); a `binary` envelope or a `"vshp1:..."` string (raw base64 of an envelope is also accepted) is parsed, decrypted, and authenticated, returning a string for payload type 1 and binary for type 2. Any other string passes through unchanged. Corruption, a wrong key, or any tampered header/ciphertext/tag fails cleanly with a runtime error.
+
+**Envelope format** — a fixed 60-byte header, bound as AAD into AES-256-GCM so tampering with any header byte fails decryption, followed by the ciphertext:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | magic `"VSHP"` (`0x56 0x53 0x48 0x50`) |
+| 4 | 1 | version = `1` |
+| 5 | 1 | mode: `1` single-shot, `2` chunked |
+| 6 | 1 | payload type: `1` string, `2` binary |
+| 7 | 1 | KDF: `1` PBKDF2-HMAC-SHA256, `2` HKDF-SHA256 |
+| 8 | 4 | iterations, u32 big-endian (`0` for HKDF) |
+| 12 | 4 | chunk size, u32 big-endian (`0` in mode 1) |
+| 16 | 32 | salt (CSPRNG, `std.sys.Random`) |
+| 48 | 12 | nonce/IV (CSPRNG, `std.sys.Random`) |
+
+- **Mode 1** (payloads up to the effective chunk size, default 262144 bytes): `header || ciphertext || 16-byte GCM tag`, with the header as AAD.
+- **Mode 2** (larger payloads, or whenever `--chunk-size <n>` is given and the payload exceeds it): a sequence of `[4-byte chunk_len BE | chunk_ciphertext | 16-byte GCM tag]` records. Chunk *i* uses nonce = base nonce XOR big-endian-u64(*i*) in the last 8 bytes, and AAD = `header(60B) || u64be(i) || final_flag(1u8)`. Decryption rejects trailing garbage and a missing final chunk. Absurd PBKDF2 iteration counts in untrusted blobs (>10,000,000) are rejected before any key derivation.
+
+**Key resolution.** With `--key <k>`: secret/binary keys contribute their raw bytes; a string key is base64-decoded when it is valid base64, otherwise its UTF-8 bytes are used. The 32-byte data-encryption key (DEK) is derived with PBKDF2-HMAC-SHA256 (KDF 1; default 60000 iterations, override with `--iterations`) or HKDF-SHA256 (KDF 2, `--kdf hkdf`) over the header salt. Without `--key`, an automatic per-user master key is used (KDF 2, DEK = HKDF-SHA256(master, salt, `"vaelshell-protect-v1"`, 32)): first the OS credential store (`std/keychain`, service `vaelshell.protect`, account `master-key`; a fresh 32-byte key is generated and stored there on first use), falling back — when no OS keychain is available (e.g. headless Linux) — to `<state_dir>/protect.key` (parent directory created as needed, 32 random bytes stored as base64 text, `chmod 600` best-effort on Unix). Setting `$VSH_PROTECT_KEYFILE_ONLY` (non-empty, not `"0"`) skips the OS keychain entirely and uses only the keyfile.
+
+**`std/binary`** (`import std/binary`, gated like other `std/*` modules): `encode-base64(string|binary) -> string`, `decode-base64(string) -> binary` (fails cleanly on invalid base64), `encode-hex(string|binary) -> string`, `decode-hex(string) -> binary` (fails cleanly on invalid hex), `sha256(string|binary) -> string` (lowercase hex), `to-bytes(string) -> binary`, `from-bytes(binary) -> string` (lossy UTF-8), `slice-bytes(bin, offset, length?) -> binary`, `concat-bytes(bin1, bin2, ...) -> binary`. All accept piped input as their first argument in pipeline form.
 
 ---
 

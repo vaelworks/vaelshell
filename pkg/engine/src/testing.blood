@@ -108,7 +108,7 @@ fn Evaluator.invoke_block_value(
     mut ev: Evaluator,
     blk: Value,
     call_vals: Vec<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     match blk {
         .ClosureVal { params, body } => ev.invoke_closure(params, body, call_vals)?,
         .FnRef(fname) => {
@@ -140,7 +140,7 @@ fn Evaluator.register_test(mut ev: Evaluator, name: str, action_val: Value, skip
 fn Evaluator.run_registered_tests(
     mut ev: Evaluator,
     filter: str,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let tests_snapshot = ev.tests.clone()
     let passed = 0i64
     let failed = 0i64
@@ -207,7 +207,7 @@ pub fn run_test_source(
     src: str,
     opts: RunOptions,
     filter: str,
-) -> Value needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     let stmts = parse_program(src)?
     check_program(stmts)?
     let ev = Evaluator.new(opts)
@@ -221,7 +221,7 @@ fn Evaluator.eval_assert_builtin(
     mut ev: Evaluator,
     name: str,
     vals: Vec<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } fails { VshError } {
     if name == "ok" {
         let passed = if !vals.is_empty() {
             match vals[0u64] {

@@ -197,6 +197,8 @@ pub fn Value.equals(a: Value, b: Value) -> bool {
         (.Long(x), .Double(y)) => x.to_f64() == y,
         (.Double(x), .Long(y)) => x == y.to_f64(),
         (.Bool(x), .Bool(y)) => x == y,
+        (.Binary(x), .Binary(y)) => x == y,
+        (.Secret { bytes: x, .. }, .Secret { bytes: y, .. }) => x == y,
         (.Duration(x), .Duration(y)) => x == y,
         (.DateTime(x), .DateTime(y)) => x == y,
         (.SemVer { major: a1, minor: b1, patch: c1, pre: p1, .. }, .SemVer { major: a2, minor: b2, patch: c2, pre: p2, .. }) => {
