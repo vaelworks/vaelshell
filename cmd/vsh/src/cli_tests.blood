@@ -79,3 +79,124 @@ test "cli vsh complete honors register-completer from directory .vshrc" {
         assert cands.len() == 2u64
     }
 }
+
+test "cli vsh check --json reports multiple errors and exit codes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/bad.vsh", "let a: string\nprintln $$a\nlet b: string\nprintln $$b\nbreak\n")?
+        let code = run_cli(["check", "--json", "/work/bad.vsh"])
+        assert code == 2u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"file\":\"/work/bad.vsh\"")
+        assert out.contains("\"kind\":\"check\"")
+        assert out.contains("used before being assigned")
+        assert out.contains("'break' is only valid")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/work/good.vsh", "let x = 1\nprintln $$x\n")?
+        let code2 = run_cli(["check", "/work/good.vsh", "--json"])
+        assert code2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out2.contains("\"ok\":true")
+        assert out2.contains("\"errors\":[]")
+    }
+}
+
+test "cli vsh inspect prints declarations and --json without executing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/prog.vsh", "import std/json@^0.1.0\ntypedef User { name: string }\nfn greet(@alias(\"n\") name: string = \"world\") string { \"hi $$name\" }\nwrite-file \"/work/pwned.txt\" \"x\"\nprintln \"ran\"\n")?
+        let code = run_cli(["inspect", "/work/prog.vsh"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("fn greet")
+        assert out.contains("User")
+        assert out.contains("std/json@^0.1.0")
+        assert !out.contains("ran\n")
+        assert !std.sys.Fs.exists("/work/pwned.txt")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let code2 = run_cli(["inspect", "--json", "/work/prog.vsh"])
+        assert code2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out2.contains("\"functions\"")
+        assert out2.contains("\"name\":\"greet\"")
+        assert out2.contains("\"return_type\":\"string\"")
+        assert out2.contains("\"path\":\"std/json\"")
+        assert !std.sys.Fs.exists("/work/pwned.txt")?
+    }
+}
+
+test "cli vsh test --json [--clean] emits structured summary and exit codes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work/t")?
+        std.sys.write_text("/work/t/sample_test.vsh", "import std/assert\ntest \"alpha passes\" { assert-ok(true) }\ntest \"beta fails\" { assert-equal(1, 2) }\ntest \"gamma skips\" --skip { assert-ok(true) }\n")?
+        let code = run_cli(["test", "--json", "--clean", "/work/t/sample_test.vsh"])
+        assert code == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("\"passed\":1")
+        assert out.contains("\"failed\":1")
+        assert out.contains("\"skipped\":1")
+        assert out.contains("\"total\":3")
+        assert out.contains("\"file\":\"/work/t/sample_test.vsh\"")
+        assert out.contains("\"name\":\"alpha passes\"")
+        assert out.contains("\"status\":\"failed\"")
+        assert !out.contains("PASS alpha passes")
+    }
+}
+
+test "cli --error-format=json emits JSON diagnostics on stderr" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let code = run_cli(["--no-exec", "-c", "ls", "--error-format=json"])
+        assert code != 0u8
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err.contains("\"kind\":\"runtime\"")
+        assert err.contains("sandbox: external command execution is disabled")
+
+        let code2 = run_cli(["-c", "let s = \"unterminated", "--error-format", "json"])
+        assert code2 != 0u8
+        let err2 = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err2.contains("\"kind\":\"lex\"")
+    }
+}
+
+test "cli sandbox flags readonly-fs allow-dir dry-run and VSH_CLEAN" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/work/allowed")?
+        std.sys.Fs.make_dir_all("/home/u/work/proj")?
+        std.sys.write_text("/home/u/work/proj/.vshrc", "export APP_ENV := \"from-rc\"\n")?
+
+        let ro = run_cli(["--readonly-fs", "-c", "write-file \"/work/x.txt\" \"hi\""])
+        assert ro != 0u8
+        let ro_err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert ro_err.contains("sandbox: filesystem is read-only")
+        assert !std.sys.Fs.exists("/work/x.txt")?
+
+        let ad = run_cli(["--allow-dir", "/work/allowed", "-c", "write-file \"/work/evil.txt\" \"x\""])
+        assert ad != 0u8
+        let ad_err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert ad_err.contains("is outside allowed directories")
+
+        let dry = run_cli(["--dry-run", "-c", "ls /work"])
+        assert dry == 0u8
+        let dry_err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert dry_err.contains("[dry-run] ls")
+
+        // VSH_CLEAN=1 behaves like --clean: directory .vshrc stays unloaded even with --allow-dir-rc.
+        std.sys.Env.Test.set("PWD", "/home/u/work/proj")
+        std.sys.Env.Test.set("VSH_CLEAN", "1")
+        let clean_code = run_cli(["--allow-dir-rc", "-c", "println \"$$APP_ENV\""])
+        assert clean_code == 0u8
+        let clean_out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert clean_out.contains("undefined")
+
+        std.sys.Env.Test.set("VSH_CLEAN", "0")
+        let rc_code = run_cli(["--allow-dir-rc", "-c", "println \"$$APP_ENV\""])
+        assert rc_code == 0u8
+        let rc_out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert rc_out.contains("from-rc")
+    }
+}

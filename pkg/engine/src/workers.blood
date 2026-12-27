@@ -133,6 +133,11 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         config_dir: ev.config_dir.clone(),
         state_dir: ev.state_dir.clone(),
         history_file: ev.history_file.clone(),
+        readonly_fs: ev.readonly_fs,
+        allow_dirs: ev.allow_dirs.clone(),
+        no_exec: ev.no_exec,
+        dry_run: ev.dry_run,
+        timeout_ms: ev.timeout_ms,
     }
 }
 

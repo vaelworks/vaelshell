@@ -15,6 +15,11 @@ pub struct RunOptions {
     pub no_rc: bool = false,
     pub no_profile: bool = false,
     pub custom_rc: str = "",
+    pub readonly_fs: bool = false,
+    pub allow_dirs: Vec<str> = [],
+    pub no_exec: bool = false,
+    pub dry_run: bool = false,
+    pub timeout_ms: i64 = 0i64,
 }
 
 pub fn RunOptions.default() -> RunOptions {
@@ -33,6 +38,11 @@ pub fn RunOptions.default() -> RunOptions {
         no_rc: false,
         no_profile: false,
         custom_rc: "",
+        readonly_fs: false,
+        allow_dirs: [],
+        no_exec: false,
+        dry_run: false,
+        timeout_ms: 0i64,
     }
 }
 
@@ -119,6 +129,11 @@ pub struct Evaluator {
     pub config_dir: str,
     pub state_dir: str,
     pub history_file: str,
+    priv readonly_fs: bool,
+    priv allow_dirs: Vec<str>,
+    pub no_exec: bool,
+    priv dry_run: bool,
+    pub timeout_ms: i64,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -272,6 +287,11 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         config_dir: cfg_dir,
         state_dir: st_dir,
         history_file: hist_file,
+        readonly_fs: opts.readonly_fs,
+        allow_dirs: opts.allow_dirs.clone(),
+        no_exec: opts.no_exec,
+        dry_run: opts.dry_run,
+        timeout_ms: opts.timeout_ms,
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
@@ -387,6 +407,46 @@ fn Evaluator.resolve_user_path(ev: Evaluator, path: str) -> str {
         path.clone()
     }
     resolve_path(ev.cwd, expanded)
+}
+
+/// Returns `true` when `resolved` equals an allowed directory or lies beneath one.
+priv fn sandbox_path_allowed(ev: Evaluator, resolved: str) -> bool {
+    for d in ev.allow_dirs.clone() {
+        if d.is_empty() { continue }
+        let ad = ev.resolve_user_path(d.clone())
+        if resolved == ad { return true }
+        if resolved.starts_with("${ad}/") { return true }
+        if resolved.starts_with("${ad}\\") { return true }
+    }
+    false
+}
+
+/// Enforces `--allow-dir` for a read of `path` (no-op when no allow-list is configured).
+priv fn Evaluator.sandbox_check_read(ev: Evaluator, path: str) fails { VshError } {
+    if ev.allow_dirs.is_empty() { return }
+    let resolved = ev.resolve_user_path(path.clone())
+    if !sandbox_path_allowed(ev, resolved) {
+        fail .RuntimeError { code: 1i64, message: "sandbox: path '${path}' is outside allowed directories", trace: [] }
+    }
+}
+
+/// Enforces `--readonly-fs` / `--allow-dir` / `--dry-run` for a write described by `op_desc`.
+/// Returns `true` when the write must be skipped because dry-run logged it instead.
+priv fn Evaluator.sandbox_check_write(mut ev: Evaluator, path: str, op_desc: str) -> bool fails { VshError } {
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ${op_desc}\n")
+        return true
+    }
+    if ev.readonly_fs {
+        fail .RuntimeError { code: 1i64, message: "sandbox: filesystem is read-only", trace: [] }
+    }
+    if !ev.allow_dirs.is_empty() {
+        let resolved = ev.resolve_user_path(path.clone())
+        if !sandbox_path_allowed(ev, resolved) {
+            fail .RuntimeError { code: 1i64, message: "sandbox: path '${path}' is outside allowed directories", trace: [] }
+        }
+    }
+    false
 }
 
 priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
@@ -1005,6 +1065,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         },
         .SourceStmt { path, .. } => {
             let p_str = Value.to_text(ev.eval_expr(path, .None)?)
+            ev.sandbox_check_read(p_str.clone())?
             let resolved = ev.resolve_user_path(p_str)
             let src = std.sys.Fs.read_text(resolved) catch {
                 std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "source: cannot read '${resolved}'", trace: [] },
@@ -2183,6 +2244,50 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         } else { 0i64 }
         fail .ExitSignal { code: code.to_i32() }
     }
+    if name == "timeout" {
+        if args.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "timeout requires (duration, block)", trace: [] }
+        }
+        let dur_v = match args[0].clone() {
+            .Positional(e) => ev.eval_expr(e, .None)?,
+            .Named { value, .. } => ev.eval_expr(value, .None)?,
+        }
+        let dur_ms = match dur_v.clone() {
+            .Duration(n) => n,
+            .Long(n) => n,
+            other => parse_duration_ms_str(Value.to_text(other)),
+        }
+        let blk_v = match args[1].clone() {
+            .Positional(e) => ev.eval_expr(e, .None)?,
+            .Named { value, .. } => ev.eval_expr(value, .None)?,
+        }
+        let blk = match coerce_to_block(blk_v.clone()) {
+            .Some(b) => b,
+            .None => fail .RuntimeError { code: 1i64, message: "timeout requires a block as its second argument", trace: [] },
+        }
+        let saved_timeout = ev.timeout_ms
+        let saved_depth = ev.scopes.len()
+        ev.timeout_ms = dur_ms
+        let result_val = Value.Void
+        let err_opt: Option<VshError> = try {
+            result_val = ev.invoke_block_value(blk, [])?
+            Option.None
+        } catch {
+            VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+            VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+            VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+            VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+            VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
+        }
+        while ev.scopes.len() > saved_depth {
+            ev.pop_scope()
+        }
+        ev.timeout_ms = saved_timeout
+        if err_opt is .Some(e) {
+            fail e
+        }
+        return result_val
+    }
     if name == "pwd" || name == "cwd" {
         return Value.Str(ev.cwd.clone())
     }
@@ -3059,7 +3164,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return ev.run_registered_tests(filter)?
     }
-    if name == "assert-equal" || name == "assert-not-equal" || name == "assert-throws" || name == "assert-null" || name == "assert-not-null" || name == "assert-type" {
+    if name == "assert-equal" || name == "assert-not-equal" || name == "assert-throws" || name == "assert-null" || name == "assert-not-null" || name == "assert-type" || name == "assert-ok" || name == "assert-true" || name == "assert-false" {
         let vals: Vec<Value> = []
         let match_named: Option<Value> = .None
         let msg_named: Option<Value> = .None
@@ -3742,6 +3847,7 @@ priv fn Evaluator.eval_command(
         if r.kind == .StdinFile {
             if r.target is .Some(te) {
                 let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
+                ev.sandbox_check_read(p.clone())?
                 let data = std.sys.Fs.read(p) catch {
                     std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read stdin file '${p}'", trace: [] },
                 }
@@ -3751,6 +3857,29 @@ priv fn Evaluator.eval_command(
             if r.target is .Some(te) {
                 let s = "${Value.to_text(ev.eval_expr(te, .None)?)}\n"
                 stdin_bytes = .Some(std.bytes.of_str(s))
+            }
+        }
+    }
+
+    let is_mutating_cmd = eff_name == "mkdir" || eff_name == "rm" || eff_name == "cp" || eff_name == "mv" || eff_name == "touch" || eff_name == "tee" || eff_name == "ln" || eff_name == "rmdir"
+    if is_mutating_cmd {
+        let disp = eff_name.clone()
+        for fa in flat_args.clone() {
+            disp = "${disp} ${fa}"
+        }
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] ${disp}\n")
+            ev.set_last_code(0i64)
+            return ev.apply_output_redirects(Value.Str(""), redirects)?
+        }
+        if ev.readonly_fs {
+            fail .RuntimeError { code: 1i64, message: "sandbox: filesystem is read-only", trace: [] }
+        }
+        if !ev.allow_dirs.is_empty() {
+            for fa2 in flat_args.clone() {
+                if !fa2.starts_with("-") {
+                    let _skipped = ev.sandbox_check_write(fa2.clone(), disp.clone())?
+                }
             }
         }
     }
@@ -3776,6 +3905,11 @@ priv fn Evaluator.eval_command(
                             cwd: ev.cwd.clone(),
                             script_file: script_path.clone(),
                             script_args: flat_args.clone(),
+                            readonly_fs: ev.readonly_fs,
+                            allow_dirs: ev.allow_dirs.clone(),
+                            no_exec: ev.no_exec,
+                            dry_run: ev.dry_run,
+                            timeout_ms: ev.timeout_ms,
                         }
                         let child_ev = Evaluator.new(child_opts)
                         let ekeys = ev.env_vars.keys_view()
@@ -3865,14 +3999,28 @@ priv fn Evaluator.eval_command(
 }
 
 priv fn Evaluator.run_external_command(
-    ev: Evaluator,
+    mut ev: Evaluator,
     bin: str,
     args: Vec<str>,
     env_overrides: Vec<(str, str)>,
     stdin_bytes: Option<Vec<u8>>,
     allow_spawn_fallback: bool,
 ) -> Option<neotales.exec.Output> needs { std.sys.Process } fails { VshError } {
+    if ev.no_exec {
+        fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+    }
+    if ev.dry_run {
+        let disp = bin.clone()
+        for a in args.clone() {
+            disp = "${disp} ${a}"
+        }
+        ev.stderr_buf.push_str("[dry-run] ${disp}\n")
+        return .Some(neotales.exec.Output.new())
+    }
     let cmd = neotales.exec.Command.new(bin).args(args).env_clear()
+    if ev.timeout_ms > 0i64 {
+        cmd = cmd.timeout_ms(ev.timeout_ms.to_u64())
+    }
     let ekeys = ev.env_vars.keys_view()
     for k in ekeys {
         if ev.env_vars.lookup(k) is .Some(v) {
@@ -4100,22 +4248,37 @@ priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirect
         if r.kind == .StdoutTrunc || r.kind == .BothTrunc {
             if r.target is .Some(te) {
                 let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
-                std.sys.write_text(p, Value.to_text(val.clone())) catch {
-                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write '${p}'", trace: [] },
+                if ev.sandbox_check_write(p.clone(), "redirect > ${p}")? {
+                    wrote_file = true
+                } else {
+                    std.sys.write_text(p, Value.to_text(val.clone())) catch {
+                        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to write '${p}'", trace: [] },
+                    }
+                    wrote_file = true
                 }
-                wrote_file = true
             }
         } else if r.kind == .StdoutAppend || r.kind == .BothAppend {
             if r.target is .Some(te) {
                 let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
-                let prev = std.sys.Fs.read_text(p) catch {
-                    std.sys.IoError { .. } => "",
-                    std.Malformed { .. } => "",
+                if ev.sandbox_check_write(p.clone(), "redirect >> ${p}")? {
+                    wrote_file = true
+                } else {
+                    let prev = std.sys.Fs.read_text(p) catch {
+                        std.sys.IoError { .. } => "",
+                        std.Malformed { .. } => "",
+                    }
+                    std.sys.write_text(p, "${prev}${Value.to_text(val.clone())}") catch {
+                        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to append '${p}'", trace: [] },
+                    }
+                    wrote_file = true
                 }
-                std.sys.write_text(p, "${prev}${Value.to_text(val.clone())}") catch {
-                    std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to append '${p}'", trace: [] },
+            }
+        } else if r.kind == .StderrTrunc || r.kind == .StderrAppend {
+            if r.target is .Some(te) {
+                let p = resolve_path(ev.cwd, Value.to_text(ev.eval_expr(te, .None)?))
+                if ev.sandbox_check_write(p.clone(), "redirect 2> ${p}")? {
+                    wrote_file = true
                 }
-                wrote_file = true
             }
         }
     }
@@ -4609,6 +4772,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "run-tests"
         || name == "ok"
         || name == "fail"
+        || name == "assert-ok"
+        || name == "assert-true"
+        || name == "assert-false"
         || name == "assert-equal"
         || name == "assert-not-equal"
         || name == "assert-throws"
@@ -5626,7 +5792,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         fail .RuntimeError { code: 1i64, message: msg, trace: [] }
     }
 
-    if name == "assert-equal" || name == "assert-not-equal" || name == "assert-throws" || name == "assert-null" || name == "assert-not-null" || name == "assert-type" {
+    if name == "assert-equal" || name == "assert-not-equal" || name == "assert-throws" || name == "assert-null" || name == "assert-not-null" || name == "assert-type" || name == "assert-ok" || name == "assert-true" || name == "assert-false" {
         return .Some(ev.eval_assert_builtin(name, vals)?)
     }
 
@@ -5999,6 +6165,7 @@ priv fn value_to_columns(v: Value) -> Vec<str> {
 }
 
 priv fn Evaluator.do_read_file(ev: Evaluator, path: str, encoding: str) -> Value needs { std.sys.Fs } fails { VshError } {
+    ev.sandbox_check_read(path.clone())?
     let resolved = ev.resolve_user_path(path)
     let raw = std.sys.Fs.read(resolved) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "failed to read file '${resolved}'", trace: [] },
@@ -6013,7 +6180,10 @@ priv fn Evaluator.do_read_file(ev: Evaluator, path: str, encoding: str) -> Value
     Value.List(list)
 }
 
-priv fn Evaluator.do_write_file(ev: Evaluator, path: str, content_v: Value, encoding: str) needs { std.sys.Fs } fails { VshError } {
+priv fn Evaluator.do_write_file(mut ev: Evaluator, path: str, content_v: Value, encoding: str) needs { std.sys.Fs } fails { VshError } {
+    if ev.sandbox_check_write(path.clone(), "write-file ${path}")? {
+        return
+    }
     let resolved = ev.resolve_user_path(path)
     let bytes: Vec<u8> = if ascii_lower(encoding) == "binary" {
         match content_v {

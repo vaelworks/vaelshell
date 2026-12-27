@@ -174,7 +174,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "help" { return ["help", "help-info"] }
     if mod_name == "util" { return [] }
     if mod_name == "assert" {
-        return ["ok", "fail", "assert-equal", "assert-not-equal", "assert-throws", "assert-null", "assert-not-null", "assert-type"]
+        return ["ok", "fail", "assert-ok", "assert-true", "assert-false", "assert-equal", "assert-not-equal", "assert-throws", "assert-null", "assert-not-null", "assert-type"]
     }
     []
 }
@@ -194,6 +194,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
         "register-completer", "unregister-completer", "complete-line",
+        "timeout",
     ]
 }
 
@@ -390,15 +391,252 @@ pub fn user_func_introspect_record(name: str, uf: FnDef) -> Value {
     Value.Record(rec)
 }
 
+/// Builds one builtin parameter schema record (same shape as user-function param records).
+priv fn builtin_param_record(pname: str, ptype: str, aliases: Vec<str>, is_in: bool, index: i64, has_default: bool, help: str) -> Value {
+    let alias_vals: Vec<Value> = []
+    for al in aliases { alias_vals.push(Value.Str(al.clone())) }
+    let pm: Map<str, Value> = Map.new()
+    pm.insert("name", Value.Str(pname.clone()))
+    pm.insert("type", Value.Str(ptype.clone()))
+    pm.insert("aliases", Value.List(alias_vals))
+    pm.insert("is_in", Value.Bool(is_in))
+    pm.insert("index", Value.Long(index))
+    pm.insert("is_rest", Value.Bool(false))
+    pm.insert("has_default", Value.Bool(has_default))
+    pm.insert("help", Value.Str(help.clone()))
+    pm.insert("examples", Value.List([]))
+    Value.Record(pm)
+}
+
+/// Returns structured parameter schemas for core builtins (empty for builtins that take no arguments).
+pub fn builtin_param_schemas(name: str) -> Vec<Value> {
+    if name == "cd" { return [builtin_param_record("dir", "string", [], false, 0i64, true, "target directory (defaults to HOME; '-' goes to OLDPWD)")] }
+    if name == "pushd" { return [builtin_param_record("dir", "string", [], false, 0i64, false, "directory to push and change into")] }
+    if name == "pwd" || name == "cwd" || name == "is-elevated" || name == "true" || name == "false" { return [] }
+    if name == "read-file" {
+        return [
+            builtin_param_record("path", "string", [], false, 0i64, false, "file to read"),
+            builtin_param_record("encoding", "string", [], false, -1i64, true, "text encoding (utf-8, utf-8-bom, utf-16le, utf-16be, latin1, ascii, binary)"),
+        ]
+    }
+    if name == "write-file" {
+        return [
+            builtin_param_record("path", "string", [], false, 0i64, false, "file to write"),
+            builtin_param_record("content", "any", [], true, 1i64, false, "content to write (piped input binds here)"),
+            builtin_param_record("encoding", "string", [], false, -1i64, true, "text encoding (utf-8 default, binary for raw bytes)"),
+        ]
+    }
+    if name == "protect" {
+        return [
+            builtin_param_record("value", "any", [], true, 0i64, false, "string, binary, or secret to encrypt into a VSHP envelope"),
+            builtin_param_record("key", "string", [], false, -1i64, true, "passphrase key (defaults to the per-user master key)"),
+            builtin_param_record("iterations", "long", [], false, -1i64, true, "PBKDF2 iteration count"),
+            builtin_param_record("chunk-size", "long", [], false, -1i64, true, "chunk size for chunked AEAD envelopes"),
+            builtin_param_record("kdf", "string", [], false, -1i64, true, "key derivation function: pbkdf2 or hkdf"),
+        ]
+    }
+    if name == "unprotect" {
+        return [
+            builtin_param_record("value", "any", [], true, 0i64, false, "VSHP envelope (vshp1:... string or binary) or secret to unmask"),
+            builtin_param_record("key", "string", [], false, -1i64, true, "passphrase key used in protect"),
+        ]
+    }
+    if name == "list-functions" || name == "list-modules" {
+        return [
+            builtin_param_record("glob", "string", [], false, 0i64, true, "optional * / ? glob filter"),
+            builtin_param_record("as-records", "bool", ["r"], false, -1i64, true, "return metadata records instead of names"),
+        ]
+    }
+    if name == "get-function" || name == "get-module" {
+        return [builtin_param_record("name", "string", [], false, 0i64, false, "function or module name to inspect")]
+    }
+    if name == "register-completer" {
+        return [
+            builtin_param_record("target", "string", [], false, 0i64, false, "command or function name to complete for"),
+            builtin_param_record("block", "block", [], false, 1i64, false, "completion handler { |ctx| ... }"),
+        ]
+    }
+    if name == "unregister-completer" {
+        return [builtin_param_record("target", "string", [], false, 0i64, false, "command or function whose completer is removed")]
+    }
+    if name == "complete-line" {
+        return [
+            builtin_param_record("line", "string", [], false, 0i64, false, "command line to complete (without executing it)"),
+            builtin_param_record("cursor", "long", [], false, -1i64, true, "cursor offset in the line (defaults to end)"),
+        ]
+    }
+    if name == "test" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "test case name"),
+            builtin_param_record("action", "block", [], false, 1i64, false, "test body block"),
+            builtin_param_record("skip", "bool", [], false, -1i64, true, "skip this test (--skip)"),
+        ]
+    }
+    if name == "run-tests" {
+        return [builtin_param_record("filter", "string", [], false, 0i64, true, "optional glob filter over test names")]
+    }
+    if name == "add-work" {
+        return [
+            builtin_param_record("action", "any", [], false, 0i64, false, "closure or script to run"),
+            builtin_param_record("name", "string", [], false, -1i64, true, "job name"),
+            builtin_param_record("arg", "any", [], false, -1i64, true, "argument passed to the job"),
+            builtin_param_record("start", "bool", [], false, -1i64, true, "start the job immediately"),
+        ]
+    }
+    if name == "queue-work" {
+        return [
+            builtin_param_record("items", "list", [], false, 0i64, false, "items to process"),
+            builtin_param_record("action", "block", [], false, 1i64, false, "worker closure or script"),
+            builtin_param_record("concurrency", "long", ["c"], false, -1i64, true, "maximum concurrent workers (default 10)"),
+        ]
+    }
+    if name == "progress-bar" {
+        return [
+            builtin_param_record("current", "long", [], false, 0i64, false, "current progress value"),
+            builtin_param_record("total", "long", [], false, 1i64, false, "total progress value"),
+            builtin_param_record("width", "long", [], false, -1i64, true, "bar width in characters"),
+            builtin_param_record("label", "string", [], false, -1i64, true, "label printed beside the bar"),
+            builtin_param_record("fill", "string", [], false, -1i64, true, "filled character"),
+            builtin_param_record("empty", "string", [], false, -1i64, true, "unfilled character"),
+            builtin_param_record("done", "bool", [], false, -1i64, true, "mark the bar complete"),
+        ]
+    }
+    if name == "is-file" || name == "is-dir" {
+        return [builtin_param_record("path", "string", [], true, 0i64, false, "path to test (piped input binds here)")]
+    }
+    if name == "is-empty" || name == "is-not-empty" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "value to test (piped input binds here)")]
+    }
+    if name == "is-null" || name == "is-undefined" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "value to test (piped input binds here)")]
+    }
+    if name == "help" {
+        return [
+            builtin_param_record("function", "string", [], false, 0i64, true, "function to show help for (omit for the index)"),
+            builtin_param_record("param", "string", ["p"], false, -1i64, true, "parameter to show focused help for"),
+        ]
+    }
+    if name == "help-info" {
+        return [builtin_param_record("function", "string", [], false, 0i64, false, "function to return structured help metadata for")]
+    }
+    if name == "parse-json" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "JSON text to parse (piped input binds here)")]
+    }
+    if name == "emit-json" {
+        return [
+            builtin_param_record("value", "any", [], true, 0i64, false, "value to serialize (piped input binds here)"),
+            builtin_param_record("indent", "long", [], false, -1i64, true, "pretty-print indentation width"),
+        ]
+    }
+    if name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "text to parse (piped input binds here)")]
+    }
+    if name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "value to serialize (piped input binds here)")]
+    }
+    if name == "ok" || name == "assert-ok" || name == "assert-true" {
+        return [
+            builtin_param_record("condition", "bool", [], false, 0i64, false, "condition that must be true"),
+            builtin_param_record("message", "string", [], false, 1i64, true, "failure message"),
+        ]
+    }
+    if name == "fail" || name == "assert-false" {
+        return [
+            builtin_param_record("condition", "bool", [], false, 0i64, false, "condition that must be false"),
+            builtin_param_record("message", "string", [], false, 1i64, true, "failure message"),
+        ]
+    }
+    if name == "assert-equal" || name == "assert-not-equal" {
+        return [
+            builtin_param_record("left", "any", [], false, 0i64, false, "left value"),
+            builtin_param_record("right", "any", [], false, 1i64, false, "right value"),
+            builtin_param_record("message", "string", [], false, 2i64, true, "failure message"),
+        ]
+    }
+    if name == "assert-null" || name == "assert-not-null" {
+        return [
+            builtin_param_record("value", "any", [], false, 0i64, false, "value to test"),
+            builtin_param_record("message", "string", [], false, 1i64, true, "failure message"),
+        ]
+    }
+    if name == "assert-type" {
+        return [
+            builtin_param_record("value", "any", [], false, 0i64, false, "value to test"),
+            builtin_param_record("type", "string", [], false, 1i64, false, "expected type name"),
+            builtin_param_record("message", "string", [], false, 2i64, true, "failure message"),
+        ]
+    }
+    if name == "assert-throws" {
+        return [
+            builtin_param_record("action", "block", [], false, 0i64, false, "block expected to throw"),
+            builtin_param_record("match", "any", [], false, 1i64, true, "optional error predicate block or message"),
+            builtin_param_record("message", "string", [], false, 2i64, true, "failure message"),
+        ]
+    }
+    if name == "timeout" {
+        return [
+            builtin_param_record("duration", "duration", [], false, 0i64, false, "timeout such as 500ms, 5s, or 2m"),
+            builtin_param_record("block", "block", [], false, 1i64, false, "block to run under the timeout"),
+        ]
+    }
+    if name == "echo" || name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
+        return [builtin_param_record("args", "any", [], true, 0i64, true, "text to write (rest arguments)")]
+    }
+    if name == "alias" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, true, "alias name"),
+            builtin_param_record("expansion", "string", [], false, 1i64, true, "alias expansion"),
+        ]
+    }
+    if name == "exit" {
+        return [builtin_param_record("code", "long", [], false, 0i64, true, "exit status code")]
+    }
+    if name == "length" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "value whose length is taken")]
+    }
+    []
+}
+
+/// Returns the declared return type name for a core builtin (`"any"` when undeclared).
+pub fn builtin_return_type(name: str) -> str {
+    if name == "is-file" || name == "is-dir" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" {
+        return "bool"
+    }
+    if name == "complete-line" || name == "list-functions" || name == "list-modules" {
+        return "list"
+    }
+    if name == "get-function" || name == "get-module" || name == "get-work-info" || name == "mount-find" || name == "systemd-status" || name == "help-info" {
+        return "record"
+    }
+    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "read-file" || name == "pwd" || name == "cwd" || name == "history" {
+        return "any"
+    }
+    "any"
+}
+
 /// Builds the structured `Value.Record` returned by `get-function` and `list-functions --as-records` for a builtin function.
 pub fn builtin_introspect_record(name: str, module_name: str) -> Value {
+    let params = builtin_param_schemas(name.clone())
+    let parts: Vec<str> = []
+    for p in params.clone() {
+        match p {
+            .Record(pm) => {
+                let pn = match pm.lookup("name") { .Some(.Str(s)) => s, _ => "" }
+                let pt = match pm.lookup("type") { .Some(.Str(s)) => s, _ => "any" }
+                let hd = match pm.lookup("has_default") { .Some(.Bool(b)) => b, _ => false }
+                let seg = if hd { "${pn}: ${pt} = ..." } else { "${pn}: ${pt}" }
+                parts.push(seg)
+            },
+            _ => (),
+        }
+    }
     let rec: Map<str, Value> = Map.new()
     rec.insert("name", Value.Str(name.clone()))
     rec.insert("kind", Value.Str("builtin"))
     rec.insert("module", Value.Str(module_name.clone()))
-    rec.insert("signature", Value.Str(name.clone()))
-    rec.insert("return_type", Value.Str("any"))
-    rec.insert("params", Value.List([]))
+    rec.insert("signature", Value.Str("fn ${name}(${std.text.join(parts, ", ")})"))
+    rec.insert("return_type", Value.Str(builtin_return_type(name.clone())))
+    rec.insert("params", Value.List(params.clone()))
     rec.insert("help", Value.Str(format_builtin_help(name) ?? ""))
     rec.insert("examples", Value.List([]))
     Value.Record(rec)
@@ -694,5 +932,13 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "from-bytes" { return .Some("from-bytes <binary> — Interpret binary bytes as a UTF-8 string (lossy) (std/binary).") }
     if name == "slice-bytes" { return .Some("slice-bytes <binary> <offset> [length] — Subrange of a binary value (std/binary).") }
     if name == "concat-bytes" { return .Some("concat-bytes <binary...> — Concatenate two or more binary values (std/binary).") }
+    if name == "assert-ok" { return .Some("assert-ok <condition> [message] — Fail unless <condition> is true (std/assert; unambiguous alias of ok).") }
+    if name == "assert-true" { return .Some("assert-true <condition> [message] — Fail unless <condition> is true (std/assert).") }
+    if name == "assert-false" { return .Some("assert-false <condition> [message] — Fail unless <condition> is false (std/assert).") }
+    if name == "timeout" { return .Some("timeout <duration> <block> — Run <block> with <duration> (e.g. 500ms, 5s, 2m) as the external command timeout.") }
+    if name == "is-empty" { return .Some("is-empty <value> — Return true if <value> is empty (empty string/list/record, 0, false, or null).") }
+    if name == "is-not-empty" { return .Some("is-not-empty <value> — Return true if <value> is not empty.") }
+    if name == "parse-json" { return .Some("parse-json [text] — Parse JSON text into a value (std/json).") }
+    if name == "emit-json" { return .Some("emit-json [value] [--indent <n>] — Serialize a value as JSON (std/json).") }
     .None
 }

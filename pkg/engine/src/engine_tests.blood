@@ -4,6 +4,14 @@ priv fn test_opts() -> RunOptions {
     RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" }
 }
 
+priv fn rec_str(m: Map<str, Value>, k: str) -> str {
+    match m.lookup(k) { .Some(.Str(s)) => s.clone(), _ => "" }
+}
+
+priv fn rec_long(m: Map<str, Value>, k: str) -> i64 {
+    match m.lookup(k) { .Some(.Long(n)) => n, _ => 0i64 }
+}
+
 test "variables mutability and definite assignment" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
         let out = eval_source(r#"
@@ -2759,5 +2767,245 @@ println "$b64|$(from-bytes $raw)|$hx|$(from-bytes $back)|$dig|$($dig_pipe == $di
 "#, test_opts())?
         assert out.code == 0i32
         assert out.stdout == "aGVsbG8=|hello|68656c6c6f|hello|ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|true|xyz|y|yz|xyz!|xyz?|true|true\n"
+    }
+}
+
+test "check_source_all collects multiple check errors" {
+    let errs = check_source_all("let a: string\nprintln $$a\nlet b: string\nprintln $$b\nbreak\n")
+    assert errs.len() >= 3u64
+    for e in errs.clone() {
+        assert e.kind_name() == "check"
+        assert !e.error_message().is_empty()
+    }
+    let ok_errs = check_source_all("let x = 1\nprintln $$x\n")
+    assert ok_errs.is_empty()
+    let lex_errs = check_source_all("let s = \"unterminated\n")
+    assert lex_errs.len() == 1u64
+    assert lex_errs[0u64].clone().kind_name() == "lex"
+}
+
+test "error_json helpers produce structured machine-readable diagnostics" {
+    let lex = VshError.LexError { line: 3u64, col: 7u64, message: "bad char" }
+    let lj = lex.error_json()
+    assert lj.contains("\"kind\":\"lex\"")
+    assert lj.contains("\"code\":2")
+    assert lj.contains("\"line\":3")
+    assert lj.contains("\"col\":7")
+    assert lj.contains("\"message\":\"bad char\"")
+    assert lj.contains("\"trace\":[]")
+    let rt = VshError.RuntimeError { code: 42i64, message: "boom", trace: ["fn f".clone()] }
+    let rj = rt.error_json()
+    assert rj.contains("\"kind\":\"runtime\"")
+    assert rj.contains("\"code\":42")
+    assert rj.contains("fn f")
+    assert parse_duration_ms_str("500ms") == 500i64
+    assert parse_duration_ms_str("5s") == 5000i64
+    assert parse_duration_ms_str("2m") == 120000i64
+    assert parse_duration_ms_str("1h") == 3600000i64
+}
+
+test "inspect_source extracts declarations without executing side effects" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let src = "import std/json@^0.1.0\ntypedef User { name: string age: long? }\n@help(\"Greets\")\n@example(\"greet --name ted\")\nfn greet(@help(\"who\") @alias(\"n\") @index(0) name: string = \"world\", @in input: string = \"\") string { \"hi\" }\nwrite-file \"/work/pwned.txt\" \"x\"\nprintln \"side-effect\"\n"
+        let rec = inspect_source(src)?
+        match rec {
+            .Record(m) => {
+                match m.lookup("functions") {
+                    .Some(.List(fns)) => {
+                        assert fns.len() == 1u64
+                        match fns[0u64].clone() {
+                            .Record(fm) => {
+                                assert rec_str(fm, "name") == "greet"
+                                assert rec_str(fm, "help") == "Greets"
+                                match fm.lookup("params") {
+                                    .Some(.List(ps)) => {
+                                        assert ps.len() == 2u64
+                                        match ps[0u64].clone() {
+                                            .Record(pm) => {
+                                                assert rec_str(pm, "name") == "name"
+                                                assert rec_str(pm, "type") == "string"
+                                                assert rec_long(pm, "index") == 0i64
+                                            },
+                                            _ => assert false,
+                                        }
+                                    },
+                                    _ => assert false,
+                                }
+                            },
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+                match m.lookup("typedefs") {
+                    .Some(.List(tds)) => assert tds.len() == 1u64,
+                    _ => assert false,
+                }
+                match m.lookup("imports") {
+                    .Some(.List(imps)) => {
+                        assert imps.len() == 1u64
+                        match imps[0u64].clone() {
+                            .Record(im) => {
+                                assert rec_str(im, "path") == "std/json"
+                                assert rec_str(im, "version") == "^0.1.0"
+                            },
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists("/work/pwned.txt")?
+    }
+}
+
+test "builtin_introspect_record carries real param schemas" {
+    let names = ["cd", "read-file", "write-file", "protect", "unprotect", "list-functions", "get-function", "list-modules", "get-module", "register-completer", "complete-line", "test", "run-tests", "add-work", "queue-work", "progress-bar", "is-file", "is-dir", "is-empty", "is-not-empty", "help", "parse-json", "emit-json", "assert-ok"]
+    for n in names {
+        match builtin_introspect_record(n.clone(), "") {
+            .Record(m) => {
+                match m.lookup("params") {
+                    .Some(.List(ps)) => assert !ps.is_empty(),
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+    match builtin_introspect_record("read-file".clone(), "") {
+        .Record(m) => {
+            match m.lookup("params") {
+                .Some(.List(ps)) => {
+                    assert ps.len() == 2u64
+                    match ps[0u64].clone() {
+                        .Record(pm) => assert rec_str(pm, "name") == "path",
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert std_module_functions("assert").contains("assert-ok")
+    assert std_module_functions("assert").contains("assert-true")
+    assert std_module_functions("assert").contains("assert-false")
+}
+
+test "assert-ok assert-true assert-false aliases work with std/assert" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let out = eval_source("import std/assert\nassert-ok(true)\nassert-true(1 == 1)\nassert-false(1 == 2)\nassert-ok true\nvar failed = false\ntry { assert-true(false) } catch (err) { failed = true }\nvar failed2 = false\ntry { assert-false(true, \"nope\") } catch (err) { failed2 = true }\nprintln \"$$failed|$$failed2\"\n", test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "true|true\n"
+        // Without the import the aliases fail cleanly instead of silently passing.
+        let ungated = eval_source("var blocked = false\ntry { assert-ok(true) } catch (err) { blocked = true }\nprintln \"$$blocked\"\n", test_opts())?
+        assert ungated.stdout == "true\n"
+        // Result ok() remains available without the import.
+        let res = eval_source("let r = ok(42)\nprintln \"$(r.is_err())\"\n", test_opts())?
+        assert res.stdout == "false\n"
+    }
+}
+
+test "sandbox readonly-fs blocks writes redirects and mkdir" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", readonly_fs: true }
+        let w = try {
+            eval_source("write-file \"/work/x.txt\" \"hi\"\n", opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("sandbox: filesystem is read-only"),
+            _ => false,
+        }
+        assert w
+        assert !std.sys.Fs.exists("/work/x.txt")?
+        let r = try {
+            eval_source("println \"hi\" > /work/y.txt\n", opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("sandbox: filesystem is read-only"),
+            _ => false,
+        }
+        assert r
+        let mk = try {
+            eval_source("mkdir /work/newdir\n", opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("sandbox: filesystem is read-only"),
+            _ => false,
+        }
+        assert mk
+        assert !std.sys.Fs.exists("/work/newdir")?
+    }
+}
+
+test "sandbox allow-dir restricts reads writes and source" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work/allowed")?
+        std.sys.write_text("/work/secret.txt", "top secret\n")?
+        std.sys.write_text("/work/allowed/lib.vsh", "let lib_val := \"from-lib\"\n")?
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", allow_dirs: ["/work/allowed"] }
+        let ok_out = eval_source("write-file \"/work/allowed/ok.txt\" \"fine\"\n", opts.clone())?
+        assert ok_out.code == 0i32
+        assert std.sys.Fs.exists("/work/allowed/ok.txt")?
+        let bad_write = try {
+            eval_source("write-file \"/work/evil.txt\" \"x\"\n", opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("is outside allowed directories"),
+            _ => false,
+        }
+        assert bad_write
+        let bad_read = try {
+            eval_source("read-file \"/work/secret.txt\"\n", opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("is outside allowed directories"),
+            _ => false,
+        }
+        assert bad_read
+        let bad_source = try {
+            eval_source("source \"/work/secret.txt\"\n", opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("is outside allowed directories"),
+            _ => false,
+        }
+        assert bad_source
+        let good_source = eval_source("source \"/work/allowed/lib.vsh\"\nprintln \"$$lib_val\"\n", opts.clone())?
+        assert good_source.stdout == "from-lib\n"
+    }
+}
+
+test "sandbox no-exec blocks external commands and dry-run logs without executing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let noexec = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+        let blocked = try {
+            eval_source("ls /work\n", noexec)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("sandbox: external command execution is disabled"),
+            _ => false,
+        }
+        assert blocked
+        let dry = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("ls /work\n", dry.clone())?
+        assert dry_out.code == 0i32
+        assert dry_out.stderr.contains("[dry-run] ls")
+        let dry_write = eval_source("write-file \"/work/dry.txt\" \"x\"\nmkdir /work/drydir\n", dry.clone())?
+        assert dry_write.code == 0i32
+        assert dry_write.stderr.contains("[dry-run] write-file")
+        assert dry_write.stderr.contains("[dry-run] mkdir")
+        assert !std.sys.Fs.exists("/work/dry.txt")?
+        assert !std.sys.Fs.exists("/work/drydir")?
+    }
+}
+
+test "timeout builtin runs its block with a parsed duration" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let out = eval_source("let v = timeout(2s, { \"done\" })\nprintln \"$$v\"\n", test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "done\n"
     }
 }

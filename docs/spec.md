@@ -453,7 +453,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/workers`:** PowerShell-style background jobs and bounded worker queues: `add-work` (`--name`, `--arg`, `--start`), `start-work`, `wait-work` (`--all`), `cancel-work` (`--all`), `remove-work` (`--all`), `get-work-info` (returns job record with `id`, `name`, `state`, `result`, `error`, `exit_code`, `stdout`, `stderr`), and `queue-work` (`--concurrency` / `--workers` / `-c`, default `10`)
 - **`std/progress`** (also available via `import std/ansi`): Live `\r` terminal status updates, progress bars, and spinners: `status-line`, `clear-line`, `progress-bar` (`--width`, `--label`, `--fill`, `--empty`, `--done`), `spinner-frame` (`--style "line"|"dots"|"arrows"`, `--label`), `spinner-update`, and `spinner-done` (`--fail`)
 - **`std/help`:** Interactive & programmatic documentation generated from `@help`, `@desc`, `@example`, `@alias`, `@index`, and `@in` attributes: `help` (index of user functions & `std/*` modules), `help <fn>` (full function help), `help <fn> --param <name>` / `help <fn> -p <alias>` (focused parameter help), and `help-info <fn>` (structured record with `name`, `signature`, `help`, `examples`, and `params`)
-- **`std/assert`:** Test assertions: `ok(cond, message?)`, `fail(cond, message?)`, `assert-equal(left, right, message?)` (deep strict equality), `assert-not-equal(left, right, message?)`, `assert-throws(action, match?, message?)`, `assert-null(value, message?)`, `assert-not-null(value, message?)`, and `assert-type(value, type, message?)`
+- **`std/assert`:** Test assertions: `ok(cond, message?)`, `fail(cond, message?)`, the unambiguous aliases `assert-ok(cond, message?)` / `assert-true(cond, message?)` / `assert-false(cond, message?)` (usable alongside result `ok()`/`fail()`), `assert-equal(left, right, message?)` (deep strict equality), `assert-not-equal(left, right, message?)`, `assert-throws(action, match?, message?)`, `assert-null(value, message?)`, `assert-not-null(value, message?)`, and `assert-type(value, type, message?)`
 - **`std/keychain`:** Uniform cross-platform secret storage (see §8.1): `keychain-get(service, account)` → `secret` or `null`, `keychain-set(service, account, secret, --label <label>)`, `keychain-delete(service, account)` → `bool`, `keychain-exists(service, account)` → `bool`. Dispatches to the Linux Secret Service (libsecret FFI), the macOS Keychain (`/usr/bin/security`), or the Windows Credential Manager, depending on the host OS.
 - **`std/binary`:** Byte/text codec and digest utilities (see §8.2): `encode-base64`, `decode-base64`, `encode-hex`, `decode-hex`, `sha256` (hex digest), `to-bytes`, `from-bytes`, `slice-bytes(bin, offset, length?)`, `concat-bytes(bin1, bin2, ...)`.
 
@@ -674,8 +674,36 @@ Manage the store with `vsh trust [path]` (defaults to `./.vshrc`; a directory ar
 | `--noninteractive`, `--non-interactive` | Never prompt: forces non-interactive mode (`$IS_INTERACTIVE` false) and skips untrusted directory `.vshrc` files even on a TTY |
 | `--allow-dir-rc` | Load directory `.vshrc` files without trust for this run |
 | `trust` / `untrust` | `vsh trust [path]`, `vsh trust list`, `vsh untrust [path]` — manage the SHA-256 trust store (see above) |
+| `--error-format=json` (or `--error-format json`) | Machine-readable diagnostics: lex/parse/check/runtime errors print one JSON object to stderr (see below) |
+| `--readonly-fs` | Sandbox: block `write-file`, output redirections (`>`, `>>`, `2>`, `&>`), `mkdir`/`rm`/`cp`/`mv`/`touch`/`tee`/`ln`/`rmdir`, and `vsh pkg` mutations |
+| `--allow-dir <dir>` (repeatable) | Sandbox: restrict `read-file`/`write-file`, redirections, and `source` to paths inside `<dir>` |
+| `--no-exec` | Sandbox: block external OS command execution |
+| `--dry-run` | Sandbox: log external commands and writes to stderr as `[dry-run] <cmd> <args>` without performing them (exit 0) |
+| `--timeout <duration>` | Default external-command timeout (`500ms`, `5s`, `2m`, …), applied via `neotales.exec.Command.timeout_ms(...)` |
+| `check` / `inspect` / `test --json` | Structured JSON output for static checking, zero-execution inspection, and tests (see below) |
 
-Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `non_interactive`, `allow_dir_rc`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty). The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`. The effective interactive state is also exposed as the top-level read-only `$IS_INTERACTIVE` variable (bool), mirroring `$host.IS_INTERACTIVE`.
+Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `non_interactive`, `allow_dir_rc`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty), plus the sandbox fields `readonly_fs`, `allow_dirs`, `no_exec`, `dry_run`, and `timeout_ms` (all default off/empty/0, so existing embeddings are unaffected). Setting the environment variable `VSH_CLEAN=1` is equivalent to `--clean`. The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`. The effective interactive state is also exposed as the top-level read-only `$IS_INTERACTIVE` variable (bool), mirroring `$host.IS_INTERACTIVE`.
+
+### Machine-readable output, inspection & sandboxing (agent ergonomics)
+
+Tooling and AI agents should prefer these structured surfaces over scraping human text:
+
+- **`--error-format=json`** (also `--error-format json`, anywhere before `--`): every lex/parse/check/runtime failure prints a single JSON object to **stderr** and nothing else on that line: `{"kind":"lex|parse|check|runtime","code":<int>,"line":<int>,"col":<int>,"message":"...","trace":[...]}` (`line`/`col` are `0` for runtime errors; `trace` is empty except for runtime errors). Engine helpers: `VshError.error_json(err)`, `VshError.kind_name()/error_line()/error_col()/error_message()`, and `make_error_json(kind, code, line, col, message, trace)`.
+- **`vsh check <file> [--json]`**: `check_source_all(src) -> Vec<VshError>` (and `check_program_all`) collect **all** static errors instead of stopping at the first. With `--json` the command prints `{"ok":true|false,"file":"...","errors":[{"kind":"...","line":...,"col":...,"message":"..."}]}` to stdout and exits `0` when ok, else `2`. Without `--json`, all collected errors are printed (honoring `--error-format`).
+- **`vsh test --json [--clean] [paths...] [--filter <glob>]`**: prints `{"passed":N,"failed":N,"skipped":N,"total":N,"files":[{"file":"...","passed":N,"failed":N,"skipped":N,"results":[{"name":"...","status":"...","error":"..."}]}]}` to stdout and exits `0` iff `failed == 0`, else `1`. File-level failures (unreadable file, lex/parse/check/runtime error while loading) appear as a synthetic failed result named after the file.
+- **`vsh inspect <file> [--json]`**: zero-execution static inspection (`inspect_source`): the file is tokenized and parsed **only — never evaluated**, so top-level side effects (writes, commands, output) cannot happen. It extracts declared functions (`name`, `signature`, `params` with types/aliases/`@help`/`@example`/`@in`/`@index`, `return_type`, `@help`, `@example`), `typedef`s (`name`, `fields`), and imports (`path`, `version`, `names`). Default output is a human-readable summary; `--json` prints the structured record (plus `file`).
+- **Sandbox flags** (CLI flags and `RunOptions` fields, safe defaults off): `--readonly-fs` fails writes with `sandbox: filesystem is read-only`; `--allow-dir <dir>` (repeatable) fails out-of-tree reads/writes/`source` with `sandbox: path '<p>' is outside allowed directories`; `--no-exec` fails external spawning with `sandbox: external command execution is disabled` (in-process builtins and POSIX fallbacks are unaffected); `--dry-run` logs `[dry-run] <cmd> <args>` / write operations to stderr and returns success without executing or writing; `--timeout <duration>` sets the default external-command timeout. `VSH_CLEAN=1` is equivalent to `--clean`. The `timeout(duration, block)` builtin runs a block under a temporary external-command timeout.
+- **Builtin parameter schemas**: `get-function <name>` and `list-functions --as-records` return real structured `params` (name/type/aliases/`is_in`/`index`/`has_default`/help) for core builtins (`builtin_introspect_record` / `builtin_param_schemas` in `pkg/engine/src/help.blood`), instead of empty lists.
+- **`std/assert` aliases**: `assert-ok` / `assert-true` / `assert-false` join `ok`/`fail` in `std/assert` (`std_module_functions("assert")`), so scripts can use assertion `assert-ok(cond)` unambiguously alongside result-constructing `ok(value)`/`fail(err)`; the aliases require `import std/assert` like the other `assert-*` functions.
+
+```sh
+vsh check --json src/app.vsh                     # {"ok":false,"file":"...","errors":[...]} (exit 2)
+vsh inspect src/app.vsh --json                   # declared surface only; the file is never run
+vsh test --json --clean tests/                   # structured results (exit 0 iff no failures)
+vsh --no-exec -c 'ls' --error-format=json        # {"kind":"runtime",...,"message":"sandbox: external command execution is disabled",...}
+vsh --readonly-fs --dry-run --timeout 5s run app.vsh
+VSH_CLEAN=1 vsh -c 'println "$APP_ENV"'          # no profile/rc/dir-rc loaded
+```
 
 ### `vsh complete` (shell completion integration)
 
@@ -718,7 +746,7 @@ vsh --login script.vsh # script that explicitly opts into profile loading
   - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `semver`, `secret`, `list`, `slice`, `record`, `result`, `error`, `fn`, `null`, `undefined`).
   - `eval` — interpreter, scope/closures, `try`/`catch`/`result`, path traversal `$.`, command & option-flag dispatch.
   - `builtins` — core builtins, `std/*` modules, optional `vaelshell.posix` fallbacks (Windows-default).
-  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh check`, `vsh complete`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`).
+  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh check [--json]`, `vsh inspect [--json]`, `vsh test --json`, `vsh complete`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`, `--error-format=json`, and the `--readonly-fs`/`--allow-dir`/`--no-exec`/`--dry-run`/`--timeout` sandbox flags backed by `RunOptions`).
 
 ---
 

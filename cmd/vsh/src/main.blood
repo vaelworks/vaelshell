@@ -13,6 +13,33 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     }
 
     if !args.is_empty() && args[0] == "pkg" {
+        let pkg_ro = false
+        let pkg_dry = false
+        let pkg_err_json = false
+        let pi = 1u64
+        while pi < args.len() {
+            let pa = args[pi].clone()
+            if pa == "--readonly-fs" || pa == "--read-only-fs" { pkg_ro = true }
+            if pa == "--dry-run" { pkg_dry = true }
+            if pa == "--error-format=json" { pkg_err_json = true }
+            if pa == "--error-format" && pi + 1u64 < args.len() && args[pi + 1u64] == "json" { pkg_err_json = true }
+            pi += 1u64
+        }
+        let pkg_sub = if args.len() >= 2u64 { args[1].clone() } else { "" }
+        let pkg_mutating = pkg_sub == "add" || pkg_sub == "install" || pkg_sub == "update" || pkg_sub == "remove" || pkg_sub == "sync"
+        if pkg_mutating && pkg_ro {
+            if pkg_err_json {
+                write_err("${vaelshell.engine.make_error_json("runtime", 1i64, 0u64, 0u64, "sandbox: filesystem is read-only", [])}\n")
+            } else {
+                write_err("sandbox: filesystem is read-only\n")
+            }
+            return 1u8
+        }
+        if pkg_mutating && pkg_dry {
+            let joined = std.text.join(args.clone(), " ")
+            write_err("[dry-run] ${joined}\n")
+            return 0u8
+        }
         let rest: Vec<str> = []
         for idx in 1..args.len() { rest.push(args[idx].clone()) }
         return vaelshell.engine.run_pkg_cli(rest)
@@ -21,7 +48,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     if !args.is_empty() && args[0] == "test" {
         let rest: Vec<str> = []
         for idx in 1..args.len() { rest.push(args[idx].clone()) }
-        return run_test_cli(rest)
+        return run_test_cli(vaelshell.engine.RunOptions.default(), rest)
     }
 
     if !args.is_empty() && args[0] == "trust" {
@@ -37,14 +64,22 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     }
 
     let opts = vaelshell.engine.RunOptions.default()
+    for ep in neotales.os.env.vars_lossy() {
+        if ep.0 == "VSH_CLEAN" && (ep.1 == "1" || ep.1 == "true") {
+            opts.no_rc = true
+            opts.no_profile = true
+        }
+    }
     let mode = ""
     let target = ""
+    let error_json = false
+    let json_flag = false
 
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh> [--json]\n  vsh inspect <file.vsh> [--json]                    Zero-execution static inspection (never runs the file)\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>] [--json] [--clean]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n  --error-format=json      Print machine-readable JSON diagnostics to stderr (also '--error-format json')\n  --readonly-fs            Sandbox: block filesystem writes, output redirections, and pkg mutations\n  --allow-dir <dir>        Sandbox: restrict file reads/writes/source to <dir> (repeatable)\n  --no-exec                Sandbox: block external OS command execution\n  --dry-run                Sandbox: log external commands and writes to stderr without performing them\n  --timeout <duration>     Default external command timeout (e.g. 500ms, 5s, 2m)\n  (env) VSH_CLEAN=1        Equivalent to --clean (skips startup profiles/rc/dir-rc)\n\nMachine-readable output (for agents/tooling):\n  vsh check <file> --json        {\"ok\":bool,\"file\":\"...\",\"errors\":[{\"kind\",\"line\",\"col\",\"message\"}]} (exit 0/2)\n  vsh inspect <file> [--json]    Declared functions/typedefs/imports (tokenize+parse only; never executes)\n  vsh test --json [paths...]     {\"passed\",\"failed\",\"skipped\",\"total\",\"files\":[...]} (exit 0 if failed==0 else 1)\n  --error-format=json            {\"kind\":\"lex|parse|check|runtime\",\"code\",\"line\",\"col\",\"message\",\"trace\"} on stderr\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -93,6 +128,68 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             i += 1u64
             continue
         }
+        if a == "--error-format=json" || a.starts_with("--error-format=") {
+            error_json = a.ends_with("json")
+            i += 1u64
+            continue
+        }
+        if a == "--error-format" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh: --error-format requires a value (json or text)\n")
+                return 2u8
+            }
+            error_json = args[i + 1u64] == "json"
+            i += 2u64
+            continue
+        }
+        if a == "--json" {
+            json_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "--readonly-fs" || a == "--read-only-fs" {
+            opts.readonly_fs = true
+            i += 1u64
+            continue
+        }
+        if a == "--allow-dir" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh: --allow-dir requires a directory path\n")
+                return 2u8
+            }
+            opts.allow_dirs.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--allow-dir=") {
+            opts.allow_dirs.push(a[12u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--no-exec" {
+            opts.no_exec = true
+            i += 1u64
+            continue
+        }
+        if a == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+            continue
+        }
+        if a == "--timeout" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh: --timeout requires a duration (e.g. 500ms, 5s, 2m)\n")
+                return 2u8
+            }
+            opts.timeout_ms = vaelshell.engine.parse_duration_ms_str(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--timeout=") {
+            opts.timeout_ms = vaelshell.engine.parse_duration_ms_str(a[10u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
         if a == "--rc" {
             if i + 1u64 >= args.len() {
                 write_err("vsh: --rc requires a file path\n")
@@ -112,6 +209,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             for idx2 in (i + 1u64)..args.len() { rest.push(args[idx2].clone()) }
             return run_complete_cli(opts, rest)
         }
+        if a == "test" && mode.is_empty() {
+            let rest: Vec<str> = []
+            for idx2 in (i + 1u64)..args.len() { rest.push(args[idx2].clone()) }
+            return run_test_cli(opts, rest)
+        }
+        if a == "inspect" && mode.is_empty() {
+            mode = "inspect"
+            i += 1u64
+            continue
+        }
+        if (mode == "check" || mode == "inspect") && target.is_empty() && !a.starts_with("-") {
+            target = a.clone()
+            i += 1u64
+            continue
+        }
         if a == "--" {
             i += 1u64
             while i < args.len() {
@@ -130,14 +242,19 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             i += 2u64
             continue
         }
-        if (a == "run" || a == "check") && mode.is_empty() {
+        if a == "run" && mode.is_empty() {
             if i + 1u64 >= args.len() {
-                write_err("vsh: ${a} requires a file path\n")
+                write_err("vsh: run requires a file path\n")
                 return 2u8
             }
             mode = a.clone()
             target = args[i + 1u64].clone()
             i += 2u64
+            continue
+        }
+        if a == "check" && mode.is_empty() {
+            mode = a.clone()
+            i += 1u64
             continue
         }
         if mode.is_empty() {
@@ -157,39 +274,104 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     }
 
     if mode == "check" {
-        let src = std.sys.Fs.read_text(target) catch {
+        if target.is_empty() {
+            write_err("vsh: check requires a file path\n")
+            return 2u8
+        }
+        let read_err = ""
+        let src = std.sys.Fs.read_text(target.clone()) catch {
             std.sys.IoError { .. } => {
-                write_err("vsh: cannot read '${target}'\n")
-                return 1u8
+                read_err = "cannot read '${target}'"
+                ""
             },
             std.Malformed { .. } => {
-                write_err("vsh: invalid UTF-8 in '${target}'\n")
-                return 1u8
+                read_err = "invalid UTF-8 in '${target}'"
+                ""
             },
         }
-        let ok = try {
-            vaelshell.engine.check_source(src)?
-            true
+        if !read_err.is_empty() {
+            if json_flag {
+                let errs0: Vec<vaelshell.engine.VshError> = [vaelshell.engine.VshError.RuntimeError { code: 1i64, message: read_err.clone(), trace: [] }]
+                write_out("${check_errors_json(target.clone(), errs0)}\n")
+                return 2u8
+            }
+            write_err("vsh: ${read_err}\n")
+            return 1u8
+        }
+        let errs = vaelshell.engine.check_source_all(src.clone())
+        if json_flag {
+            write_out("${check_errors_json(target.clone(), errs.clone())}\n")
+            return if errs.is_empty() { 0u8 } else { 2u8 }
+        }
+        for e in errs.clone() {
+            emit_vsh_error(error_json, e.kind_name(), e.exit_code(), e.error_line(), e.error_col(), e.error_message(), error_trace_of(e.clone()))
+        }
+        return if errs.is_empty() { 0u8 } else { 2u8 }
+    }
+
+    if mode == "inspect" {
+        if target.is_empty() {
+            write_err("vsh: inspect requires a file path\n")
+            return 2u8
+        }
+        let read_err2 = ""
+        let src2 = std.sys.Fs.read_text(target.clone()) catch {
+            std.sys.IoError { .. } => {
+                read_err2 = "cannot read '${target}'"
+                ""
+            },
+            std.Malformed { .. } => {
+                read_err2 = "invalid UTF-8 in '${target}'"
+                ""
+            },
+        }
+        if !read_err2.is_empty() {
+            emit_vsh_error(error_json, "runtime", 1i64, 0u64, 0u64, read_err2.clone(), [])
+            return 1u8
+        }
+        let rec_opt: Option<vaelshell.engine.Value> = try {
+            Option.Some(vaelshell.engine.inspect_source(src2)?)
         } catch {
             vaelshell.engine.VshError.LexError { line, col, message } => {
-                write_err("lex error at ${line}:${col}: ${message}\n")
-                false
+                emit_vsh_error(error_json, "lex", 2i64, line, col, message.clone(), [])
+                Option.None
             },
             vaelshell.engine.VshError.ParseError { line, col, message } => {
-                write_err("parse error at ${line}:${col}: ${message}\n")
-                false
+                emit_vsh_error(error_json, "parse", 2i64, line, col, message.clone(), [])
+                Option.None
             },
             vaelshell.engine.VshError.CheckError { line, col, message } => {
-                write_err("check error at ${line}:${col}: ${message}\n")
-                false
+                emit_vsh_error(error_json, "check", 2i64, line, col, message.clone(), [])
+                Option.None
             },
-            vaelshell.engine.VshError.RuntimeError { code, message, .. } => {
-                write_err("runtime error (${code}): ${message}\n")
-                false
+            vaelshell.engine.VshError.RuntimeError { code, message, trace } => {
+                emit_vsh_error(error_json, "runtime", code, 0u64, 0u64, message.clone(), trace.clone())
+                Option.None
             },
-            vaelshell.engine.VshError.ExitSignal { .. } => true,
+            vaelshell.engine.VshError.ExitSignal { code } => {
+                emit_vsh_error(error_json, "runtime", code.to_i64(), 0u64, 0u64, "exit ${code}", [])
+                Option.None
+            },
         }
-        return if ok { 0u8 } else { 2u8 }
+        match rec_opt {
+            .Some(rv) => {
+                if json_flag {
+                    let out_rec = rv.clone()
+                    match out_rec.clone() {
+                        .Record(rm) => {
+                            rm.insert("file", vaelshell.engine.Value.Str(target.clone()))
+                            out_rec = vaelshell.engine.Value.Record(rm)
+                        },
+                        _ => (),
+                    }
+                    write_out("${vaelshell.engine.stringify_json_value(out_rec)}\n")
+                } else {
+                    write_out("${format_inspect_human(target.clone(), rv)}\n")
+                }
+                return 0u8
+            },
+            .None => return 2u8,
+        }
     }
 
     let source = if mode == "eval" {
@@ -213,19 +395,19 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         Option.Some(vaelshell.engine.eval_source(source, opts)?)
     } catch {
         vaelshell.engine.VshError.LexError { line, col, message } => {
-            write_err("lex error at ${line}:${col}: ${message}\n")
+            emit_vsh_error(error_json, "lex", 2i64, line, col, message.clone(), [])
             Option.None
         },
         vaelshell.engine.VshError.ParseError { line, col, message } => {
-            write_err("parse error at ${line}:${col}: ${message}\n")
+            emit_vsh_error(error_json, "parse", 2i64, line, col, message.clone(), [])
             Option.None
         },
         vaelshell.engine.VshError.CheckError { line, col, message } => {
-            write_err("check error at ${line}:${col}: ${message}\n")
+            emit_vsh_error(error_json, "check", 2i64, line, col, message.clone(), [])
             Option.None
         },
-        vaelshell.engine.VshError.RuntimeError { code, message, .. } => {
-            write_err("runtime error (${code}): ${message}\n")
+        vaelshell.engine.VshError.RuntimeError { code, message, trace } => {
+            emit_vsh_error(error_json, "runtime", code, 0u64, 0u64, message.clone(), trace.clone())
             Option.None
         },
         vaelshell.engine.VshError.ExitSignal { code } => {
@@ -444,6 +626,142 @@ priv fn write_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
+/// Extracts the trace lines from a `VshError` (empty for non-runtime errors).
+priv fn error_trace_of(err: vaelshell.engine.VshError) -> Vec<str> {
+    match err {
+        vaelshell.engine.VshError.RuntimeError { trace, .. } => trace.clone(),
+        _ => [],
+    }
+}
+
+/// Prints one diagnostic either as `--error-format=json` JSON or the legacy human-readable line.
+priv fn emit_vsh_error(json_flag: bool, kind: str, code: i64, line: u64, col: u64, message: str, trace: Vec<str>) needs { std.sys.Stdio } {
+    if json_flag {
+        write_err("${vaelshell.engine.make_error_json(kind.clone(), code, line, col, message.clone(), trace.clone())}\n")
+        return
+    }
+    if kind == "lex" {
+        write_err("lex error at ${line}:${col}: ${message}\n")
+    } else if kind == "parse" {
+        write_err("parse error at ${line}:${col}: ${message}\n")
+    } else if kind == "check" {
+        write_err("check error at ${line}:${col}: ${message}\n")
+    } else {
+        write_err("runtime error (${code}): ${message}\n")
+    }
+}
+
+/// Builds the `vsh check --json` object for `file` and its collected errors.
+priv fn check_errors_json(file: str, errs: Vec<vaelshell.engine.VshError>) -> str {
+    let err_vals: Vec<vaelshell.engine.Value> = []
+    for e in errs.clone() {
+        let em: Map<str, vaelshell.engine.Value> = Map.new()
+        em.insert("kind", vaelshell.engine.Value.Str(e.kind_name()))
+        em.insert("line", vaelshell.engine.Value.Long(e.error_line().to_i64()))
+        em.insert("col", vaelshell.engine.Value.Long(e.error_col().to_i64()))
+        em.insert("message", vaelshell.engine.Value.Str(e.error_message()))
+        err_vals.push(vaelshell.engine.Value.Record(em))
+    }
+    let top: Map<str, vaelshell.engine.Value> = Map.new()
+    top.insert("ok", vaelshell.engine.Value.Bool(errs.is_empty()))
+    top.insert("file", vaelshell.engine.Value.Str(file.clone()))
+    top.insert("errors", vaelshell.engine.Value.List(err_vals))
+    vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(top))
+}
+
+/// Formats an `inspect_source` record as a human-readable summary.
+priv fn format_inspect_human(file: str, rec: vaelshell.engine.Value) -> str {
+    let lines: Vec<str> = []
+    lines.push("file: ${file}")
+    match rec {
+        .Record(m) => {
+            match m.lookup("functions") {
+                .Some(.List(fns)) => {
+                    lines.push("functions (${fns.len()}):")
+                    for f in fns {
+                        match f {
+                            .Record(fm) => {
+                                let fname = match fm.lookup("name") { .Some(.Str(s)) => s, _ => "" }
+                                let sig = match fm.lookup("signature") { .Some(.Str(s)) => s, _ => fname.clone() }
+                                lines.push("  ${sig}")
+                                match fm.lookup("params") {
+                                    .Some(.List(params)) => {
+                                        for p in params {
+                                            match p {
+                                                .Record(pm) => {
+                                                    let pn = match pm.lookup("name") { .Some(.Str(s)) => s, _ => "" }
+                                                    let pt = match pm.lookup("type") { .Some(.Str(s)) => s, _ => "any" }
+                                                    lines.push("    ${pn}: ${pt}")
+                                                },
+                                                _ => (),
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+            match m.lookup("typedefs") {
+                .Some(.List(tds)) => {
+                    lines.push("typedefs (${tds.len()}):")
+                    for t in tds {
+                        match t {
+                            .Record(tm) => {
+                                let tn = match tm.lookup("name") { .Some(.Str(s)) => s, _ => "" }
+                                lines.push("  ${tn}")
+                                match tm.lookup("fields") {
+                                    .Some(.List(fields)) => {
+                                        for fld in fields {
+                                            match fld {
+                                                .Record(fm2) => {
+                                                    let fnm = match fm2.lookup("name") { .Some(.Str(s)) => s, _ => "" }
+                                                    let ft = match fm2.lookup("type") { .Some(.Str(s)) => s, _ => "any" }
+                                                    lines.push("    ${fnm}: ${ft}")
+                                                },
+                                                _ => (),
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+            match m.lookup("imports") {
+                .Some(.List(imps)) => {
+                    lines.push("imports (${imps.len()}):")
+                    for im in imps {
+                        match im {
+                            .Record(im2) => {
+                                let ip = match im2.lookup("path") { .Some(.Str(s)) => s, _ => "" }
+                                let iv = match im2.lookup("version") { .Some(.Str(s)) => s, _ => "" }
+                                if iv.is_empty() {
+                                    lines.push("  ${ip}")
+                                } else {
+                                    lines.push("  ${ip}@${iv}")
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+    std.text.join(lines, "\n")
+}
+
 priv fn discover_test_files(path: str, is_explicit: bool, mut out: Vec<str>) needs { std.sys.Fs } {
     let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
         Option.Some(std.sys.Fs.list(path)?)
@@ -472,15 +790,95 @@ priv fn discover_test_files(path: str, is_explicit: bool, mut out: Vec<str>) nee
     }
 }
 
-priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
+priv fn run_test_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
+    let base_opts = opts_in.clone()
+    for ep in neotales.os.env.vars_lossy() {
+        if ep.0 == "VSH_CLEAN" && (ep.1 == "1" || ep.1 == "true") {
+            base_opts.no_rc = true
+            base_opts.no_profile = true
+        }
+    }
     let filter = ""
+    let json_flag = false
     let paths: Vec<str> = []
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("Usage: vsh test [paths...] [--filter <glob>]\n")
+            write_out("Usage: vsh test [paths...] [--filter <glob>] [--json] [--clean]\n")
             return 0u8
+        }
+        if a == "--json" {
+            json_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "--clean" {
+            base_opts.no_rc = true
+            base_opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-rc" || a == "--norc" {
+            base_opts.no_rc = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-profile" || a == "--noprofile" {
+            base_opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--readonly-fs" || a == "--read-only-fs" {
+            base_opts.readonly_fs = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-exec" {
+            base_opts.no_exec = true
+            i += 1u64
+            continue
+        }
+        if a == "--dry-run" {
+            base_opts.dry_run = true
+            i += 1u64
+            continue
+        }
+        if a == "--allow-dir" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh test: --allow-dir requires a directory path\n")
+                return 2u8
+            }
+            base_opts.allow_dirs.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--allow-dir=") {
+            base_opts.allow_dirs.push(a[12u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--timeout" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh test: --timeout requires a duration\n")
+                return 2u8
+            }
+            base_opts.timeout_ms = vaelshell.engine.parse_duration_ms_str(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--timeout=") {
+            base_opts.timeout_ms = vaelshell.engine.parse_duration_ms_str(a[10u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--error-format" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--error-format=") {
+            i += 1u64
+            continue
         }
         if a == "--filter" || a == "-f" {
             if i + 1u64 >= args.len() {
@@ -511,80 +909,134 @@ priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     let total_passed = 0i64
     let total_failed = 0i64
     let total_skipped = 0i64
+    let file_records: Vec<vaelshell.engine.Value> = []
 
     for file in files {
+        let read_error = ""
         let src_opt: Option<str> = try {
             Option.Some(std.sys.Fs.read_text(file)?)
         } catch {
             std.sys.IoError { .. } => {
-                write_err("vsh test: cannot read '${file}'\n")
+                read_error = "cannot read '${file}'"
+                if !json_flag { write_err("vsh test: ${read_error}\n") }
                 total_failed += 1i64
                 Option.None
             },
             std.Malformed { .. } => {
-                write_err("vsh test: invalid UTF-8 in '${file}'\n")
+                read_error = "invalid UTF-8 in '${file}'"
+                if !json_flag { write_err("vsh test: ${read_error}\n") }
                 total_failed += 1i64
                 Option.None
             },
         }
+        if src_opt is .None {
+            let rm0: Map<str, vaelshell.engine.Value> = Map.new()
+            rm0.insert("name", vaelshell.engine.Value.Str(file.clone()))
+            rm0.insert("status", vaelshell.engine.Value.Str("failed"))
+            rm0.insert("error", vaelshell.engine.Value.Str(read_error.clone()))
+            let fr0: Map<str, vaelshell.engine.Value> = Map.new()
+            fr0.insert("file", vaelshell.engine.Value.Str(file.clone()))
+            fr0.insert("passed", vaelshell.engine.Value.Long(0i64))
+            fr0.insert("failed", vaelshell.engine.Value.Long(1i64))
+            fr0.insert("skipped", vaelshell.engine.Value.Long(0i64))
+            fr0.insert("results", vaelshell.engine.Value.List([vaelshell.engine.Value.Record(rm0)]))
+            file_records.push(vaelshell.engine.Value.Record(fr0))
+        }
         if src_opt is .Some(src) {
-            let opts = vaelshell.engine.RunOptions.default()
+            let opts = base_opts.clone()
             opts.script_file = file.clone()
+            let file_error = ""
+            let file_passed = 0i64
+            let file_failed = 0i64
+            let file_skipped = 0i64
+            let file_results: Vec<vaelshell.engine.Value> = []
             let res_opt: Option<vaelshell.engine.Value> = try {
                 Option.Some(vaelshell.engine.run_test_source(src, opts, filter)?)
             } catch {
                 vaelshell.engine.VshError.LexError { line, col, message } => {
-                    write_out("FAIL ${file}: lex error at ${line}:${col}: ${message}\n")
+                    file_error = "lex error at ${line}:${col}: ${message}"
+                    if !json_flag { write_out("FAIL ${file}: ${file_error}\n") }
                     total_failed += 1i64
                     Option.None
                 },
                 vaelshell.engine.VshError.ParseError { line, col, message } => {
-                    write_out("FAIL ${file}: parse error at ${line}:${col}: ${message}\n")
+                    file_error = "parse error at ${line}:${col}: ${message}"
+                    if !json_flag { write_out("FAIL ${file}: ${file_error}\n") }
                     total_failed += 1i64
                     Option.None
                 },
                 vaelshell.engine.VshError.CheckError { line, col, message } => {
-                    write_out("FAIL ${file}: check error at ${line}:${col}: ${message}\n")
+                    file_error = "check error at ${line}:${col}: ${message}"
+                    if !json_flag { write_out("FAIL ${file}: ${file_error}\n") }
                     total_failed += 1i64
                     Option.None
                 },
                 vaelshell.engine.VshError.RuntimeError { message, .. } => {
-                    write_out("FAIL ${file}: ${message}\n")
+                    file_error = message.clone()
+                    if !json_flag { write_out("FAIL ${file}: ${message}\n") }
                     total_failed += 1i64
                     Option.None
                 },
                 vaelshell.engine.VshError.ExitSignal { code } => {
                     if code != 0i32 {
-                        write_out("FAIL ${file}: exited with code ${code}\n")
+                        file_error = "exited with code ${code}"
+                        if !json_flag { write_out("FAIL ${file}: ${file_error}\n") }
                         total_failed += 1i64
                     }
                     Option.None
                 },
             }
             if res_opt is .Some(vaelshell.engine.Value.Record(m)) {
-                if m.lookup("passed") is .Some(vaelshell.engine.Value.Long(n)) { total_passed += n }
-                if m.lookup("failed") is .Some(vaelshell.engine.Value.Long(n)) { total_failed += n }
-                if m.lookup("skipped") is .Some(vaelshell.engine.Value.Long(n)) { total_skipped += n }
+                if m.lookup("passed") is .Some(vaelshell.engine.Value.Long(n)) { total_passed += n; file_passed = n }
+                if m.lookup("failed") is .Some(vaelshell.engine.Value.Long(n)) { total_failed += n; file_failed = n }
+                if m.lookup("skipped") is .Some(vaelshell.engine.Value.Long(n)) { total_skipped += n; file_skipped = n }
                 if m.lookup("results") is .Some(vaelshell.engine.Value.List(items)) {
-                    for it in items {
-                        if it is vaelshell.engine.Value.Record(rm) {
-                            let rname = if rm.lookup("name") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
-                            let rstatus = if rm.lookup("status") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
-                            let rerr = if rm.lookup("error") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
-                            if rstatus == "passed" {
-                                write_out("PASS ${rname}\n")
-                            } else if rstatus == "skipped" {
-                                write_out("SKIP ${rname}\n")
-                            } else {
-                                write_out("FAIL ${rname}: ${rerr}\n")
+                    file_results = items.clone()
+                    if !json_flag {
+                        for it in items {
+                            if it is vaelshell.engine.Value.Record(rm) {
+                                let rname = if rm.lookup("name") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
+                                let rstatus = if rm.lookup("status") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
+                                let rerr = if rm.lookup("error") is .Some(vaelshell.engine.Value.Str(s)) { s } else { "" }
+                                if rstatus == "passed" {
+                                    write_out("PASS ${rname}\n")
+                                } else if rstatus == "skipped" {
+                                    write_out("SKIP ${rname}\n")
+                                } else {
+                                    write_out("FAIL ${rname}: ${rerr}\n")
+                                }
                             }
                         }
                     }
                 }
+            } else {
+                file_failed = if file_error.is_empty() { 0i64 } else { 1i64 }
+                let rm9: Map<str, vaelshell.engine.Value> = Map.new()
+                rm9.insert("name", vaelshell.engine.Value.Str(file.clone()))
+                rm9.insert("status", vaelshell.engine.Value.Str("failed"))
+                rm9.insert("error", vaelshell.engine.Value.Str(file_error.clone()))
+                file_results = [vaelshell.engine.Value.Record(rm9)]
             }
+            let fr: Map<str, vaelshell.engine.Value> = Map.new()
+            fr.insert("file", vaelshell.engine.Value.Str(file.clone()))
+            fr.insert("passed", vaelshell.engine.Value.Long(file_passed))
+            fr.insert("failed", vaelshell.engine.Value.Long(file_failed))
+            fr.insert("skipped", vaelshell.engine.Value.Long(file_skipped))
+            fr.insert("results", vaelshell.engine.Value.List(file_results.clone()))
+            file_records.push(vaelshell.engine.Value.Record(fr))
         }
     }
 
-    write_out("${total_passed} passed, ${total_failed} failed, ${total_skipped} skipped\n")
+    if json_flag {
+        let top: Map<str, vaelshell.engine.Value> = Map.new()
+        top.insert("passed", vaelshell.engine.Value.Long(total_passed))
+        top.insert("failed", vaelshell.engine.Value.Long(total_failed))
+        top.insert("skipped", vaelshell.engine.Value.Long(total_skipped))
+        top.insert("total", vaelshell.engine.Value.Long(total_passed + total_failed + total_skipped))
+        top.insert("files", vaelshell.engine.Value.List(file_records.clone()))
+        write_out("${vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(top))}\n")
+    } else {
+        write_out("${total_passed} passed, ${total_failed} failed, ${total_skipped} skipped\n")
+    }
     if total_failed == 0i64 { 0u8 } else { 1u8 }
 }

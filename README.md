@@ -62,7 +62,7 @@ let raw = unprotect($blob, --key "k")                                         //
 - **`pkg/engine` (`vaelshell.engine`)**: Embeddable VaelShell lexer, parser, static checker, interpreter, formats (JSON/YAML/TOML/INI/CSV/TSV/SemVer), and `module.vshm` / `vsh pkg` loader.
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
-- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
+- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh inspect`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
 - **`editors/vscode`**: VS Code / Cursor / Windsurf language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`) with setup guides for Neovim, Helix, and Zed.
 
 ## Build & test
@@ -114,6 +114,24 @@ vsh --login            # login shell (profile + logout)
 vsh --clean            # no profile/rc/logout
 printf 'fn f() {\n  1\n}\nf\n' | ./vsh --clean   # multi-line input works piped too
 ```
+
+## AI-agent ergonomics: JSON diagnostics, inspection & sandboxing
+
+Agents and tooling can drive `vsh` through structured, machine-readable surfaces instead of scraping human text (see [docs/spec.md §10](docs/spec.md)):
+
+```sh
+vsh check --json src/app.vsh          # {"ok":false,"file":"...","errors":[{"kind","line","col","message"}]} — all errors, exit 0/2
+vsh inspect src/app.vsh --json        # declared functions/typedefs/imports; tokenize+parse ONLY, never executes the file
+vsh test --json --clean tests/        # {"passed","failed","skipped","total","files":[{...,"results":[...]}]} — exit 0 iff no failures
+vsh --no-exec -c 'ls' --error-format=json
+# stderr: {"kind":"runtime","code":1,"line":0,"col":0,"message":"sandbox: external command execution is disabled","trace":[]}
+```
+
+- **`--error-format=json`** (also `--error-format json`): lex/parse/check/runtime failures print one JSON object (`kind`/`code`/`line`/`col`/`message`/`trace`) to stderr.
+- **`vsh check --json`** collects every static error (`check_source_all`) instead of stopping at the first.
+- **Sandbox flags** (also `RunOptions` fields `readonly_fs`, `allow_dirs`, `no_exec`, `dry_run`, `timeout_ms`, all safe-defaulted off): `--readonly-fs` blocks writes, output redirections, mutating commands (`mkdir`/`rm`/`cp`/`mv`/`touch`/`tee`/`ln`/`rmdir`), and `vsh pkg` mutations; `--allow-dir <dir>` (repeatable) confines reads/writes/`source` to allowed trees; `--no-exec` blocks external command spawning; `--dry-run` logs `[dry-run] <cmd> <args>` to stderr without performing anything; `--timeout <duration>` (e.g. `500ms`, `5s`, `2m`) sets the default external-command timeout (also available in-script via `timeout(dur, { ... })`). `VSH_CLEAN=1` is equivalent to `--clean`.
+- **Builtin schemas:** `get-function` / `list-functions --as-records` return real parameter metadata (`name`, `type`, `aliases`, `is_in`, `index`, `has_default`, `help`) for core builtins.
+- **`std/assert` aliases:** `assert-ok` / `assert-true` / `assert-false` sit alongside `ok`/`fail`, so assertion-style checks are unambiguous next to result-constructing `ok(value)`/`fail(err)`.
 
 ## Milestones & TODO
 

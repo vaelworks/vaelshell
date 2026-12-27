@@ -10,6 +10,8 @@ priv struct Checker {
     scopes: Vec<Map<str, VarInfo>>,
     loop_depth: u64,
     switch_depth: u64,
+    collect: bool,
+    errors: Vec<VshError>,
 }
 
 /// Runs static / load-time checks on a parsed VaelShell program (`vsh check`).
@@ -18,6 +20,8 @@ pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
         scopes: [Map.new()],
         loop_depth: 0u64,
         switch_depth: 0u64,
+        collect: false,
+        errors: [],
     }
     c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
     c.define_var("SCRIPT_FILE", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
@@ -36,8 +40,79 @@ pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
         }
     }
     for s in stmts {
-        c.check_stmt(s)?
+        c.check_stmt_maybe(s)?
     }
+}
+
+/// Runs static checks collecting every error instead of stopping at the first (`vsh check --json`).
+pub fn check_program_all(stmts: Vec<Stmt>) -> Vec<VshError> {
+    let c = Checker {
+        scopes: [Map.new()],
+        loop_depth: 0u64,
+        switch_depth: 0u64,
+        collect: true,
+        errors: [],
+    }
+    c.define_var("args", VarInfo { kind: .Let, assigned: true, type_hint: .None })
+    c.define_var("SCRIPT_FILE", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
+    c.define_var("SCRIPT_DIR", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
+    c.define_var("IS_INTERACTIVE", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("bool")) })
+    c.define_var("host", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    c.define_var("globals", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    c.define_var("builtin", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    for s in stmts {
+        match s {
+            .FnDecl { name, .. } => {
+                c.define_var(name.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+            },
+            .ExportDecl { decl, .. } => {
+                match decl.get() {
+                    .FnDecl { name, .. } => {
+                        c.define_var(name.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    for s in stmts {
+        c.check_stmt_collect(s)
+    }
+    c.errors.clone()
+}
+
+/// Parses and statically checks `src`, returning every lex/parse/check error found (empty when valid).
+pub fn check_source_all(src: str) -> Vec<VshError> {
+    let errors: Vec<VshError> = []
+    let stmts: Vec<Stmt> = try {
+        parse_program(src)?
+    } catch {
+        VshError.LexError { line, col, message } => {
+            errors.push(VshError.LexError { line: line, col: col, message: message })
+            []
+        },
+        VshError.ParseError { line, col, message } => {
+            errors.push(VshError.ParseError { line: line, col: col, message: message })
+            []
+        },
+        VshError.CheckError { line, col, message } => {
+            errors.push(VshError.CheckError { line: line, col: col, message: message })
+            []
+        },
+        VshError.RuntimeError { code, message, trace } => {
+            errors.push(VshError.RuntimeError { code: code, message: message, trace: trace })
+            []
+        },
+        VshError.ExitSignal { code } => {
+            errors.push(VshError.ExitSignal { code: code })
+            []
+        },
+    }
+    if !errors.is_empty() {
+        return errors
+    }
+    check_program_all(stmts)
 }
 
 priv fn Checker.push_scope(mut c: Checker) {
@@ -66,6 +141,38 @@ priv fn Checker.lookup_var(c: Checker, name: str) -> Option<VarInfo> {
         }
     }
     .None
+}
+
+priv fn Checker.check_stmt_collect(mut c: Checker, stmt: Stmt) {
+    let saved_depth = c.scopes.len()
+    let saved_loop = c.loop_depth
+    let saved_switch = c.switch_depth
+    let err_opt: Option<VshError> = try {
+        c.check_stmt(stmt)?
+        Option.None
+    } catch {
+        VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+        VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+        VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
+    }
+    while c.scopes.len() > saved_depth {
+        c.pop_scope()
+    }
+    c.loop_depth = saved_loop
+    c.switch_depth = saved_switch
+    if err_opt is .Some(e) {
+        c.errors.push(e)
+    }
+}
+
+priv fn Checker.check_stmt_maybe(mut c: Checker, stmt: Stmt) fails { VshError } {
+    if c.collect {
+        c.check_stmt_collect(stmt)
+        return
+    }
+    c.check_stmt(stmt)?
 }
 
 priv fn Checker.mark_assigned(mut c: Checker, name: str, line: u64, col: u64) fails { VshError } {
@@ -141,7 +248,7 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
             c.check_expr(value, line, col)?
         },
         .ExportDecl { decl, .. } => {
-            c.check_stmt(decl.get())?
+            c.check_stmt_maybe(decl.get())?
         },
         .UnsetStmt { name, line, col } => {
             if name == "env" {
@@ -174,24 +281,24 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
                 fail .CheckError { line: line, col: col, message: "function '${name}' may have at most one [in] parameter" }
             }
             for s in body {
-                c.check_stmt(s)?
+                c.check_stmt_maybe(s)?
             }
             c.pop_scope()
         },
         .IfStmt { cond, then_body, else_ifs, else_body, line, col } => {
             c.check_expr(cond, line, col)?
             c.push_scope()
-            for s in then_body { c.check_stmt(s)? }
+            for s in then_body { c.check_stmt_maybe(s)? }
             c.pop_scope()
             for pair in else_ifs {
                 c.check_expr(pair.0, line, col)?
                 c.push_scope()
-                for s in pair.1 { c.check_stmt(s)? }
+                for s in pair.1 { c.check_stmt_maybe(s)? }
                 c.pop_scope()
             }
             if else_body is .Some(eb) {
                 c.push_scope()
-                for s in eb { c.check_stmt(s)? }
+                for s in eb { c.check_stmt_maybe(s)? }
                 c.pop_scope()
             }
         },
@@ -203,12 +310,12 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
                     c.check_expr(lbl, line, col)?
                 }
                 c.push_scope()
-                for s in arm.body { c.check_stmt(s)? }
+                for s in arm.body { c.check_stmt_maybe(s)? }
                 c.pop_scope()
             }
             if default_body is .Some(db) {
                 c.push_scope()
-                for s in db { c.check_stmt(s)? }
+                for s in db { c.check_stmt_maybe(s)? }
                 c.pop_scope()
             }
             c.switch_depth -= 1u64
@@ -221,7 +328,7 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
                 c.define_var(iv.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
             }
             c.define_var(item_var.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
-            for s in body { c.check_stmt(s)? }
+            for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
             c.loop_depth -= 1u64
         },
@@ -229,19 +336,19 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
             c.check_expr(cond, line, col)?
             c.loop_depth += 1u64
             c.push_scope()
-            for s in body { c.check_stmt(s)? }
+            for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
             c.loop_depth -= 1u64
         },
         .TryCatchStmt { try_body, catch_var, catch_body, .. } => {
             c.push_scope()
-            for s in try_body { c.check_stmt(s)? }
+            for s in try_body { c.check_stmt_maybe(s)? }
             c.pop_scope()
             c.push_scope()
             if catch_var is .Some(cv) {
                 c.define_var(cv.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("error")) })
             }
-            for s in catch_body { c.check_stmt(s)? }
+            for s in catch_body { c.check_stmt_maybe(s)? }
             c.pop_scope()
         },
         .ReturnStmt { value, line, col } => {
@@ -266,7 +373,7 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
         },
         .BlockStmt { body, .. } => {
             c.push_scope()
-            for s in body { c.check_stmt(s)? }
+            for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
         },
         .ImportStmt { .. } => (),
@@ -370,12 +477,12 @@ priv fn Checker.check_expr(mut c: Checker, expr: Expr, line: u64, col: u64) fail
         },
         .TryResult(body) => {
             c.push_scope()
-            for s in body { c.check_stmt(s)? }
+            for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
         },
         .BlockExpr(body) => {
             c.push_scope()
-            for s in body { c.check_stmt(s)? }
+            for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
         },
         .ClosureExpr { params, body } => {
@@ -383,7 +490,7 @@ priv fn Checker.check_expr(mut c: Checker, expr: Expr, line: u64, col: u64) fail
             for pn in params {
                 c.define_var(pn.clone(), VarInfo { kind: .Let, assigned: true, type_hint: .None })
             }
-            for s in body { c.check_stmt(s)? }
+            for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
         },
         .Ternary { cond, then_expr, else_expr } => {
@@ -402,4 +509,71 @@ priv fn Checker.check_expr(mut c: Checker, expr: Expr, line: u64, col: u64) fail
         },
         _ => (),
     }
+}
+
+/// Zero-execution static inspection: tokenizes and parses `src` only (never evaluates it) and
+/// returns `{functions, typedefs, imports}` records describing the declared surface.
+pub fn inspect_source(src: str) -> Value fails { VshError } {
+    let stmts = parse_program(src)?
+    let fn_vals: Vec<Value> = []
+    let td_vals: Vec<Value> = []
+    let imp_vals: Vec<Value> = []
+    for s in stmts {
+        match s {
+            .FnDecl { name, attrs, params, return_type, .. } => {
+                let uf = FnDef { name: name.clone(), attrs: attrs.clone(), params: params.clone(), return_type: return_type.clone(), body: [], module_id: "" }
+                fn_vals.push(user_func_introspect_record(name.clone(), uf))
+            },
+            .ExportDecl { decl, .. } => {
+                match decl.get() {
+                    .FnDecl { name, attrs, params, return_type, .. } => {
+                        let uf2 = FnDef { name: name.clone(), attrs: attrs.clone(), params: params.clone(), return_type: return_type.clone(), body: [], module_id: "" }
+                        fn_vals.push(user_func_introspect_record(name.clone(), uf2))
+                    },
+                    .Typedef { name, fields, .. } => {
+                        let field_vals: Vec<Value> = []
+                        for (fname, ftype) in fields {
+                            let fm: Map<str, Value> = Map.new()
+                            fm.insert("name", Value.Str(fname.clone()))
+                            fm.insert("type", Value.Str(TypeHint.display(ftype)))
+                            field_vals.push(Value.Record(fm))
+                        }
+                        let tm: Map<str, Value> = Map.new()
+                        tm.insert("name", Value.Str(name.clone()))
+                        tm.insert("fields", Value.List(field_vals))
+                        td_vals.push(Value.Record(tm))
+                    },
+                    _ => (),
+                }
+            },
+            .Typedef { name, fields, .. } => {
+                let field_vals2: Vec<Value> = []
+                for (fname2, ftype2) in fields {
+                    let fm2: Map<str, Value> = Map.new()
+                    fm2.insert("name", Value.Str(fname2.clone()))
+                    fm2.insert("type", Value.Str(TypeHint.display(ftype2)))
+                    field_vals2.push(Value.Record(fm2))
+                }
+                let tm2: Map<str, Value> = Map.new()
+                tm2.insert("name", Value.Str(name.clone()))
+                tm2.insert("fields", Value.List(field_vals2))
+                td_vals.push(Value.Record(tm2))
+            },
+            .ImportStmt { path, version, names, .. } => {
+                let name_vals: Vec<Value> = []
+                for n in names { name_vals.push(Value.Str(n.clone())) }
+                let im: Map<str, Value> = Map.new()
+                im.insert("path", Value.Str(path.clone()))
+                im.insert("version", Value.Str(version.clone()))
+                im.insert("names", Value.List(name_vals))
+                imp_vals.push(Value.Record(im))
+            },
+            _ => (),
+        }
+    }
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("functions", Value.List(fn_vals))
+    rec.insert("typedefs", Value.List(td_vals))
+    rec.insert("imports", Value.List(imp_vals))
+    Value.Record(rec)
 }
