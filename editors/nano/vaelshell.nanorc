@@ -1,0 +1,63 @@
+# VaelShell (.vsh, .vshm) syntax highlighting for GNU Nano.
+# Install: include "~/.nano/vaelshell.nanorc" in ~/.nanorc (see README.md).
+syntax "vaelshell" "\.vshm?$"
+header "^#!.*\bvsh\b"
+comment "//"
+
+# Comments (line and block)
+icolor brightblack "//.*$"
+icolor brightblack "/\*([^*]|\*[^/])*\*/"
+
+# Strings: double-quoted (interpolated), single-quoted, backtick templates
+icolor yellow ""([^"\\]|\\.)*""
+icolor yellow "'[^']*'"
+icolor yellow "`[^`]*`"
+
+# Heredoc openers: <<EOF, <<'EOF', <<"EOF", <<-EOF
+icolor cyan "<<-?('|\")?[A-Za-z_][A-Za-z0-9_]*('|\")?\b"
+
+# Function / typedef declarations
+icolor brightcyan "\<fn\>[[:space:]]+[A-Za-z_][A-Za-z0-9_-]*"
+icolor brightcyan "\<typedef\>[[:space:]]+[A-Za-z_][A-Za-z0-9_-]*"
+
+# Builtin namespace and module import paths (std/*, win/*, linux/*, darwin/*)
+icolor brightmagenta "\<builtin\>:[A-Za-z_][A-Za-z0-9_-]*"
+icolor brightmagenta "\<(std|win|linux|darwin)/[A-Za-z_][A-Za-z0-9_-]*(/[A-Za-z_][A-Za-z0-9_-]*)*"
+
+# Attributes: @help, @example, @alias, @index, @in, @desc, @tab
+icolor brightmagenta "@(help|example|alias|index|in|desc|tab)\b"
+
+# Keywords
+icolor brightcyan "\<(var|let|const|fn|typedef)\>"
+icolor brightcyan "\<(if|else|switch|case|default|fallthrough|match|for|in|while|break|continue|return|try|catch|defer)\>"
+icolor brightcyan "\<(import|export|unset|module|source)\>"
+
+# Types
+icolor brightgreen "\<(string|long|double|bool|binary|duration|datetime|list|record|object|slice|secret|result|error|any|void|semver|block)\>"
+
+# Boolean / null literals
+icolor red "\<(true|false|null|undefined)\>"
+
+# Reserved globals, then ordinary $variables
+icolor brightred "\$(env|host|globals|args|PWD|CWD|LAST_EXIT_CODE|SCRIPT_DIR|SCRIPT_FILE|IS_INTERACTIVE)\b"
+icolor red "\$[A-Za-z_][A-Za-z0-9_]*"
+
+# Durations, floats, hex and decimal integers (durations before plain integers)
+icolor magenta "\b[0-9]+(ms|s|m|h)\b"
+icolor magenta "\b[0-9]+\.[0-9]+\b"
+icolor magenta "\b0x[0-9A-Fa-f]+\b"
+icolor magenta "\b[0-9]+\b"
+
+# CLI flags
+icolor brightblue "(^|[[:space:]])--[A-Za-z][A-Za-z0-9-]*"
+icolor brightblue "(^|[[:space:]])-[A-Za-z]\b"
+
+# Operators: pipes, redirects, assignment, arrows, ranges, logic, comparison, arithmetic
+icolor cyan "2>&1|1>&2|&>>|&>|2>>|2>|<<<|<<|>>|>|<"
+icolor cyan ":="
+icolor cyan "=>"
+icolor cyan "\.\.\.|\.\.=|\.\."
+icolor cyan "&&|\|\||!"
+icolor cyan "\|"
+icolor cyan "==|!=|<=|>="
+icolor cyan "[+\-*/%=?:]"

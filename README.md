@@ -80,7 +80,13 @@ let raw = unprotect($blob, --key "k")                                         //
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
 - **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh inspect`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
-- **`editors/vscode`**: VS Code / Cursor / Windsurf language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`) with setup guides for Neovim, Helix, and Zed.
+- **`editors/`**: Editor integrations for VaelShell under `editors/` (all six):
+  - **`editors/vscode`**: VS Code, Cursor, Windsurf, and VSCodium language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`), with setup guides for Neovim, Helix, and Zed.
+  - **`editors/fresh`**: Fresh (`sinelaw/fresh`) language pack — `grammars/vaelshell.sublime-syntax` grammar, `fresh.language` comment/indent rules, and `vsh lsp` (`autoStart`) wiring.
+  - **`editors/ttt`**: TTT (`eugenioenko/ttt`) — synced TextMate grammar copy (`vaelshell.tmLanguage.json`) with TextMate + `vsh lsp` registration instructions.
+  - **`editors/nano`**: GNU Nano — `vaelshell.nanorc` syntax highlighting for `.vsh`/`.vshm`.
+  - **`editors/neovim`**: Neovim — `ftdetect`, full `syntax/vaelshell.vim`, and `ftplugin` starting `vsh lsp` via `vim.lsp.start`.
+  - **`editors/zed`**: Zed — dev-extension manifest (`extension.toml`) and language config (`languages/vaelshell/config.toml`) registering `vaelshell` + `vaelshell-lsp`.
 
 ## Build & test
 

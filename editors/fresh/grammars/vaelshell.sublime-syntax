@@ -1,0 +1,185 @@
+%YAML 1.2
+---
+name: VaelShell
+file_extensions:
+  - vsh
+  - vshm
+scope: source.vsh
+contexts:
+  main:
+    - include: "#shebang"
+    - include: "#comments"
+    - include: "#heredocs"
+    - include: "#attributes"
+    - include: "#declarations"
+    - include: "#strings"
+    - include: "#builtin-prefix"
+    - include: "#module-paths"
+    - match: "\\b(var|let|const|fn|typedef)\\b"
+      scope: keyword.declaration.vsh
+    - match: "\\b(if|else|switch|case|default|fallthrough|match|for|in|while|break|continue|return|try|catch|defer)\\b"
+      scope: keyword.control.vsh
+    - match: "\\b(import|export|unset|module|source)\\b"
+      scope: keyword.other.module.vsh
+    - match: "\\b(true|false)\\b"
+      scope: constant.language.boolean.vsh
+    - match: "\\b(null|undefined)\\b"
+      scope: constant.language.null.vsh
+    - match: "\\b(string|long|double|bool|binary|duration|datetime|list|record|object|slice|secret|result|error|any|void|semver|block)\\b"
+      scope: support.type.primitive.vsh
+    - match: "\\$(env|host|globals|args|PWD|CWD|LAST_EXIT_CODE|SCRIPT_DIR|SCRIPT_FILE|IS_INTERACTIVE)\\b"
+      scope: variable.language.reserved.vsh
+    - match: "\\$[A-Za-z_][A-Za-z0-9_]*"
+      scope: variable.other.vsh
+    - match: "\\b[0-9]+(?:ms|s|m|h)\\b"
+      scope: constant.numeric.duration.vsh
+    - match: "\\b[0-9]+\\.[0-9]+\\b"
+      scope: constant.numeric.float.vsh
+    - match: "\\b(?:0x[0-9A-Fa-f]+|[0-9]+)\\b"
+      scope: constant.numeric.integer.vsh
+    - match: "(?<=\\s|^)--[A-Za-z][A-Za-z0-9-]*"
+      scope: variable.parameter.option.long.vsh
+    - match: "(?<=\\s|^)-[A-Za-z]\\b"
+      scope: variable.parameter.option.short.vsh
+    - match: "2>&1|1>&2|&>>|&>|2>>|2>|<<<|<<|>>|>|<"
+      scope: keyword.operator.redirect.vsh
+    - match: ":=|\\+=|-="
+      scope: keyword.operator.assignment.vsh
+    - match: "=>"
+      scope: keyword.operator.arrow.vsh
+    - match: "\\.\\.\\.|\\.\\.=|\\.\\."
+      scope: keyword.operator.range.vsh
+    - match: "&&|\\|\\||!"
+      scope: keyword.operator.logical.vsh
+    - match: "\\|"
+      scope: keyword.operator.pipe.vsh
+    - match: "==|!=|<=|>="
+      scope: keyword.operator.comparison.vsh
+    - match: "[+\\-*/%=?:]"
+      scope: keyword.operator.arithmetic.vsh
+  shebang:
+    - match: "\\A#!.*$"
+      scope: comment.line.number-sign.shebang.vsh
+  comments:
+    - match: "//.*$"
+      scope: comment.line.double-slash.vsh
+    - match: "/\\*"
+      scope: punctuation.definition.comment.begin.vsh
+      push:
+        - meta_scope: comment.block.vsh
+        - match: "\\*/"
+          scope: punctuation.definition.comment.end.vsh
+          pop: true
+  attributes:
+    - match: "@(help|example|alias|index|in|desc|tab)\\b"
+      scope: entity.other.attribute-name.vsh
+  declarations:
+    - match: "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_-]*)"
+      captures:
+        1: "scope: keyword.declaration.function.vsh"
+        2: "scope: entity.name.function.vsh"
+    - match: "\\b(typedef)\\s+([A-Za-z_][A-Za-z0-9_-]*)"
+      captures:
+        1: "scope: keyword.declaration.type.vsh"
+        2: "scope: entity.name.type.vsh"
+  builtin-prefix:
+    - match: "\\b(builtin)(:)([A-Za-z_][A-Za-z0-9_-]*)"
+      captures:
+        1: "scope: keyword.other.builtin.vsh"
+        2: "scope: punctuation.separator.colon.vsh"
+        3: "scope: support.function.builtin.vsh"
+  module-paths:
+    - match: "\\b((?:std|win|linux|darwin)/)([A-Za-z_][A-Za-z0-9_-]*(?:/[A-Za-z_][A-Za-z0-9_-]*)*)(?:@[^\\s]+)?"
+      captures:
+        1: "scope: support.namespace.module.vsh"
+        2: "scope: entity.name.module.vsh"
+  heredocs:
+    - match: "<<(-?)'([A-Za-z_][A-Za-z0-9_]*)'"
+      captures:
+        1: "scope: keyword.operator.redirect.vsh"
+        2: "scope: entity.name.tag.heredoc.vsh"
+      push:
+        - meta_scope: string.unquoted.heredoc.vsh
+        - match: "^[ \\t]*\\2[ \\t]*$"
+          scope: entity.name.tag.heredoc.vsh
+          pop: true
+        - include: "#string-escapes"
+    - match: "<<(-?)\"([A-Za-z_][A-Za-z0-9_]*)\""
+      captures:
+        1: "scope: keyword.operator.redirect.vsh"
+        2: "scope: entity.name.tag.heredoc.vsh"
+      push:
+        - meta_scope: string.unquoted.heredoc.vsh
+        - match: "^[ \\t]*\\2[ \\t]*$"
+          scope: entity.name.tag.heredoc.vsh
+          pop: true
+        - include: "#string-escapes"
+    - match: "<<(-?)([A-Za-z_][A-Za-z0-9_]*)"
+      captures:
+        1: "scope: keyword.operator.redirect.vsh"
+        2: "scope: entity.name.tag.heredoc.vsh"
+      push:
+        - meta_scope: string.unquoted.heredoc.vsh
+        - match: "^[ \\t]*\\2[ \\t]*$"
+          scope: entity.name.tag.heredoc.vsh
+          pop: true
+        - include: "#string-escapes"
+        - include: "#string-interpolation"
+  strings:
+    - match: "'"
+      scope: punctuation.definition.string.begin.vsh
+      push:
+        - meta_scope: string.quoted.single.vsh
+        - match: "'"
+          scope: punctuation.definition.string.end.vsh
+          pop: true
+    - match: "\""
+      scope: punctuation.definition.string.begin.vsh
+      push:
+        - meta_scope: string.quoted.double.vsh
+        - match: "\""
+          scope: punctuation.definition.string.end.vsh
+          pop: true
+        - include: "#string-escapes"
+        - include: "#string-interpolation"
+    - match: "`"
+      scope: punctuation.definition.string.begin.vsh
+      push:
+        - meta_scope: string.template.backtick.vsh
+        - match: "`"
+          scope: punctuation.definition.string.end.vsh
+          pop: true
+        - include: "#string-escapes"
+        - include: "#string-interpolation"
+  string-escapes:
+    - match: "\\\\(?:[ntr\"'`$\\\\e]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})"
+      scope: constant.character.escape.vsh
+  string-interpolation:
+    - match: "\\$\\{"
+      scope: punctuation.section.embedded.begin.vsh
+      push:
+        - meta_scope: meta.embedded.expression.vsh
+        - match: "\\}"
+          scope: punctuation.section.embedded.end.vsh
+          pop: true
+        - include: "#main"
+    - match: "\\$\\["
+      scope: punctuation.section.embedded.begin.vsh
+      push:
+        - meta_scope: meta.embedded.expression.vsh
+        - match: "\\]"
+          scope: punctuation.section.embedded.end.vsh
+          pop: true
+        - include: "#main"
+    - match: "\\$\\("
+      scope: punctuation.section.embedded.begin.vsh
+      push:
+        - meta_scope: meta.embedded.command.vsh
+        - match: "\\)"
+          scope: punctuation.section.embedded.end.vsh
+          pop: true
+        - include: "#main"
+    - match: "\\$(env|host|globals|args|PWD|CWD|LAST_EXIT_CODE|SCRIPT_DIR|SCRIPT_FILE|IS_INTERACTIVE)\\b"
+      scope: variable.language.reserved.vsh
+    - match: "\\$[A-Za-z_][A-Za-z0-9_]*"
+      scope: variable.other.vsh
