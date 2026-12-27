@@ -1,13 +1,13 @@
 namespace vaelshell.cli
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, vaelshell.engine.VshLibsecret } {
+    provide { std.sys.Host, neotales.os.Sys, neotales.linux.libsecret.Sys, neotales.linux.libsecret.SecretStore.Live, neotales.os.keyring.Keyring.Auto, neotales.win.reg.Sys, neotales.win.reg.RegStore.Live, neotales.win.acl.Native, neotales.win.acl.Acl.Live, neotales.win.scheduler.TaskScheduler.Live, neotales.win.accounts.Sys, neotales.win.accounts.AccountStore.Live, neotales.win.cred.Sys, neotales.win.cred.WinCredStore.Live, neotales.darwin.keychain.Sys, neotales.darwin.keychain.KeychainStore.Live, neotales.linux.mounts.Mounts.Live, neotales.darwin.launchd.Launchd.Live } {
         let args = std.os.args()
         run_cli(args)
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     if !args.is_empty() && args[0] == "lsp" {
         return vaelshell.lsp.run_lsp_stdio()
     }
@@ -249,7 +249,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
 /// records or removes the SHA-256 fingerprint of a directory `.vshrc` in
 /// `<state_dir>/trusted.json` (path defaults to `./.vshrc`; a directory
 /// argument gets `/.vshrc` appended when that file exists).
-priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
+priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let env_map: Map<str, str> = Map.new()
     for p in neotales.os.env.vars_lossy() {
         env_map.insert(p.0.clone(), p.1.clone())
@@ -305,7 +305,7 @@ priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, s
     1u8
 }
 
-priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
+priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let opts = opts_in.clone()
     let line_parts: Vec<str> = []
     let cursor_opt: Option<u64> = .None
@@ -472,7 +472,7 @@ priv fn discover_test_files(path: str, is_explicit: bool, mut out: Vec<str>) nee
     }
 }
 
-priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, vaelshell.engine.VshLibsecret } {
+priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let filter = ""
     let paths: Vec<str> = []
     let i = 0u64

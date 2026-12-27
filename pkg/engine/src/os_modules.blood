@@ -1,21 +1,34 @@
 namespace vaelshell.engine
 
-/// Native Linux Secret Service entry points (see `c/libsecret_shim.c`),
-/// loaded at runtime via `dlopen("libsecret-1.so.0")` with no hard link
-/// dependency on libsecret and no CLI subprocess. `[T]`/`mut [T]`
-/// arguments pass `(ptr, len)` pairs, matching the C signatures
-/// `vsh_libsecret_get(svc, svc_len, acct, acct_len, out, out_cap,
-/// &out_len)`, `vsh_libsecret_set(svc, svc_len, acct, acct_len, label,
-/// label_len, pw, pw_len)` and `vsh_libsecret_delete(svc, svc_len,
-/// acct, acct_len)`. Return codes: `0` ok, `1` not found, `-1` error,
-/// `-2` libsecret unavailable, `-3` output buffer too small (get only,
-/// `out_len` then holds the required size). Wire at an authorized
-/// root with `provide { vaelshell.engine.VshLibsecret }`.
-pub shareable extern service VshLibsecret {
-    fn vsh_libsecret_get(svc: [u8], acct: [u8], mut out: [u8], mut out_len: u64) -> i32 = "vsh_libsecret_get";
-    fn vsh_libsecret_set(svc: [u8], acct: [u8], label: [u8], pw: [u8]) -> i32 = "vsh_libsecret_set";
-    fn vsh_libsecret_delete(svc: [u8], acct: [u8]) -> i32 = "vsh_libsecret_delete";
-}
+// Delegation note (neotales/blood@v0.0.3): the OS-module operations in
+// this file delegate to Blood `std` and `neotales.*` packages wherever
+// they expose a matching operation — `neotales.linux.libsecret`
+// (SecretService FFI, replacing the former hand-written `vsh_*` shim),
+// `neotales.os.keyring` (uniform `std/keychain` facade),
+// `neotales.linux.mounts`,
+// `linux/systemd` (exception below),
+// `neotales.win.scheduler`, `neotales.win.accounts`,
+// `neotales.win.cred`, `neotales.win.acl` (acl-get), `neotales.darwin.keychain`,
+// `neotales.darwin.launchd` (list + parser), and `neotales.darwin.plist`.
+// The following thin shims are kept because the neotales packages have no
+// matching operation (see the per-op comments): `acl-grant`/`acl-revoke`
+// (principal-name + permission-letter icacls grammar; the neotales ACL
+// surface is SID/SDDL-based), `schtask-create` (free-form command string;
+// neotales creation needs a structured TaskSpec serialized to an XML
+// file), `win-whoami` (no account-store equivalent), and the
+// `launchd-start`/`launchd-stop`/`launchd-load`/`launchd-unload` verbs
+// (neotales launchd uses bootstrap/bootout/kickstart domain targets,
+// whose semantics differ from the legacy `launchctl` verbs this API
+// exposes). `linux/systemd` is a documented exception: depending on
+// `neotales.linux.systemd` fails package wiring because its
+// `watchdog_usec` helper reaches `std.os.current_pid` machine access,
+// which this toolchain does not grant to external packages (verified
+// against `blood pkg add --dry-run` caps and workspace grants), so the
+// previous systemctl/journalctl thin shim is kept for that module. The
+// pure text parsers whose neotales counterparts drop
+// columns this API exposes (`parse_schtasks_csv`, `parse_cmdkey_list`,
+// `parse_net_user_list`, `parse_net_localgroup_list`,
+// `parse_icacls_output`) are likewise kept as thin shims.
 
 /// Returns the host operating system name (`"linux"`, `"windows"`,
 /// `"macos"`, or `"wasm"`) for the current build target.
@@ -79,7 +92,6 @@ pub fn os_module_for_command(name: str) -> Option<str> {
     if name == "keychain-get" || name == "keychain-set" || name == "keychain-delete" || name == "keychain-exists" { return .Some("std/keychain") }
     .None
 }
-
 priv fn os_strip_cr(line: str) -> str {
     if !line.is_empty() && line.byte(line.len() - 1u64) == 13u8 {
         return line[0u64..(line.len() - 1u64)].clone()
@@ -131,63 +143,28 @@ priv fn os_find_sub(s: str, needle: str) -> Option<u64> {
     .None
 }
 
-priv fn os_unescape_proc_field(s: str) -> str {
-    if !s.contains("\\") {
-        return s.clone()
-    }
-    let out = ""
-    let i = 0u64
-    while i < s.len() {
-        if s.byte(i) == 92u8 && i + 3u64 < s.len() {
-            let oct = s[(i + 1u64)..(i + 4u64)].clone()
-            if oct == "040" {
-                out = "${out} "
-                i += 4u64
-                continue
-            }
-            if oct == "011" {
-                out = "${out}\t"
-                i += 4u64
-                continue
-            }
-            if oct == "012" {
-                out = "${out}\n"
-                i += 4u64
-                continue
-            }
-            if oct == "134" {
-                out = "${out}\\"
-                i += 4u64
-                continue
-            }
-        }
-        out = "${out}${s[i..(i + 1u64)].clone()}"
-        i += 1u64
-    }
-    out
+/// Maps a `neotales.linux.mounts.MountEntry` onto the VaelShell mount
+/// record shape `{ device, mountpoint, fstype, options }`.
+priv fn os_mount_entry_value(e: neotales.linux.mounts.MountEntry) -> Value {
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("device", Value.Str(e.source.clone()))
+    rec.insert("mountpoint", Value.Str(e.mount_point.clone()))
+    rec.insert("fstype", Value.Str(e.fs_type.clone()))
+    rec.insert("options", Value.Str(std.text.join(e.mount_options.clone(), ",")))
+    Value.Record(rec)
 }
 
 /// Parses `/proc/mounts` content into a list of records
-/// `{ device, mountpoint, fstype, options }`, decoding the kernel's
-/// octal escapes (`\040` space, `\011` tab, `\012` newline, `\134`
-/// backslash) in the device and mountpoint fields.
+/// `{ device, mountpoint, fstype, options }` by delegating to
+/// `neotales.linux.mounts.parse_proc_mounts` (which decodes the kernel's
+/// octal escapes). Malformed content yields an empty list.
 pub fn parse_proc_mounts(text: str) -> Value {
+    let entries = try { neotales.linux.mounts.parse_proc_mounts(text.clone())? } catch {
+        _ => return Value.List([]),
+    }
     let out: Vec<Value> = []
-    for raw_ln in text.lines() {
-        let ln = os_strip_cr(raw_ln)
-        if ln.trim().is_empty() {
-            continue
-        }
-        let f = os_split_ws(ln.clone())
-        if f.len() < 4u64 {
-            continue
-        }
-        let rec: Map<str, Value> = Map.new()
-        rec.insert("device", Value.Str(os_unescape_proc_field(f[0u64].clone())))
-        rec.insert("mountpoint", Value.Str(os_unescape_proc_field(f[1u64].clone())))
-        rec.insert("fstype", Value.Str(f[2u64].clone()))
-        rec.insert("options", Value.Str(f[3u64].clone()))
-        out.push(Value.Record(rec))
+    for e in entries {
+        out.push(os_mount_entry_value(e))
     }
     Value.List(out)
 }
@@ -491,30 +468,27 @@ pub fn parse_cmdkey_list(text: str) -> Value {
     Value.List(out)
 }
 
+/// Maps a `neotales.darwin.launchd.LaunchdJob` onto the VaelShell
+/// `launchctl list` record shape `{ pid, status, label }`.
+priv fn os_launchd_job_value(j: neotales.darwin.launchd.LaunchdJob) -> Value {
+    let pid_text = match j.pid {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("pid", Value.Str(pid_text))
+    rec.insert("status", Value.Str("${j.last_exit_status}"))
+    rec.insert("label", Value.Str(j.label.clone()))
+    Value.Record(rec)
+}
+
 /// Parses `launchctl list` output into a list of records
-/// `{ pid, status, label }` (all strings; `pid` is `"-"` for jobs that
-/// are not currently running).
+/// `{ pid, status, label }` by delegating to
+/// `neotales.darwin.launchd.parse_launchctl_list`.
 pub fn parse_launchctl_list(text: str) -> Value {
     let out: Vec<Value> = []
-    for raw_ln in text.lines() {
-        let ln = os_strip_cr(raw_ln.clone())
-        let t = ln.trim()
-        if t.is_empty() {
-            continue
-        }
-        let f = os_split_ws(t.clone())
-        if f.is_empty() || f[0u64] == "PID" || f.len() < 3u64 {
-            continue
-        }
-        let label_parts: Vec<str> = []
-        for i in 2..f.len() {
-            label_parts.push(f[i].clone())
-        }
-        let rec: Map<str, Value> = Map.new()
-        rec.insert("pid", Value.Str(f[0u64].clone()))
-        rec.insert("status", Value.Str(f[1u64].clone()))
-        rec.insert("label", Value.Str(std.text.join(label_parts, " ")))
-        out.push(Value.Record(rec))
+    for j in neotales.darwin.launchd.parse_launchctl_list(text.clone()) {
+        out.push(os_launchd_job_value(j))
     }
     Value.List(out)
 }
@@ -633,232 +607,324 @@ priv fn os_check_ok(m: str, op: str, move out: neotales.exec.Output) -> neotales
     out
 }
 
-// --- linux/libsecret FFI helpers (internal; platform dispatch lives in
-// the public ops below and in the uniform std/keychain facade) ---
+// --- Delegated secret-store helpers ---
+//
+// `linux/libsecret` delegates to `neotales.linux.libsecret` (SecretStore
+// service over the `blood_libsecret_*` FFI shim) and the uniform
+// `std/keychain` facade delegates to `neotales.os.keyring` (Keyring
+// service, Auto-dispatched). Error mapping preserves the previous
+// user-facing outcomes: a missing secret reads as `Value.Null`
+// (get/exists) or `false` (delete), and an unavailable Secret Service
+// fails with the "libsecret is unavailable" runtime error.
 
-priv fn libsecret_raw_get(service: str, account: str) -> (i32, Vec<u8>) needs { VshLibsecret } {
-    let svc_bytes = std.bytes.of_str(service)
-    let acct_bytes = std.bytes.of_str(account)
-    let cap: u64 = 4096u64
-    let attempts = 0u64
-    while attempts < 8u64 {
-        attempts += 1u64
-        let out: Vec<u8> = Vec.zeroed_u8(cap)
-        defer std.mem.volatile_zero(mut out)
-        let need: u64 = 0u64
-        let rc = VshLibsecret.vsh_libsecret_get(svc_bytes.clone(), acct_bytes.clone(), mut out, mut need)
-        if rc == 0i32 {
-            let got: Vec<u8> = []
-            let i = 0u64
-            while i < need && i < out.len() {
-                got.push(out[i])
-                i += 1u64
+priv fn os_fail_unavailable(m: str, op: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
+}
+
+priv fn libsecret_get_value(m: str, op: str, service: str, account: str) -> Value needs { neotales.linux.libsecret.SecretStore } fails { VshError } {
+    let got: Result<Vec<u8>, neotales.linux.libsecret.SecretError> = try {
+        .Ok(neotales.linux.libsecret.get(service.clone(), account.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(bytes) => os_bytes_to_secret(bytes),
+        .Err(.NotFound) => Value.Null,
+        .Err(.LibraryUnavailable) => fail os_fail_unavailable(m, op),
+        .Err(.DaemonUnavailable) => fail os_fail_unavailable(m, op),
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error)", trace: [] },
+    }
+}
+
+priv fn libsecret_exists_value(m: str, op: str, service: str, account: str) -> bool needs { neotales.linux.libsecret.SecretStore } fails { VshError } {
+    let got: Result<Vec<u8>, neotales.linux.libsecret.SecretError> = try {
+        .Ok(neotales.linux.libsecret.get(service.clone(), account.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(_) => true,
+        .Err(.NotFound) => false,
+        .Err(.LibraryUnavailable) => fail os_fail_unavailable(m, op),
+        .Err(.DaemonUnavailable) => fail os_fail_unavailable(m, op),
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error)", trace: [] },
+    }
+}
+
+/// Stores a secret via `neotales.linux.libsecret.set`. The neotales
+/// account-level API derives the item label from `(service, account)`,
+/// so the VaelShell `--label` option is accepted for API compatibility
+/// but not forwarded.
+priv fn libsecret_set_value(m: str, op: str, service: str, account: str, secret: Vec<u8>) -> () needs { neotales.linux.libsecret.SecretStore } fails { VshError } {
+    let stored: Result<(), neotales.linux.libsecret.SecretError> = try {
+        neotales.linux.libsecret.set(service.clone(), account.clone(), secret.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match stored {
+        .Ok(()) => (),
+        .Err(.LibraryUnavailable) => fail os_fail_unavailable(m.clone(), op.clone()),
+        .Err(.DaemonUnavailable) => fail os_fail_unavailable(m.clone(), op.clone()),
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error)", trace: [] },
+    }
+}
+
+priv fn libsecret_delete_value(m: str, op: str, service: str, account: str) -> bool needs { neotales.linux.libsecret.SecretStore } fails { VshError } {
+    let deleted: Result<(), neotales.linux.libsecret.SecretError> = try {
+        neotales.linux.libsecret.delete(service.clone(), account.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match deleted {
+        .Ok(()) => true,
+        .Err(.NotFound) => false,
+        .Err(.LibraryUnavailable) => fail os_fail_unavailable(m.clone(), op.clone()),
+        .Err(.DaemonUnavailable) => fail os_fail_unavailable(m.clone(), op.clone()),
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error)", trace: [] },
+    }
+}
+
+priv fn keychain_get_value(m: str, op: str, service: str, account: str) -> Value needs { neotales.os.keyring.Keyring } fails { VshError } {
+    let got: Result<Vec<u8>, neotales.os.keyring.KeyringError> = try {
+        .Ok(neotales.os.keyring.get(service.clone(), account.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(bytes) => os_bytes_to_secret(bytes),
+        .Err(.NotFound) => Value.Null,
+        .Err(.Unavailable) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: no platform keychain is available on this system", trace: [] },
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (keychain error)", trace: [] },
+    }
+}
+
+priv fn keychain_set_value(m: str, op: str, service: str, account: str, secret: Vec<u8>) -> () needs { neotales.os.keyring.Keyring } fails { VshError } {
+    let stored: Result<(), neotales.os.keyring.KeyringError> = try {
+        neotales.os.keyring.set(service.clone(), account.clone(), secret.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match stored {
+        .Ok(()) => (),
+        .Err(.Unavailable) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: no platform keychain is available on this system", trace: [] },
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (keychain error)", trace: [] },
+    }
+}
+
+priv fn keychain_delete_value(m: str, op: str, service: str, account: str) -> bool needs { neotales.os.keyring.Keyring } fails { VshError } {
+    let deleted: Result<(), neotales.os.keyring.KeyringError> = try {
+        neotales.os.keyring.delete(service.clone(), account.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match deleted {
+        .Ok(()) => true,
+        .Err(.NotFound) => false,
+        .Err(.Unavailable) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: no platform keychain is available on this system", trace: [] },
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (keychain error)", trace: [] },
+    }
+}
+
+priv fn keychain_exists_value(m: str, op: str, service: str, account: str) -> bool needs { neotales.os.keyring.Keyring } fails { VshError } {
+    let got: Result<Option<str>, neotales.os.keyring.KeyringError> = try {
+        .Ok(neotales.os.keyring.get_text(service.clone(), account.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(.Unavailable) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: no platform keychain is available on this system", trace: [] },
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (keychain error)", trace: [] },
+    }
+}
+
+// --- `darwin/keychain` via `neotales.darwin.keychain` ---
+
+priv fn mac_keychain_get_value(m: str, op: str, service: str, account: str) -> Value needs { neotales.darwin.keychain.KeychainStore } fails { VshError } {
+    let got: Result<Option<str>, neotales.darwin.keychain.KeychainError> = try {
+        .Ok(neotales.darwin.keychain.get_text(service.clone(), account.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(.Some(text)) => os_bytes_to_secret(std.bytes.of_str(text)),
+        .Ok(.None) => Value.Null,
+        .Err(.NotFound) => Value.Null,
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (keychain error)", trace: [] },
+    }
+}
+
+priv fn mac_keychain_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { neotales.darwin.keychain.KeychainStore } fails { VshError } {
+    let lbl = if label.is_empty() { service.clone() } else { label.clone() }
+    let stored: Result<(), neotales.darwin.keychain.KeychainError> = try {
+        neotales.darwin.keychain.set(service.clone(), account.clone(), lbl.clone(), secret.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match stored {
+        .Ok(()) => (),
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (keychain error)", trace: [] },
+    }
+}
+
+priv fn mac_keychain_delete_value(m: str, op: str, service: str, account: str) -> bool needs { neotales.darwin.keychain.KeychainStore } fails { VshError } {
+    let deleted: Result<(), neotales.darwin.keychain.KeychainError> = try {
+        neotales.darwin.keychain.delete(service.clone(), account.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match deleted {
+        .Ok(()) => true,
+        .Err(.NotFound) => false,
+        .Err(_) => false,
+    }
+}
+
+// --- `win/creds` via `neotales.win.cred` ---
+
+priv fn os_cred_type_text(t: neotales.win.cred.CredType) -> str {
+    match t {
+        .Generic => "Generic",
+        .DomainPassword => "Domain Password",
+        .DomainVisiblePassword => "Domain Visible Password",
+        .GenericCertificate => "Generic Certificate",
+    }
+}
+
+priv fn win_cred_get_value(m: str, op: str, service: str) -> Value needs { neotales.win.cred.WinCredStore } fails { VshError } {
+    let got: Result<Option<str>, neotales.win.cred.CredError> = try {
+        .Ok(neotales.win.cred.get_text(service.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(.Some(text)) => os_bytes_to_secret(std.bytes.of_str(text)),
+        .Ok(.None) => Value.Null,
+        .Err(.NotFound) => Value.Null,
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (credential error)", trace: [] },
+    }
+}
+
+priv fn win_cred_set_value(m: str, op: str, service: str, account: str, secret: Vec<u8>) -> () needs { neotales.win.cred.WinCredStore } fails { VshError } {
+    let stored: Result<(), neotales.win.cred.CredError> = try {
+        neotales.win.cred.set(service.clone(), account.clone(), secret.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match stored {
+        .Ok(()) => (),
+        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (credential error)", trace: [] },
+    }
+}
+
+priv fn win_cred_delete_value(m: str, op: str, service: str) -> bool needs { neotales.win.cred.WinCredStore } fails { VshError } {
+    let deleted: Result<(), neotales.win.cred.CredError> = try {
+        neotales.win.cred.remove(service.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match deleted {
+        .Ok(()) => true,
+        .Err(.NotFound) => false,
+        .Err(_) => false,
+    }
+}
+
+/// Converts a `neotales.darwin.plist.PlistValue` into a VaelShell
+/// `Value` (`Dict` → record, `Array` → list, `Data` → binary, dates and
+/// UIDs → their text/numeric forms).
+priv fn os_plist_value_to_value(v: neotales.darwin.plist.PlistValue) -> Value {
+    match v {
+        .Dict(m) => {
+            let rec: Map<str, Value> = Map.new()
+            for k in m.keys_view() {
+                let inner = m.lookup(k.clone()) ?? neotales.darwin.plist.PlistValue.String("")
+                rec.insert(k.clone(), os_plist_value_to_value(inner.clone()))
             }
-            return (rc, got)
-        }
-        if rc == -3i32 {
-            if need == 0u64 || need > 16777216u64 {
-                return (-1i32, [])
+            Value.Record(rec)
+        },
+        .Array(xs) => {
+            let out: Vec<Value> = []
+            for x in xs {
+                out.push(os_plist_value_to_value(x.clone()))
             }
-            cap = need + 16u64
-            continue
-        }
-        return (rc, [])
-    }
-    (-1i32, [])
-}
-
-priv fn libsecret_get_value(m: str, op: str, service: str, account: str) -> Value needs { VshLibsecret } fails { VshError } {
-    let (rc, bytes) = libsecret_raw_get(service.clone(), account.clone())
-    if rc == 0i32 {
-        return os_bytes_to_secret(bytes)
-    }
-    if rc == 1i32 {
-        return Value.Null
-    }
-    if rc == -2i32 {
-        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
-    }
-    fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
-}
-
-priv fn libsecret_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { VshLibsecret } fails { VshError } {
-    let lbl = if label.is_empty() { "${service}:${account}" } else { label.clone() }
-    let rc = VshLibsecret.vsh_libsecret_set(std.bytes.of_str(service), std.bytes.of_str(account), std.bytes.of_str(lbl), secret)
-    if rc == 0i32 {
-        return ()
-    }
-    if rc == -2i32 {
-        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
-    }
-    fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
-}
-
-priv fn libsecret_delete_value(m: str, op: str, service: str, account: str) -> bool needs { VshLibsecret } fails { VshError } {
-    let rc = VshLibsecret.vsh_libsecret_delete(std.bytes.of_str(service), std.bytes.of_str(account))
-    if rc == 0i32 {
-        return true
-    }
-    if rc == 1i32 {
-        return false
-    }
-    if rc == -2i32 {
-        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
-    }
-    fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
-}
-
-priv fn os_strip_trailing_newlines(s: str) -> str {
-    let end = s.len()
-    while end > 0u64 {
-        let b = s.byte(end - 1u64)
-        if b == 10u8 || b == 13u8 {
-            end -= 1u64
-        } else {
-            break
-        }
-    }
-    s[0u64..end].clone()
-}
-
-// --- macOS Keychain via /usr/bin/security (internal helpers) ---
-
-priv fn mac_keychain_get_value(m: str, op: str, service: str, account: str) -> Value needs { std.sys.Process } fails { VshError } {
-    let out = run_os_cmd(m, op, ["/usr/bin/security", "find-generic-password", "-a", account.clone(), "-s", service.clone(), "-w"])?
-    if out.code.to_i64() != 0i64 {
-        return Value.Null
-    }
-    os_bytes_to_secret(std.bytes.of_str(os_strip_trailing_newlines(out.text())))
-}
-
-priv fn mac_keychain_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { std.sys.Process } fails { VshError } {
-    let pw = std.text.from_utf8_lossy(secret.clone())
-    let argv: Vec<str> = ["/usr/bin/security", "add-generic-password", "-U", "-a", account.clone(), "-s", service.clone(), "-w", pw]
-    if !label.is_empty() {
-        argv.push("-l")
-        argv.push(label.clone())
-    }
-    let _o = os_check_ok(m, op, run_os_cmd(m, op, argv)?)?
-    ()
-}
-
-priv fn mac_keychain_delete_value(m: str, op: str, service: str, account: str) -> bool needs { std.sys.Process } fails { VshError } {
-    let out = run_os_cmd(m, op, ["/usr/bin/security", "delete-generic-password", "-a", account.clone(), "-s", service.clone()])?
-    out.code.to_i64() == 0i64
-}
-
-// --- Windows Credential Manager via PowerShell CredRead/CredWrite ---
-
-priv fn win_cred_read(m: str, op: str, service: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { VshError } {
-    let script = r#"Add-Type -Namespace Vsh -Name Cred -MemberDefinition '
-using System; using System.Runtime.InteropServices;
-public static class CredMan {
- [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredRead(string t, uint ty, uint f, out IntPtr c);
- [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr c);
- [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL { public uint Flags; public uint Type; public string TargetName; public string Comment; public uint CredentialBlobSize; public IntPtr CredentialBlob; public uint Persist; public uint AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
- public static int Read(string target, out string pw) { IntPtr p; pw = null; if (!CredRead(target, 1, 0, out p)) return Marshal.GetLastWin32Error(); try { var c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL)); pw = (c.CredentialBlobSize == 0) ? "" : Marshal.PtrToStringUni(c.CredentialBlob, (int)(c.CredentialBlobSize / 2)); return 0; } finally { CredFree(p); } }
-}' -ErrorAction Stop
-$pw = $null
-$rc = [Vsh.CredMan]::Read($env:VSH_CRED_TARGET, [ref]$pw)
-if ($rc -ne 0) { exit 44 }
-[Console]::Out.Write($pw)"#
-    let out = run_os_cmd_env(m, op, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], [("VSH_CRED_TARGET", service.clone())])?
-    if out.code.to_i64() != 0i64 {
-        return .None
-    }
-    .Some(std.bytes.of_str(out.text()))
-}
-
-priv fn win_cred_write(m: str, op: str, service: str, account: str, secret: Vec<u8>) -> () needs { std.sys.Process } fails { VshError } {
-    let pw_text = std.text.from_utf8_lossy(secret.clone())
-    let script = r#"Add-Type -Namespace Vsh -Name CredW -MemberDefinition '
-using System; using System.Runtime.InteropServices;
-public static class CredManW {
- [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredWrite(ref CREDENTIAL c, uint f);
- [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL { public uint Flags; public uint Type; public string TargetName; public string Comment; public uint CredentialBlobSize; public byte[] CredentialBlob; public uint Persist; public uint AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
- public static int Write(string target, string user, byte[] blob) { var c = new CREDENTIAL(); c.Type = 1; c.TargetName = target; c.CredentialBlobSize = (uint)blob.Length; c.CredentialBlob = blob; c.Persist = 2; c.UserName = user; return CredWrite(ref c, 0) ? 0 : Marshal.GetLastWin32Error(); }
-}' -ErrorAction Stop
-$blob = [Text.Encoding]::Unicode.GetBytes($env:VSH_CRED_SECRET)
-$rc = [Vsh.CredManW]::Write($env:VSH_CRED_TARGET, $env:VSH_CRED_USER, $blob)
-if ($rc -ne 0) { Write-Error "CredWrite failed ($rc)"; exit 1 }"#
-    let out = run_os_cmd_env(m, op, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], [("VSH_CRED_TARGET", service.clone()), ("VSH_CRED_USER", account.clone()), ("VSH_CRED_SECRET", pw_text)])?
-    let _o = os_check_ok(m, op, out)?
-    ()
-}
-
-priv fn win_cred_get_value(m: str, op: str, service: str, account: str) -> Value needs { std.sys.Process } fails { VshError } {
-    match win_cred_read(m, op, service.clone())? {
-        .Some(bytes) => os_bytes_to_secret(bytes),
-        .None => Value.Null,
+            Value.List(out)
+        },
+        .String(s) => Value.Str(s.clone()),
+        .Integer(n) => Value.Long(n),
+        .Real(f) => Value.Double(f),
+        .Bool(b) => Value.Bool(b),
+        .Data(bytes) => Value.Binary(bytes.clone()),
+        .Date(secs) => Value.DateTime("${secs}"),
+        .Uid(n) => Value.Long(n.to_i64()),
     }
 }
 
-priv fn win_cred_delete_value(m: str, op: str, service: str) -> bool needs { std.sys.Process } fails { VshError } {
-    let out = run_os_cmd(m, op, ["cmdkey", "/delete:${service}"])?
-    out.code.to_i64() == 0i64
+/// Converts a VaelShell `Value` into a `neotales.darwin.plist.PlistValue`
+/// for `plist-write`. Values with no plist counterpart (null, closures,
+/// ...) degrade to their text form, mirroring JSON stringification.
+priv fn os_value_to_plist_value(v: Value) -> neotales.darwin.plist.PlistValue {
+    match v {
+        .Record(m) => {
+            let pairs: Vec<(str, neotales.darwin.plist.PlistValue)> = []
+            for k in m.keys_view() {
+                let inner = m.lookup(k.clone()) ?? Value.Null
+                pairs.push((k.clone(), os_value_to_plist_value(inner.clone())))
+            }
+            neotales.darwin.plist.PlistValue.Dict(pairs_to_map(pairs))
+        },
+        .List(xs) => {
+            let out: Vec<neotales.darwin.plist.PlistValue> = []
+            for x in xs {
+                out.push(os_value_to_plist_value(x.clone()))
+            }
+            neotales.darwin.plist.PlistValue.Array(out)
+        },
+        .Str(s) => neotales.darwin.plist.PlistValue.String(s.clone()),
+        .Long(n) => neotales.darwin.plist.PlistValue.Integer(n),
+        .Double(f) => neotales.darwin.plist.PlistValue.Real(f),
+        .Bool(b) => neotales.darwin.plist.PlistValue.Bool(b),
+        .Binary(bytes) => neotales.darwin.plist.PlistValue.Data(bytes.clone()),
+        .Secret { bytes, .. } => neotales.darwin.plist.PlistValue.Data(bytes.clone()),
+        other => neotales.darwin.plist.PlistValue.String(Value.to_text(other)),
+    }
 }
 
-// --- Uniform std/keychain facade dispatch ---
-
-priv fn keychain_get_value(m: str, op: str, service: str, account: str) -> Value needs { std.sys.Process, VshLibsecret } fails { VshError } {
-    if os_is_linux() {
-        return libsecret_get_value(m, op, service, account)?
+/// Builds the `Map` payload of a plist `Dict` from ordered pairs.
+priv fn pairs_to_map(pairs: Vec<(str, neotales.darwin.plist.PlistValue)>) -> Map<str, neotales.darwin.plist.PlistValue> {
+    let m: Map<str, neotales.darwin.plist.PlistValue> = Map.new()
+    for pair in pairs {
+        m.insert(pair.0.clone(), pair.1.clone())
     }
-    if os_is_macos() {
-        return mac_keychain_get_value(m, op, service, account)?
-    }
-    if os_is_windows() {
-        return win_cred_get_value(m, op, service, account)?
-    }
-    fail os_platform_error(m, op, "Linux, macOS, or Windows")
-}
-
-priv fn keychain_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { std.sys.Process, VshLibsecret } fails { VshError } {
-    if os_is_linux() {
-        return libsecret_set_value(m, op, service, account, label, secret)?
-    }
-    if os_is_macos() {
-        return mac_keychain_set_value(m, op, service, account, label, secret)?
-    }
-    if os_is_windows() {
-        return win_cred_write(m, op, service, account, secret)?
-    }
-    fail os_platform_error(m, op, "Linux, macOS, or Windows")
-}
-
-priv fn keychain_delete_value(m: str, op: str, service: str, account: str) -> bool needs { std.sys.Process, VshLibsecret } fails { VshError } {
-    if os_is_linux() {
-        return libsecret_delete_value(m, op, service, account)?
-    }
-    if os_is_macos() {
-        return mac_keychain_delete_value(m, op, service, account)?
-    }
-    if os_is_windows() {
-        return win_cred_delete_value(m, op, service)?
-    }
-    fail os_platform_error(m, op, "Linux, macOS, or Windows")
-}
-
-priv fn keychain_exists_value(m: str, op: str, service: str, account: str) -> bool needs { std.sys.Process, VshLibsecret } fails { VshError } {
-    let v = keychain_get_value(m, op, service, account)?
-    !(v is .Null)
+    m
 }
 
 /// Evaluates a top-level OS-module builtin (`win/acl`, `win/scheduler`,
 /// `win/accounts`, `win/creds`, `linux/systemd`, `linux/mounts`,
 /// `linux/libsecret`, `darwin/launchd`, `darwin/plists`,
 /// `darwin/keychain`, `std/keychain`) with positional values `vals`
-/// and named options `opts`. Platform mismatches fail with a clean
-/// runtime error naming the required platform.
+/// and named options `opts`, delegating to the matching
+/// `neotales.*` package (see the file header for the kept thin shims).
+/// Platform mismatches fail with a clean runtime error naming the
+/// required platform.
 pub fn eval_os_module_op(
     op: str,
     vals: Vec<Value>,
     opts: Vec<(str, Value)>,
-) -> Value needs { std.sys.Fs, std.sys.Process, VshLibsecret } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
     let mod_name = os_module_for_command(op.clone()) ?? ""
     let m = eval_os_module_prefix(op.clone())
 
-    // ---- linux/libsecret (FFI) ----
+    // ---- linux/libsecret (neotales.linux.libsecret) ----
     if mod_name == "linux/libsecret" {
         if !os_is_linux() {
             fail os_platform_error(m.clone(), op.clone(), "Linux")
@@ -867,13 +933,7 @@ pub fn eval_os_module_op(
             let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
             let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
             if op == "libsecret-exists" {
-                let (rc, _b) = libsecret_raw_get(svc.clone(), acct.clone())
-                if rc == 0i32 { return Value.Bool(true) }
-                if rc == 1i32 { return Value.Bool(false) }
-                if rc == -2i32 {
-                    fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
-                }
-                fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
+                return Value.Bool(libsecret_exists_value(m.clone(), op.clone(), svc, acct)?)
             }
             return libsecret_get_value(m.clone(), op.clone(), svc, acct)?
         }
@@ -883,8 +943,7 @@ pub fn eval_os_module_op(
             if vals.len() < 3u64 {
                 fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
             }
-            let label = os_opt_text(opts.clone(), "label") ?? ""
-            libsecret_set_value(m.clone(), op.clone(), svc, acct, label, os_secret_bytes(vals[2u64].clone()))?
+            libsecret_set_value(m.clone(), op.clone(), svc, acct, os_secret_bytes(vals[2u64].clone()))?
             return Value.Void
         }
         if op == "libsecret-delete" {
@@ -894,7 +953,7 @@ pub fn eval_os_module_op(
         }
     }
 
-    // ---- std/keychain uniform facade ----
+    // ---- std/keychain uniform facade (neotales.os.keyring) ----
     if mod_name == "std/keychain" {
         if op == "keychain-get" || op == "keychain-exists" {
             let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
@@ -910,8 +969,7 @@ pub fn eval_os_module_op(
             if vals.len() < 3u64 {
                 fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
             }
-            let label = os_opt_text(opts.clone(), "label") ?? ""
-            keychain_set_value(m.clone(), op.clone(), svc, acct, label, os_secret_bytes(vals[2u64].clone()))?
+            keychain_set_value(m.clone(), op.clone(), svc, acct, os_secret_bytes(vals[2u64].clone()))?
             return Value.Void
         }
         if op == "keychain-delete" {
@@ -921,7 +979,7 @@ pub fn eval_os_module_op(
         }
     }
 
-    // ---- darwin/keychain ----
+    // ---- darwin/keychain (neotales.darwin.keychain) ----
     if mod_name == "darwin/keychain" {
         if !os_is_macos() {
             fail os_platform_error(m.clone(), op.clone(), "macOS")
@@ -948,15 +1006,14 @@ pub fn eval_os_module_op(
         }
     }
 
-    // ---- win/creds ----
+    // ---- win/creds (neotales.win.cred) ----
     if mod_name == "win/creds" {
         if !os_is_windows() {
             fail os_platform_error(m.clone(), op.clone(), "Windows")
         }
         if op == "cred-get" {
             let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
-            let acct = os_arg_text(vals.clone(), 1u64)
-            return win_cred_get_value(m.clone(), op.clone(), svc, acct)?
+            return win_cred_get_value(m.clone(), op.clone(), svc)?
         }
         if op == "cred-set" {
             let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
@@ -964,7 +1021,7 @@ pub fn eval_os_module_op(
             if vals.len() < 3u64 {
                 fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
             }
-            win_cred_write(m.clone(), op.clone(), svc, acct, os_secret_bytes(vals[2u64].clone()))?
+            win_cred_set_value(m.clone(), op.clone(), svc, acct, os_secret_bytes(vals[2u64].clone()))?
             return Value.Void
         }
         if op == "cred-delete" {
@@ -972,22 +1029,68 @@ pub fn eval_os_module_op(
             return Value.Bool(win_cred_delete_value(m.clone(), op.clone(), svc)?)
         }
         if op == "cred-list" {
-            let out = run_os_cmd(m.clone(), op.clone(), ["cmdkey", "/list"])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_cmdkey_list(out.text())
+            let metas: Result<Vec<neotales.win.cred.CredentialMeta>, neotales.win.cred.CredError> = try {
+                .Ok(neotales.win.cred.list(.None)?)
+            } catch {
+                e => .Err(e),
+            }
+            match metas {
+                .Ok(items) => {
+                    let out: Vec<Value> = []
+                    for meta in items {
+                        let rec: Map<str, Value> = Map.new()
+                        rec.insert("target", Value.Str(meta.target_name.clone()))
+                        rec.insert("type", Value.Str(os_cred_type_text(meta.cred_type.clone())))
+                        rec.insert("user", Value.Str(meta.user_name.clone()))
+                        out.push(Value.Record(rec))
+                    }
+                    return Value.List(out)
+                },
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (credential error)", trace: [] },
+            }
         }
     }
 
     // ---- win/acl ----
+    // acl-get delegates to `neotales.win.acl` (Acl service); acl-grant /
+    // acl-revoke keep the icacls thin shim because they take a principal
+    // *name* plus permission letters, for which the SID/SDDL-based
+    // neotales surface has no equivalent. The permission allowlist guard
+    // is preserved.
     if mod_name == "win/acl" {
         if !os_is_windows() {
             fail os_platform_error(m.clone(), op.clone(), "Windows")
         }
         if op == "acl-get" {
             let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
-            let out = run_os_cmd(m.clone(), op.clone(), ["icacls", path])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_icacls_output(out.text())
+            let sd_res: Result<neotales.win.acl.SecurityDescriptor, neotales.win.acl.AclError> = try {
+                .Ok(neotales.win.acl.Acl.get_sddl(path.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match sd_res {
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed", trace: [] },
+                .Ok(sd) => {
+                    let dacl_res: Result<neotales.win.acl.Dacl, neotales.win.acl.AclError> = try {
+                        .Ok(neotales.win.acl.SecurityDescriptor.dacl(sd)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match dacl_res {
+                        .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed", trace: [] },
+                        .Ok(dacl) => {
+                            let out: Vec<Value> = []
+                            for ace in dacl.aces.clone() {
+                                let rec: Map<str, Value> = Map.new()
+                                rec.insert("principal", Value.Str(ace.trustee_sid.clone()))
+                                rec.insert("permissions", Value.Str("${ace.rights}"))
+                                out.push(Value.Record(rec))
+                            }
+                            return Value.List(out)
+                        },
+                    }
+                },
+            }
         }
         if op == "acl-grant" {
             let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
@@ -1007,29 +1110,57 @@ pub fn eval_os_module_op(
         }
     }
 
-    // ---- win/scheduler ----
+    // ---- win/scheduler (neotales.win.scheduler) ----
+    // schtask-create keeps the schtasks thin shim: it takes a free-form
+    // command string, while neotales creation needs a structured
+    // TaskSpec serialized to a trigger XML file.
     if mod_name == "win/scheduler" {
         if !os_is_windows() {
             fail os_platform_error(m.clone(), op.clone(), "Windows")
         }
         if op == "schtask-list" {
-            let out = run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Query", "/FO", "CSV", "/NH"])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_schtasks_csv(out.text())
+            let tasks: Result<Vec<neotales.win.scheduler.TaskInfo>, neotales.win.scheduler.SchedulerError> = try {
+                .Ok(neotales.win.scheduler.TaskScheduler.list("")?)
+            } catch {
+                e => .Err(e),
+            }
+            match tasks {
+                .Err(e) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${neotales.win.scheduler.SchedulerError.describe(e.clone())}", trace: [] },
+                .Ok(items) => {
+                    let out: Vec<Value> = []
+                    for t in items {
+                        let rec: Map<str, Value> = Map.new()
+                        rec.insert("name", Value.Str(t.name.clone()))
+                        rec.insert("status", Value.Str(t.status.clone()))
+                        rec.insert("next_run", Value.Str(t.next_run.clone()))
+                        rec.insert("last_run", Value.Str(t.last_run.clone()))
+                        rec.insert("last_result", Value.Long(t.last_result.to_i64()))
+                        out.push(Value.Record(rec))
+                    }
+                    return Value.List(out)
+                },
+            }
         }
         if op == "schtask-get" {
             let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
-            let out = run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Query", "/TN", tname, "/FO", "CSV", "/NH"])?
-            if out.code.to_i64() != 0i64 {
-                return Value.Null
+            let task: Result<neotales.win.scheduler.TaskInfo, neotales.win.scheduler.SchedulerError> = try {
+                .Ok(neotales.win.scheduler.TaskScheduler.query(tname.clone())?)
+            } catch {
+                e => .Err(e),
             }
-            let parsed = parse_schtasks_csv(out.text())
-            if parsed is .List(xs) {
-                if !xs.is_empty() {
-                    return xs[0u64].clone()
-                }
+            match task {
+                .Err(.NotFound) => return Value.Null,
+                .Err(e) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${neotales.win.scheduler.SchedulerError.describe(e.clone())}", trace: [] },
+                .Ok(t) => {
+                    let rec: Map<str, Value> = Map.new()
+                    rec.insert("name", Value.Str(t.name.clone()))
+                    rec.insert("status", Value.Str(t.status.clone()))
+                    rec.insert("next_run", Value.Str(t.next_run.clone()))
+                    rec.insert("last_run", Value.Str(t.last_run.clone()))
+                    rec.insert("last_result", Value.Long(t.last_result.to_i64()))
+                    return Value.Record(rec)
+                },
             }
-            return Value.Null
         }
         if op == "schtask-create" {
             let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
@@ -1044,38 +1175,69 @@ pub fn eval_os_module_op(
             let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), argv)?)?
             return Value.Void
         }
-        if op == "schtask-delete" {
+        if op == "schtask-delete" || op == "schtask-run" || op == "schtask-enable" || op == "schtask-disable" {
             let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
-            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Delete", "/TN", tname, "/F"])?)?
-            return Value.Void
-        }
-        if op == "schtask-run" {
-            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
-            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Run", "/TN", tname])?)?
-            return Value.Void
-        }
-        if op == "schtask-enable" || op == "schtask-disable" {
-            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
-            let sw = if op == "schtask-enable" { "/ENABLE" } else { "/DISABLE" }
-            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Change", "/TN", tname, sw])?)?
-            return Value.Void
+            let done: Result<(), neotales.win.scheduler.SchedulerError> = try {
+                if op == "schtask-delete" {
+                    neotales.win.scheduler.TaskScheduler.delete(tname.clone())?
+                } else if op == "schtask-run" {
+                    neotales.win.scheduler.TaskScheduler.run(tname.clone())?
+                } else if op == "schtask-enable" {
+                    neotales.win.scheduler.TaskScheduler.set_enabled(tname.clone(), true)?
+                } else {
+                    neotales.win.scheduler.TaskScheduler.set_enabled(tname.clone(), false)?
+                }
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match done {
+                .Ok(()) => return Value.Void,
+                .Err(e) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${neotales.win.scheduler.SchedulerError.describe(e.clone())}", trace: [] },
+            }
         }
     }
 
-    // ---- win/accounts ----
+    // ---- win/accounts (neotales.win.accounts) ----
+    // win-whoami keeps the `whoami` thin shim (the account store has no
+    // current-user operation).
     if mod_name == "win/accounts" {
         if !os_is_windows() {
             fail os_platform_error(m.clone(), op.clone(), "Windows")
         }
         if op == "win-users" {
-            let out = run_os_cmd(m.clone(), op.clone(), ["net", "user"])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_net_user_list(out.text())
+            let users: Result<Vec<neotales.win.accounts.LocalUser>, neotales.win.accounts.AccountError> = try {
+                .Ok(neotales.win.accounts.AccountStore.list_users()?)
+            } catch {
+                e => .Err(e),
+            }
+            match users {
+                .Err(e) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${neotales.win.accounts.AccountError.describe(e.clone())}", trace: [] },
+                .Ok(items) => {
+                    let out: Vec<Value> = []
+                    for u in items {
+                        out.push(Value.Str(u.name.clone()))
+                    }
+                    return Value.List(out)
+                },
+            }
         }
         if op == "win-groups" {
-            let out = run_os_cmd(m.clone(), op.clone(), ["net", "localgroup"])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_net_localgroup_list(out.text())
+            let groups: Result<Vec<neotales.win.accounts.LocalGroup>, neotales.win.accounts.AccountError> = try {
+                .Ok(neotales.win.accounts.AccountStore.list_groups()?)
+            } catch {
+                e => .Err(e),
+            }
+            match groups {
+                .Err(e) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${neotales.win.accounts.AccountError.describe(e.clone())}", trace: [] },
+                .Ok(items) => {
+                    let out: Vec<Value> = []
+                    for g in items {
+                        out.push(Value.Str(g.name.clone()))
+                    }
+                    return Value.List(out)
+                },
+            }
         }
         if op == "win-whoami" {
             let out = run_os_cmd(m.clone(), op.clone(), ["whoami"])?
@@ -1085,6 +1247,10 @@ pub fn eval_os_module_op(
         }
     }
 
+    // ---- linux/systemd (thin shim: neotales.linux.systemd cannot be wired
+    // as an external dependency on this toolchain — its `watchdog_usec`
+    // reaches `std.os.current_pid` machine access, which external
+    // packages cannot be granted; see the file header) ----
     // ---- linux/systemd ----
     if mod_name == "linux/systemd" {
         if !os_is_linux() {
@@ -1152,63 +1318,82 @@ pub fn eval_os_module_op(
         }
     }
 
-    // ---- linux/mounts (reads /proc/mounts directly; no subprocess) ----
+    // ---- linux/mounts (neotales.linux.mounts) ----
     if mod_name == "linux/mounts" {
         if !os_is_linux() {
             fail os_platform_error(m.clone(), op.clone(), "Linux")
         }
-        let text = std.sys.Fs.read_text("/proc/mounts") catch {
-            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot read /proc/mounts", trace: [] },
-            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: invalid UTF-8 in /proc/mounts", trace: [] },
-        }
-        let mounts = parse_proc_mounts(text)
         if op == "mount-list" {
-            return mounts
-        }
-        if mounts is .List(recs) {
-            if op == "is-mounted" {
-                let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
-                for r in recs.clone() {
-                    if r is .Record(rm) {
-                        if rm.lookup("mountpoint") is .Some(mp) && Value.to_text(mp) == path {
-                            return Value.Bool(true)
-                        }
-                    }
-                }
-                return Value.Bool(false)
+            let mounts: Result<Vec<neotales.linux.mounts.MountEntry>, neotales.linux.mounts.MountError> = try {
+                .Ok(neotales.linux.mounts.Mounts.list_mounts()?)
+            } catch {
+                e => .Err(e),
             }
-            if op == "mount-find" {
-                let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
-                let best: Option<Value> = .None
-                let best_len = 0u64
-                for r in recs.clone() {
-                    if r is .Record(rm) {
-                        if rm.lookup("mountpoint") is .Some(mp) {
-                            let mps = Value.to_text(mp)
-                            if path == mps || path.starts_with("${mps}/") {
-                                if mps.len() > best_len {
-                                    best = .Some(r.clone())
-                                    best_len = mps.len()
-                                }
-                            }
-                        }
+            match mounts {
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot list mounts", trace: [] },
+                .Ok(items) => {
+                    let out: Vec<Value> = []
+                    for e in items {
+                        out.push(os_mount_entry_value(e))
                     }
-                }
-                return best ?? Value.Null
+                    return Value.List(out)
+                },
             }
         }
-        return mounts
+        if op == "is-mounted" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+            let found: Result<bool, neotales.linux.mounts.MountError> = try {
+                .Ok(neotales.linux.mounts.Mounts.is_mounted(path.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match found {
+                .Ok(b) => return Value.Bool(b),
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot list mounts", trace: [] },
+            }
+        }
+        if op == "mount-find" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+            let found: Result<Option<neotales.linux.mounts.MountEntry>, neotales.linux.mounts.MountError> = try {
+                .Ok(neotales.linux.mounts.Mounts.find_mount(path.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match found {
+                .Ok(.Some(e)) => return os_mount_entry_value(e),
+                .Ok(.None) => return Value.Null,
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot list mounts", trace: [] },
+            }
+        }
     }
 
-    // ---- darwin/launchd ----
+    // ---- darwin/launchd (neotales.darwin.launchd) ----
+    // launchd-list delegates to the Launchd service; start/stop/load/
+    // unload keep the legacy `launchctl` verb shim (see file header).
     if mod_name == "darwin/launchd" {
         if !os_is_macos() {
             fail os_platform_error(m.clone(), op.clone(), "macOS")
         }
         if op == "launchd-list" {
-            let out = run_os_cmd(m.clone(), op.clone(), ["launchctl", "list"])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_launchctl_list(out.text())
+            let domain = match neotales.os.effective_uid() {
+                .Some(uid) => neotales.darwin.launchd.LaunchdDomain.Gui(uid),
+                .None => neotales.darwin.launchd.LaunchdDomain.UserAgent,
+            }
+            let jobs: Result<Vec<neotales.darwin.launchd.LaunchdJob>, neotales.darwin.launchd.LaunchdError> = try {
+                .Ok(neotales.darwin.launchd.Launchd.list(domain.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match jobs {
+                .Err(e) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${neotales.darwin.launchd.LaunchdError.describe(e.clone())}", trace: [] },
+                .Ok(items) => {
+                    let out: Vec<Value> = []
+                    for j in items {
+                        out.push(os_launchd_job_value(j))
+                    }
+                    return Value.List(out)
+                },
+            }
         }
         if op == "launchd-start" || op == "launchd-stop" {
             let label = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a job label")?
@@ -1224,39 +1409,58 @@ pub fn eval_os_module_op(
         }
     }
 
-    // ---- darwin/plists ----
+    // ---- darwin/plists (neotales.darwin.plist, pure Blood) ----
     if mod_name == "darwin/plists" {
         if !os_is_macos() {
             fail os_platform_error(m.clone(), op.clone(), "macOS")
         }
-        if op == "plist-read" {
+        if op == "plist-read" || op == "plist-to-json" {
             let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
-            let out = run_os_cmd(m.clone(), op.clone(), ["plutil", "-convert", "json", "-o", "-", path])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return parse_json_value(out.text().trim())?
-        }
-        if op == "plist-to-json" {
-            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
-            let out = run_os_cmd(m.clone(), op.clone(), ["plutil", "-convert", "json", "-o", "-", path])?
-            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
-            return Value.Str(out.text().trim())
+            let bytes = std.sys.Fs.read(path.clone()) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot read plist '${path}'", trace: [] },
+            }
+            let parsed: Result<neotales.darwin.plist.PlistValue, neotales.darwin.plist.PlistError> = try {
+                .Ok(neotales.darwin.plist.parse(bytes.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match parsed {
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot parse plist '${path}'", trace: [] },
+                .Ok(pv) => {
+                    let v = os_plist_value_to_value(pv)
+                    if op == "plist-to-json" {
+                        return Value.Str(stringify_json_value(v))
+                    }
+                    return v
+                },
+            }
         }
         if op == "plist-write" {
             let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
             if vals.len() < 2u64 {
                 fail .RuntimeError { code: 1i64, message: "${m}: plist-write requires a value", trace: [] }
             }
-            let tmp = "${path}.vsh-tmp.json"
-            std.sys.write_text(tmp.clone(), stringify_json_value(vals[1u64].clone())) catch {
-                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "${m}: plist-write: cannot write temporary JSON file '${tmp}'", trace: [] },
+            let pv = os_value_to_plist_value(vals[1u64].clone())
+            let xml: Result<str, neotales.darwin.plist.PlistError> = try {
+                .Ok(neotales.darwin.plist.to_xml(pv)?)
+            } catch {
+                e => .Err(e),
             }
-            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["plutil", "-convert", "xml1", "-o", path, tmp])?)?
-            return Value.Void
+            match xml {
+                .Err(_) => fail .RuntimeError { code: 1i64, message: "${m}: plist-write: value cannot be represented as a plist", trace: [] },
+                .Ok(text) => {
+                    std.sys.write_text(path.clone(), text) catch {
+                        std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "${m}: plist-write: cannot write plist '${path}'", trace: [] },
+                    }
+                    return Value.Void
+                },
+            }
         }
     }
 
     Value.Undefined
 }
+
 
 priv fn eval_os_module_prefix(op: str) -> str {
     match os_module_for_command(op.clone()) {

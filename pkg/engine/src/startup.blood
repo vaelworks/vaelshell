@@ -436,7 +436,7 @@ priv fn Evaluator.first_existing_startup_file(ev: Evaluator, candidates: Vec<str
 /// Sources one startup file into this evaluator, reporting any error to
 /// stderr without aborting the session. `$SCRIPT_FILE`/`$SCRIPT_DIR` are
 /// set to the startup file for its duration and restored afterwards.
-priv fn Evaluator.source_startup_file(mut ev: Evaluator, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+priv fn Evaluator.source_startup_file(mut ev: Evaluator, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let resolved = ev.resolve_user_path(path)
     let src_opt: Option<str> = try {
         Option.Some(std.sys.Fs.read_text(resolved.clone())?)
@@ -814,7 +814,7 @@ priv fn dir_rc_slot_equal(a: Slot, b: Slot) -> bool {
 ///
 /// No-op while `no_rc` or `no_profile` is set (covers `--no-rc`,
 /// `--no-profile`, and `--clean`).
-pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     if ev.no_rc || ev.no_profile {
         return
     }
@@ -1042,7 +1042,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
 /// Because `run_startup_files` also runs for scripts, `vsh -c`, and the REPL,
 /// all of those load directory `.vshrc` files unless `--no-rc`,
 /// `--no-profile`, or `--clean` is used.
-pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let config_dir = ev.config_dir.clone()
     let sys_dir = system_config_dir_for(ev.env_vars.clone())
     let home = startup_home_dir(ev.env_vars.clone())
@@ -1100,7 +1100,7 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
 /// Runs the logout file for a login shell on clean exit: first existing of
 /// `<config>/logout.vsh`, `<config>/logout`, `~/.logout.vsh`. No-op unless
 /// `is_login && !no_profile`. Errors are reported, never fatal.
-pub fn Evaluator.run_logout_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+pub fn Evaluator.run_logout_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     if !ev.is_login || ev.no_profile {
         return
     }

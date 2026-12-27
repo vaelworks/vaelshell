@@ -1,280 +1,53 @@
 namespace vaelshell.engine
 
-/// SHA-256 round constants (first 32 bits of the fractional parts of the
-/// cube roots of the first 64 primes).
-priv fn sha256_k() -> Vec<u32> {
-    [
-        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
-        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
-        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
-        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
-        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
-        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
-        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
-        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
-    ]
-}
-
-@overflow(wrap)
-priv fn sha256_add5(a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 {
-    a + b + c + d + e
-}
-
-@overflow(wrap)
-priv fn sha256_add4(a: u32, b: u32, c: u32, d: u32) -> u32 {
-    a + b + c + d
-}
-
-@overflow(wrap)
-priv fn sha256_add2(a: u32, b: u32) -> u32 {
-    a + b
-}
-
-@overflow(wrap)
-priv fn sha256_block(mut h: Vec<u32>, block: Vec<u8>, base: u64, k: Vec<u32>) {
-    let w: Vec<u32> = Vec.with_capacity(64u64)
-    for t in 0..16u64 {
-        let i = base + t * 4u64
-        let word: u32 = ((block[i].to_u32() << 24u32) | (block[i + 1u64].to_u32() << 16u32) | (block[i + 2u64].to_u32() << 8u32) | block[i + 3u64].to_u32())
-        w.push(word)
-    }
-    for t in 16u64..64u64 {
-        let w15 = w[t - 15u64]
-        let s0: u32 = std.u32.rotate_right(w15, 7u32) ^ std.u32.rotate_right(w15, 18u32) ^ (w15 >> 3u32)
-        let w2 = w[t - 2u64]
-        let s1: u32 = std.u32.rotate_right(w2, 17u32) ^ std.u32.rotate_right(w2, 19u32) ^ (w2 >> 10u32)
-        let v: u32 = sha256_add4(w[t - 16u64], s0, w[t - 7u64], s1)
-        w.push(v)
-    }
-
-    let a = h[0u64]
-    let b = h[1u64]
-    let c = h[2u64]
-    let d = h[3u64]
-    let e = h[4u64]
-    let f = h[5u64]
-    let g = h[6u64]
-    let hh = h[7u64]
-
-    for t in 0u64..64u64 {
-        let s1: u32 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
-        let ch: u32 = (e & f) ^ ((~e) & g)
-        let t1: u32 = sha256_add5(hh, s1, ch, k[t], w[t])
-        let s0: u32 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
-        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
-        let t2: u32 = sha256_add2(s0, maj)
-
-        hh = g
-        g = f
-        f = e
-        e = sha256_add2(d, t1)
-        d = c
-        c = b
-        b = a
-        a = sha256_add2(t1, t2)
-    }
-
-    h[0u64] = sha256_add2(h[0u64], a)
-    h[1u64] = sha256_add2(h[1u64], b)
-    h[2u64] = sha256_add2(h[2u64], c)
-    h[3u64] = sha256_add2(h[3u64], d)
-    h[4u64] = sha256_add2(h[4u64], e)
-    h[5u64] = sha256_add2(h[5u64], f)
-    h[6u64] = sha256_add2(h[6u64], g)
-    h[7u64] = sha256_add2(h[7u64], hh)
-}
-
-/// Computes the raw 32-byte SHA-256 digest of `bytes`. Pure Blood
-/// implementation (no FFI); used to fingerprint directory-scoped
-/// `.vshrc` files for the trust store and as the hash behind
-/// HMAC/PBKDF2/HKDF below.
+/// Computes the raw 32-byte SHA-256 digest of `bytes` by delegating to
+/// `std.crypto.sha256`; used to fingerprint directory-scoped `.vshrc`
+/// files for the trust store and as the hash behind HMAC/PBKDF2/HKDF below.
 priv fn sha256_digest(bytes: Vec<u8>) -> Vec<u8> {
-    let bit_len: u64 = bytes.len() * 8u64
-    let padded: Vec<u8> = []
-    for b in bytes {
-        padded.push(b)
-    }
-    padded.push(0x80u8)
-    while padded.len() % 64u64 != 56u64 {
-        padded.push(0u8)
-    }
-    let shift = 56u64
-    while shift >= 0u64 {
-        let byte: u8 = ((bit_len >> shift) & 0xFFu64).to_u8()
-        padded.push(byte)
-        if shift == 0u64 {
-            break
-        }
-        shift -= 8u64
-    }
-
-    let h: Vec<u32> = [
-        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
-        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
-    ]
-    let k = sha256_k()
-
-    let base = 0u64
-    while base < padded.len() {
-        sha256_block(mut h, padded.clone(), base, k.clone())
-        base += 64u64
-    }
-
+    let d = std.crypto.sha256(bytes.clone())
     let out: Vec<u8> = []
-    for word in h {
-        let pos = 0u64
-        while pos < 4u64 {
-            let byte: u32 = (word >> (24u32 - (pos.to_u32() * 8u32))) & 0xFFu32
-            out.push(byte.to_u8())
-            pos += 1u64
-        }
+    for i in 0..32u64 {
+        out.push(d[i])
     }
     out
 }
 
 /// Computes the SHA-256 digest of `bytes` as a 64-character lowercase hex
-/// string. Pure Blood implementation (no FFI); used to fingerprint
-/// directory-scoped `.vshrc` files for the trust store.
+/// string, delegating to `std.crypto.sha256` and `std.enc.hex_str`.
 pub fn sha256_hex(bytes: Vec<u8>) -> str {
     hex_encode(sha256_digest(bytes))
 }
 
-/// Encodes `bytes` as a lowercase hexadecimal string.
+/// Encodes `bytes` as a lowercase hexadecimal string via `std.enc.hex_str`.
 pub fn hex_encode(bytes: Vec<u8>) -> str {
-    let hex_digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.new()
-    for b in bytes {
-        out.push_byte(hex_digits.byte((b.to_u32() >> 4u32).to_u64()))
-        out.push_byte(hex_digits.byte((b.to_u32() & 0xFu32).to_u64()))
-    }
-    out.to_str() catch { std.Malformed { .. } => "" }
-}
-
-/// Returns the value of a hex digit byte, or `.None` for non-hex bytes.
-priv fn hex_digit_value(b: u8) -> Option<u32> {
-    if b >= 48u8 && b <= 57u8 {
-        return .Some((b - 48u8).to_u32())
-    }
-    if b >= 97u8 && b <= 102u8 {
-        return .Some((b - 87u8).to_u32())
-    }
-    if b >= 65u8 && b <= 70u8 {
-        return .Some((b - 55u8).to_u32())
-    }
-    .None
+    std.enc.hex_str(bytes.clone())
 }
 
 /// Decodes a hexadecimal string (either case); `.None` when the length is
-/// odd or any character is not a hex digit.
+/// odd or any character is not a hex digit (via `std.enc.hex_decode_vec`).
 pub fn hex_decode(input: str) -> Option<Vec<u8>> {
-    if input.len() % 2u64 != 0u64 {
-        return .None
-    }
-    let out: Vec<u8> = []
-    let i = 0u64
-    while i < input.len() {
-        let hi = match hex_digit_value(input.byte(i)) { .Some(v) => v, .None => return .None }
-        let lo = match hex_digit_value(input.byte(i + 1u64)) { .Some(v) => v, .None => return .None }
-        out.push(((hi << 4u32) | lo).to_u8())
-        i += 2u64
+    let out = try { std.enc.hex_decode_vec(input.clone())? } catch {
+        std.Malformed { .. } => return .None,
     }
     .Some(out)
 }
 
-/// Encodes `bytes` using standard RFC 4648 base64 with `=` padding.
+/// Encodes `bytes` using standard RFC 4648 base64 with `=` padding via
+/// `std.enc.base64_encode_into`.
 pub fn base64_encode(bytes: Vec<u8>) -> str {
-    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    let out = std.bytes.Bytes.new()
-    let i = 0u64
-    while i < bytes.len() {
-        let rem = bytes.len() - i
-        let b0: u32 = bytes[i].to_u32()
-        let b1: u32 = if rem >= 2u64 { bytes[i + 1u64].to_u32() } else { 0u32 }
-        let b2: u32 = if rem >= 3u64 { bytes[i + 2u64].to_u32() } else { 0u32 }
-        let triple: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
-        out.push_byte(alphabet.byte(((triple >> 18u32) & 0x3Fu32).to_u64()))
-        out.push_byte(alphabet.byte(((triple >> 12u32) & 0x3Fu32).to_u64()))
-        if rem >= 2u64 {
-            out.push_byte(alphabet.byte(((triple >> 6u32) & 0x3Fu32).to_u64()))
-        } else {
-            out.push_byte(61u8)
-        }
-        if rem >= 3u64 {
-            out.push_byte(alphabet.byte((triple & 0x3Fu32).to_u64()))
-        } else {
-            out.push_byte(61u8)
-        }
-        i += 3u64
-    }
-    out.to_str() catch { std.Malformed { .. } => "" }
-}
-
-/// Returns the 6-bit value of a base64 alphabet byte, or `.None` otherwise.
-priv fn base64_value(b: u8) -> Option<u32> {
-    if b >= 65u8 && b <= 90u8 {
-        return .Some((b - 65u8).to_u32())
-    }
-    if b >= 97u8 && b <= 122u8 {
-        return .Some((b - 71u8).to_u32())
-    }
-    if b >= 48u8 && b <= 57u8 {
-        return .Some((b + 4u8).to_u32())
-    }
-    if b == 43u8 {
-        return .Some(62u32)
-    }
-    if b == 47u8 {
-        return .Some(63u32)
-    }
-    .None
+    let n: u64 = std.enc.base64_encoded_len(bytes.len(), std.enc.Base64.Standard)
+    let buf: Vec<u8> = Vec.zeroed_u8(n)
+    let written: u64 = std.enc.base64_encode_into(bytes.clone(), std.enc.Base64.Standard, mut buf)
+    buf.truncate(written)
+    std.text.from_utf8_lossy(buf)
 }
 
 /// Decodes standard RFC 4648 base64 with padding. Returns `.None` for any
-/// malformed input: length not a multiple of 4, characters outside the
-/// alphabet, or `=` appearing anywhere except the final two positions.
+/// malformed input, delegating strict validation to
+/// `std.enc.base64_decode_vec`.
 pub fn base64_decode(input: str) -> Option<Vec<u8>> {
-    let n = input.len()
-    if n % 4u64 != 0u64 {
-        return .None
-    }
-    let pad = 0u64
-    if n >= 1u64 && input.byte(n - 1u64) == 61u8 {
-        pad += 1u64
-        if n >= 2u64 && input.byte(n - 2u64) == 61u8 {
-            pad += 1u64
-        }
-    }
-    let body_end = n - pad
-    let i = 0u64
-    while i < body_end {
-        match base64_value(input.byte(i)) {
-            .Some(_) => (),
-            .None => return .None,
-        }
-        i += 1u64
-    }
-    let out: Vec<u8> = []
-    let j = 0u64
-    while j < n {
-        let v0 = match base64_value(input.byte(j)) { .Some(v) => v, .None => return .None }
-        let v1 = match base64_value(input.byte(j + 1u64)) { .Some(v) => v, .None => return .None }
-        let b2ok = input.byte(j + 2u64) != 61u8
-        let b3ok = input.byte(j + 3u64) != 61u8
-        let v2: u32 = if b2ok {
-            match base64_value(input.byte(j + 2u64)) { .Some(v) => v, .None => return .None }
-        } else { 0u32 }
-        let v3: u32 = if b3ok {
-            match base64_value(input.byte(j + 3u64)) { .Some(v) => v, .None => return .None }
-        } else { 0u32 }
-        let triple: u32 = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
-        out.push(((triple >> 16u32) & 0xFFu32).to_u8())
-        if b2ok {
-            out.push(((triple >> 8u32) & 0xFFu32).to_u8())
-        }
-        if b3ok {
-            out.push((triple & 0xFFu32).to_u8())
-        }
-        j += 4u64
+    let out = try { std.enc.base64_decode_vec(std.bytes.of_str(input.clone()), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => return .None,
     }
     .Some(out)
 }
@@ -303,117 +76,54 @@ priv fn bytes_concat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Computes HMAC-SHA256 (RFC 2104) of `data` under `key`; always 32 bytes.
+/// Computes HMAC-SHA256 (RFC 2104) of `data` under `key` via
+/// `std.crypto.hmac_sha256`; always 32 bytes.
 pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
-    let block_key: Vec<u8> = []
-    if key.len() > 64u64 {
-        for b in sha256_digest(key.clone()) {
-            block_key.push(b)
-        }
-    } else {
-        for b in key.clone() {
-            block_key.push(b)
-        }
+    let mac = std.crypto.hmac_sha256(key.clone(), data.clone())
+    let out: Vec<u8> = []
+    for i in 0..32u64 {
+        out.push(mac[i])
     }
-    while block_key.len() < 64u64 {
-        block_key.push(0u8)
-    }
-    let inner: Vec<u8> = []
-    let i = 0u64
-    while i < 64u64 {
-        inner.push(block_key[i] ^ 0x36u8)
-        i += 1u64
-    }
-    for b in data.clone() {
-        inner.push(b)
-    }
-    let inner_hash = sha256_digest(inner)
-    let outer: Vec<u8> = []
-    let j = 0u64
-    while j < 64u64 {
-        outer.push(block_key[j] ^ 0x5Cu8)
-        j += 1u64
-    }
-    for b in inner_hash {
-        outer.push(b)
-    }
-    sha256_digest(outer)
+    out
 }
 
-/// Derives a `dk_len`-byte key with PBKDF2-HMAC-SHA256 (RFC 8018).
-/// An iteration count of 0 is treated as 1.
+/// Derives a `dk_len`-byte key with PBKDF2-HMAC-SHA256 (RFC 8018) via
+/// `neotales.crypto.pbkdf2_hmac_sha256`. An iteration count of 0 is treated
+/// as 1 and a zero `dk_len` yields an empty vector, matching the previous
+/// hand-rolled implementation's contract; any other derivation failure
+/// (e.g. an absurd output length) also yields an empty vector rather than
+/// trapping, since this wrapper is infallible.
 pub fn pbkdf2_hmac_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u32, dk_len: u64) -> Vec<u8> {
-    let rounds: u64 = if iterations == 0u32 { 1u64 } else { iterations.to_u64() }
-    let out: Vec<u8> = []
-    let block_index = 1u64
-    while out.len() < dk_len {
-        let msg: Vec<u8> = []
-        for b in salt.clone() {
-            msg.push(b)
-        }
-        msg.push(((block_index >> 24u64) & 0xFFu64).to_u8())
-        msg.push(((block_index >> 16u64) & 0xFFu64).to_u8())
-        msg.push(((block_index >> 8u64) & 0xFFu64).to_u8())
-        msg.push((block_index & 0xFFu64).to_u8())
-        let u = hmac_sha256(password.clone(), msg)
-        let t = u.clone()
-        let r = 1u64
-        while r < rounds {
-            u = hmac_sha256(password.clone(), u.clone())
-            let k = 0u64
-            while k < 32u64 {
-                t[k] = t[k] ^ u[k]
-                k += 1u64
-            }
-            r += 1u64
-        }
-        for b in t {
-            if out.len() < dk_len {
-                out.push(b)
-            }
-        }
-        block_index += 1u64
+    if dk_len == 0u64 {
+        return []
+    }
+    let rounds: u32 = if iterations == 0u32 { 1u32 } else { iterations }
+    let out = try { neotales.crypto.pbkdf2_hmac_sha256(password.clone(), salt.clone(), rounds, dk_len)? } catch {
+        _ => return [],
     }
     out
 }
 
-/// Derives `okm_len` bytes of key material with HKDF-SHA256 (RFC 5869).
-/// An empty `salt` is replaced with 32 zero bytes, per the RFC.
+/// Derives `okm_len` bytes of key material with HKDF-SHA256 (RFC 5869) via
+/// `std.crypto.hkdf_sha256_extract_into` / `hkdf_sha256_expand_into`. An
+/// empty `salt` is replaced with 32 zero bytes by the extract step, per
+/// the RFC. Output lengths over the RFC maximum (8160 bytes) yield an
+/// empty vector rather than trapping, since this wrapper is infallible.
 pub fn hkdf_sha256(ikm: Vec<u8>, salt: Vec<u8>, info: Vec<u8>, okm_len: u64) -> Vec<u8> {
-    let eff_salt: Vec<u8> = []
-    if salt.is_empty() {
-        let z = 0u64
-        while z < 32u64 {
-            eff_salt.push(0u8)
-            z += 1u64
-        }
+    if okm_len == 0u64 {
+        return []
+    }
+    let prk: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha256_extract_into(salt.clone(), ikm.clone(), mut prk)
+    let okm: Vec<u8> = Vec.zeroed_u8(okm_len)
+    let expanded = try { std.crypto.hkdf_sha256_expand_into(prk, info.clone(), mut okm)?; true } catch {
+        _ => false,
+    }
+    if expanded {
+        okm
     } else {
-        for b in salt.clone() {
-            eff_salt.push(b)
-        }
+        []
     }
-    let prk = hmac_sha256(eff_salt, ikm.clone())
-    let out: Vec<u8> = []
-    let t: Vec<u8> = []
-    let counter = 1u64
-    while out.len() < okm_len {
-        let msg: Vec<u8> = []
-        for b in t.clone() {
-            msg.push(b)
-        }
-        for b in info.clone() {
-            msg.push(b)
-        }
-        msg.push(counter.to_u8())
-        t = hmac_sha256(prk.clone(), msg)
-        for b in t.clone() {
-            if out.len() < okm_len {
-                out.push(b)
-            }
-        }
-        counter += 1u64
-    }
-    out
 }
 
 /// Draws `n` bytes from the operating-system CSPRNG (`std.sys.Random`).
@@ -428,344 +138,11 @@ pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { VshError
     got
 }
 
-/// Multiplies two GF(2^8) elements modulo x^8+x^4+x^3+x+1 (AES field).
-priv fn gf_mul8(a: u32, b: u32) -> u32 {
-    let r = 0u32
-    let aa = a & 0xFFu32
-    let bb = b
-    while bb > 0u32 {
-        if (bb & 1u32) == 1u32 {
-            r ^= aa
-        }
-        let hi = aa & 0x80u32
-        aa = (aa << 1u32) & 0xFFu32
-        if hi != 0u32 {
-            aa ^= 0x1Bu32
-        }
-        bb >>= 1u32
-    }
-    r
-}
-
-/// Rotates an 8-bit value left by `k` bits (1..=7).
-priv fn rotl8(x: u32, k: u32) -> u32 {
-    ((x << k) | (x >> (8u32 - k))) & 0xFFu32
-}
-
-/// Generates the AES S-box algorithmically (multiplicative inverse in
-/// GF(2^8) followed by the affine transform), avoiding a hand-typed
-/// 256-entry table. Verified against NIST vectors in the unit tests.
-priv fn aes_sbox() -> Vec<u8> {
-    let s: Vec<u8> = []
-    let x = 0u64
-    while x < 256u64 {
-        let xv: u32 = x.to_u32()
-        let inv = 0u32
-        if xv != 0u32 {
-            let y = 1u64
-            while y < 256u64 {
-                if gf_mul8(xv, y.to_u32()) == 1u32 {
-                    inv = y.to_u32()
-                    break
-                }
-                y += 1u64
-            }
-        }
-        let sv: u32 = inv ^ rotl8(inv, 1u32) ^ rotl8(inv, 2u32) ^ rotl8(inv, 3u32) ^ rotl8(inv, 4u32) ^ 0x63u32
-        s.push(sv.to_u8())
-        x += 1u64
-    }
-    s
-}
-
-/// Expands a 32-byte AES-256 key into the 240-byte round-key schedule
-/// (60 words, 14 rounds) per FIPS 197.
-priv fn aes256_expand_key(key: Vec<u8>, sbox: Vec<u8>) -> Vec<u8> {
-    let rk: Vec<u8> = []
-    for b in key.clone() {
-        rk.push(b)
-    }
-    let rcon: Vec<u8> = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8]
-    let wi = 8u64
-    while wi < 60u64 {
-        let base = (wi - 1u64) * 4u64
-        let t0: u32 = sbox[rk[base].to_u64()].to_u32()
-        let t1: u32 = sbox[rk[base + 1u64].to_u64()].to_u32()
-        let t2: u32 = sbox[rk[base + 2u64].to_u64()].to_u32()
-        let t3: u32 = sbox[rk[base + 3u64].to_u64()].to_u32()
-        let u0 = rk[base].to_u32()
-        let u1 = rk[base + 1u64].to_u32()
-        let u2 = rk[base + 2u64].to_u32()
-        let u3 = rk[base + 3u64].to_u32()
-        let w0 = if wi % 8u64 == 0u64 { (t1 ^ rcon[(wi / 8u64) - 1u64].to_u32()) } else { u0 }
-        let w1 = if wi % 8u64 == 0u64 { t2 } else { u1 }
-        let w2 = if wi % 8u64 == 0u64 { t3 } else { u2 }
-        let w3 = if wi % 8u64 == 0u64 { t0 } else { u3 }
-        let s0 = if wi % 8u64 == 4u64 { t0 } else { w0 }
-        let s1 = if wi % 8u64 == 4u64 { t1 } else { w1 }
-        let s2 = if wi % 8u64 == 4u64 { t2 } else { w2 }
-        let s3 = if wi % 8u64 == 4u64 { t3 } else { w3 }
-        let prev = (wi - 8u64) * 4u64
-        rk.push(rk[prev] ^ s0.to_u8())
-        rk.push(rk[prev + 1u64] ^ s1.to_u8())
-        rk.push(rk[prev + 2u64] ^ s2.to_u8())
-        rk.push(rk[prev + 3u64] ^ s3.to_u8())
-        wi += 1u64
-    }
-    rk
-}
-
-/// Xors round key `round` of the expanded schedule into the state in place.
-priv fn aes_add_round_key(mut st: Vec<u8>, rk: Vec<u8>, round: u64) {
-    let base = round * 16u64
-    let i = 0u64
-    while i < 16u64 {
-        st[i] = st[i] ^ rk[base + i]
-        i += 1u64
-    }
-}
-
-/// Applies the AES S-box to every state byte in place.
-priv fn aes_sub_bytes(mut st: Vec<u8>, sbox: Vec<u8>) {
-    let i = 0u64
-    while i < 16u64 {
-        st[i] = sbox[st[i].to_u64()]
-        i += 1u64
-    }
-}
-
-/// Applies the ShiftRows permutation to the state in place.
-priv fn aes_shift_rows(mut st: Vec<u8>) {
-    let old = st.clone()
-    let r = 0u64
-    while r < 4u64 {
-        let c = 0u64
-        while c < 4u64 {
-            st[r + 4u64 * c] = old[r + 4u64 * ((c + r) % 4u64)]
-            c += 1u64
-        }
-        r += 1u64
-    }
-}
-
-/// Double a GF(2^8) element (`xtime`).
-priv fn gf_xtime(a: u32) -> u32 {
-    let shifted = (a << 1u32) & 0xFFu32
-    if (a & 0x80u32) != 0u32 { shifted ^ 0x1Bu32 } else { shifted }
-}
-
-/// Applies the MixColumns transform to the state in place.
-priv fn aes_mix_columns(mut st: Vec<u8>) {
-    let c = 0u64
-    while c < 4u64 {
-        let base = 4u64 * c
-        let a0: u32 = st[base].to_u32()
-        let a1: u32 = st[base + 1u64].to_u32()
-        let a2: u32 = st[base + 2u64].to_u32()
-        let a3: u32 = st[base + 3u64].to_u32()
-        st[base] = (gf_xtime(a0) ^ (gf_xtime(a1) ^ a1) ^ a2 ^ a3).to_u8()
-        st[base + 1u64] = (a0 ^ gf_xtime(a1) ^ (gf_xtime(a2) ^ a2) ^ a3).to_u8()
-        st[base + 2u64] = (a0 ^ a1 ^ gf_xtime(a2) ^ (gf_xtime(a3) ^ a3)).to_u8()
-        st[base + 3u64] = ((gf_xtime(a0) ^ a0) ^ a1 ^ a2 ^ gf_xtime(a3)).to_u8()
-        c += 1u64
-    }
-}
-
-/// Encrypts one 16-byte block with AES-256 given the expanded key schedule.
-priv fn aes256_encrypt_block(rk: Vec<u8>, sbox: Vec<u8>, inp: Vec<u8>) -> Vec<u8> {
-    let st: Vec<u8> = []
-    let i = 0u64
-    while i < 16u64 {
-        st.push(inp[i])
-        i += 1u64
-    }
-    aes_add_round_key(mut st, rk.clone(), 0u64)
-    let round = 1u64
-    while round < 14u64 {
-        aes_sub_bytes(mut st, sbox.clone())
-        aes_shift_rows(mut st)
-        aes_mix_columns(mut st)
-        aes_add_round_key(mut st, rk.clone(), round)
-        round += 1u64
-    }
-    aes_sub_bytes(mut st, sbox.clone())
-    aes_shift_rows(mut st)
-    aes_add_round_key(mut st, rk.clone(), 14u64)
-    st
-}
-
-/// Xors two 16-byte blocks, returning a fresh vector.
-priv fn xor16(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i = 0u64
-    while i < 16u64 {
-        out.push(a[i] ^ b[i])
-        i += 1u64
-    }
-    out
-}
-
-/// Returns a fresh 16-byte zero block.
-priv fn zero16() -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i = 0u64
-    while i < 16u64 {
-        out.push(0u8)
-        i += 1u64
-    }
-    out
-}
-
-/// Multiplies two GF(2^128) elements per SP 800-38D Algorithm 1
-/// (bit-reflected, reduction polynomial x^128 + x^7 + x^2 + x + 1).
-priv fn gf128_mul(x: Vec<u8>, y: Vec<u8>) -> Vec<u8> {
-    let z: Vec<u8> = []
-    let i0 = 0u64
-    while i0 < 16u64 {
-        z.push(0u8)
-        i0 += 1u64
-    }
-    let v: Vec<u8> = []
-    for b in y.clone() {
-        v.push(b)
-    }
-    let i = 0u64
-    while i < 128u64 {
-        let byte: u32 = x[i / 8u64].to_u32()
-        let bit: u32 = (byte >> (7u32 - ((i % 8u64).to_u32()))) & 1u32
-        if bit == 1u32 {
-            let j = 0u64
-            while j < 16u64 {
-                z[j] = z[j] ^ v[j]
-                j += 1u64
-            }
-        }
-        let lsb: u8 = v[15u64] & 1u8
-        let shifted: Vec<u8> = []
-        let k = 0u64
-        while k < 16u64 {
-            let hi: u32 = if k > 0u64 { ((v[k - 1u64].to_u32() & 1u32) << 7u32) } else { 0u32 }
-            shifted.push((((v[k].to_u32() >> 1u32) | hi) & 0xFFu32).to_u8())
-            k += 1u64
-        }
-        v = shifted
-        if lsb == 1u8 {
-            v[0u64] = v[0u64] ^ 0xE1u8
-        }
-        i += 1u64
-    }
-    z
-}
-
-/// One GHASH accumulation step: `gf128_mul(y xor block, h)`.
-priv fn ghash_step(y: Vec<u8>, block: Vec<u8>, h: Vec<u8>) -> Vec<u8> {
-    gf128_mul(xor16(y, block), h)
-}
-
-/// Pushes a 16-byte block of `data` (zero-padded on the final partial
-/// block) into GHASH starting from state `y`, returning the new state.
-priv fn ghash_data(y: Vec<u8>, data: Vec<u8>, h: Vec<u8>) -> Vec<u8> {
-    let state = y.clone()
-    let pos = 0u64
-    while pos < data.len() {
-        let take = if data.len() - pos >= 16u64 { 16u64 } else { data.len() - pos }
-        let block: Vec<u8> = []
-        let i = 0u64
-        while i < 16u64 {
-            block.push(if i < take { data[pos + i] } else { 0u8 })
-            i += 1u64
-        }
-        state = ghash_step(state.clone(), block, h.clone())
-        pos += take
-    }
-    state
-}
-
-/// Computes the GCM authentication tag (SP 800-38D) for `aad` and
-/// `ciphertext` under the expanded key, for a 12-byte nonce.
-priv fn gcm_tag(rk: Vec<u8>, sbox: Vec<u8>, nonce: Vec<u8>, aad: Vec<u8>, ciphertext: Vec<u8>) -> Vec<u8> {
-    let h = aes256_encrypt_block(rk.clone(), sbox.clone(), zero16())
-    let y = ghash_data(zero16(), aad.clone(), h.clone())
-    y = ghash_data(y.clone(), ciphertext.clone(), h.clone())
-    let len_block: Vec<u8> = []
-    let aad_bits: u64 = aad.len() * 8u64
-    let ct_bits: u64 = ciphertext.len() * 8u64
-    let s = 0u64
-    while s < 8u64 {
-        len_block.push(((aad_bits >> (56u64 - s * 8u64)) & 0xFFu64).to_u8())
-        s += 1u64
-    }
-    let t = 0u64
-    while t < 8u64 {
-        len_block.push(((ct_bits >> (56u64 - t * 8u64)) & 0xFFu64).to_u8())
-        t += 1u64
-    }
-    y = ghash_step(y.clone(), len_block, h.clone())
-    let j0: Vec<u8> = []
-    for b in nonce.clone() {
-        j0.push(b)
-    }
-    j0.push(0u8)
-    j0.push(0u8)
-    j0.push(0u8)
-    j0.push(1u8)
-    let ej0 = aes256_encrypt_block(rk.clone(), sbox.clone(), j0)
-    xor16(y, ej0)
-}
-
-/// Increments the last 32 bits of a GCM counter block (big-endian),
-/// returning a fresh vector.
-priv fn inc32(ctr: Vec<u8>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for b in ctr.clone() {
-        out.push(b)
-    }
-    let k = 15u64
-    while k >= 12u64 {
-        if out[k] == 255u8 {
-            out[k] = 0u8
-        } else {
-            out[k] = out[k] + 1u8
-            break
-        }
-        if k == 12u64 {
-            break
-        }
-        k -= 1u64
-    }
-    out
-}
-
-/// XORs `input` with the GCM counter-mode keystream (encryption and
-/// decryption are the same operation). `rk` is the expanded AES-256 key.
-priv fn gcm_ctr(rk: Vec<u8>, sbox: Vec<u8>, nonce: Vec<u8>, input: Vec<u8>) -> Vec<u8> {
-    let ctr: Vec<u8> = []
-    for b in nonce.clone() {
-        ctr.push(b)
-    }
-    ctr.push(0u8)
-    ctr.push(0u8)
-    ctr.push(0u8)
-    ctr.push(1u8)
-    let out: Vec<u8> = []
-    let pos = 0u64
-    while pos < input.len() {
-        ctr = inc32(ctr.clone())
-        let ks = aes256_encrypt_block(rk.clone(), sbox.clone(), ctr.clone())
-        let take = if input.len() - pos >= 16u64 { 16u64 } else { input.len() - pos }
-        let i = 0u64
-        while i < take {
-            out.push(input[pos + i] ^ ks[i])
-            i += 1u64
-        }
-        pos += take
-    }
-    out
-}
-
-/// Encrypts `plaintext` with AES-256-GCM (FIPS 197 / SP 800-38D),
-/// returning `ciphertext || 16-byte authentication tag`. Fails cleanly
-/// when the key is not 32 bytes or the nonce is not 12 bytes.
+/// Encrypts `plaintext` with AES-256-GCM (FIPS 197 / SP 800-38D) via
+/// `std.crypto.AesGcmKey`, returning `ciphertext || 16-byte authentication
+/// tag`. The expanded key schedule is wiped with `AesGcmKey.wipe` before
+/// returning. Fails cleanly when the key is not 32 bytes or the nonce is
+/// not 12 bytes.
 pub fn aes256_gcm_encrypt(key32: Vec<u8>, nonce12: Vec<u8>, aad: Vec<u8>, plaintext: Vec<u8>) -> Vec<u8> fails { VshError } {
     if key32.len() != 32u64 {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: key must be 32 bytes", trace: [] }
@@ -773,17 +150,29 @@ pub fn aes256_gcm_encrypt(key32: Vec<u8>, nonce12: Vec<u8>, aad: Vec<u8>, plaint
     if nonce12.len() != 12u64 {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: nonce must be 12 bytes", trace: [] }
     }
-    let sbox = aes_sbox()
-    let rk = aes256_expand_key(key32.clone(), sbox.clone())
-    let ct = gcm_ctr(rk.clone(), sbox.clone(), nonce12.clone(), plaintext.clone())
-    let tag = gcm_tag(rk.clone(), sbox.clone(), nonce12.clone(), aad.clone(), ct.clone())
-    bytes_concat(ct, tag)
+    let k = try { std.crypto.AesGcmKey.new(key32.clone())? } catch {
+        _ => fail .RuntimeError { code: 1i64, message: "aes-256-gcm: key must be 32 bytes", trace: [] },
+    }
+    let outb = std.bytes.Bytes.new()
+    let sealed = try { k.seal(nonce12.clone(), aad.clone(), plaintext.clone(), mut outb)?; true } catch {
+        _ => false,
+    }
+    k.wipe()
+    if !sealed {
+        fail .RuntimeError { code: 1i64, message: "aes-256-gcm: encryption failed", trace: [] }
+    }
+    let out: Vec<u8> = []
+    for i in 0..outb.len() {
+        out.push(outb.byte(i))
+    }
+    out
 }
 
-/// Decrypts AES-256-GCM `ct_and_tag` (`ciphertext || 16-byte tag`),
-/// verifying the tag in constant time before releasing any plaintext.
-/// Fails cleanly on authentication mismatch, truncated input, or bad
-/// key/nonce lengths.
+/// Decrypts AES-256-GCM `ct_and_tag` (`ciphertext || 16-byte tag`) via
+/// `std.crypto.AesGcmKey.open`, which verifies the tag in constant time
+/// before releasing any plaintext. The expanded key schedule is wiped
+/// with `AesGcmKey.wipe` before returning. Fails cleanly on authentication
+/// mismatch, truncated input, or bad key/nonce lengths.
 pub fn aes256_gcm_decrypt(key32: Vec<u8>, nonce12: Vec<u8>, aad: Vec<u8>, ct_and_tag: Vec<u8>) -> Vec<u8> fails { VshError } {
     if key32.len() != 32u64 {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: key must be 32 bytes", trace: [] }
@@ -794,24 +183,23 @@ pub fn aes256_gcm_decrypt(key32: Vec<u8>, nonce12: Vec<u8>, aad: Vec<u8>, ct_and
     if ct_and_tag.len() < 16u64 {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: ciphertext too short", trace: [] }
     }
-    let ct_len = ct_and_tag.len() - 16u64
-    let ct = bytes_range(ct_and_tag.clone(), 0u64, ct_len)
-    let given_tag = bytes_range(ct_and_tag.clone(), ct_len, 16u64)
-    let sbox = aes_sbox()
-    let rk = aes256_expand_key(key32.clone(), sbox.clone())
-    let expected = gcm_tag(rk.clone(), sbox.clone(), nonce12.clone(), aad.clone(), ct.clone())
-    let diff = 0u32
-    let i = 0u64
-    while i < 16u64 {
-        diff |= (given_tag[i] ^ expected[i]).to_u32()
-        i += 1u64
+    let k = try { std.crypto.AesGcmKey.new(key32.clone())? } catch {
+        _ => fail .RuntimeError { code: 1i64, message: "aes-256-gcm: key must be 32 bytes", trace: [] },
     }
-    if diff != 0u32 {
+    let outb = std.bytes.Bytes.new()
+    let opened = try { k.open(nonce12.clone(), aad.clone(), ct_and_tag.clone(), mut outb)?; true } catch {
+        _ => false,
+    }
+    k.wipe()
+    if !opened {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: authentication failed", trace: [] }
     }
-    gcm_ctr(rk.clone(), sbox.clone(), nonce12.clone(), ct)
+    let out: Vec<u8> = []
+    for i in 0..outb.len() {
+        out.push(outb.byte(i))
+    }
+    out
 }
-
 /// Appends `v` as 4 big-endian bytes to a copy of `out`.
 priv fn push_u32_be(out: Vec<u8>, v: u32) -> Vec<u8> {
     let res: Vec<u8> = []

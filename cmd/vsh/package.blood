@@ -8,7 +8,5 @@ Package {
         Dep { name: "vaelshell.repl", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "vaelshell.lsp", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["vsh_libsecret_*"]
-    }
+    ffi: Ffi {}
 }

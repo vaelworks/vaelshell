@@ -186,31 +186,133 @@ pub fn is_valid_reg_type(reg_type: str) -> bool {
         || t == "REG_NONE"
 }
 
-priv fn run_reg_cmd(op: str, reg_args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process } fails { VshError } {
-    let cmd = neotales.exec.Command.new("reg").args(reg_args)
-    try {
-        cmd.output()?
-    } catch {
-        neotales.exec.ExecError.NotFound { .. } => fail .RuntimeError { code: 127i64, message: "std/winreg: ${op}: 'reg' command not found", trace: [] },
-        neotales.exec.ExecError.SpawnFailed { message, .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${message}", trace: [] },
-        neotales.exec.ExecError.NonZeroExit { code, .. } => fail .RuntimeError { code: code.to_i64(), message: "std/winreg: ${op} failed", trace: [] },
-        neotales.exec.ExecError.Timeout { .. } => fail .RuntimeError { code: 124i64, message: "std/winreg: ${op}: timed out", trace: [] },
-        neotales.exec.ExecError.IoError { message, .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${message}", trace: [] },
-        neotales.exec.ExecError.InvalidCommand { reason, .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${reason}", trace: [] },
-        neotales.exec.ExecError.EmptyPipeline => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: empty pipeline", trace: [] },
-        neotales.exec.ExecError.Utf8Error { .. } => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: invalid UTF-8 output", trace: [] },
+
+/// Uppercases ASCII letters in `s` (for registry type comparison).
+priv fn reg_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Splits a registry key path into its hive and subkey at the first
+/// backslash, accepting both long (`HKEY_LOCAL_MACHINE\...`) and short
+/// (`HKLM\...`) hive names. Returns `.None` when no known hive prefixes
+/// the path.
+priv fn reg_split_key(key: str) -> Option<(neotales.win.reg.Hive, str)> {
+    let k = key.trim()
+    if k.starts_with("HKEY_LOCAL_MACHINE\\") {
+        return .Some((.Hklm, k[19u64..k.len()].clone()))
+    }
+    if k.starts_with("HKLM\\") {
+        return .Some((.Hklm, k[5u64..k.len()].clone()))
+    }
+    if k.starts_with("HKEY_CURRENT_USER\\") {
+        return .Some((.Hkcu, k[18u64..k.len()].clone()))
+    }
+    if k.starts_with("HKCU\\") {
+        return .Some((.Hkcu, k[5u64..k.len()].clone()))
+    }
+    if k.starts_with("HKEY_CLASSES_ROOT\\") {
+        return .Some((.Hkcr, k[18u64..k.len()].clone()))
+    }
+    if k.starts_with("HKCR\\") {
+        return .Some((.Hkcr, k[5u64..k.len()].clone()))
+    }
+    if k.starts_with("HKEY_USERS\\") {
+        return .Some((.Hku, k[11u64..k.len()].clone()))
+    }
+    if k.starts_with("HKU\\") {
+        return .Some((.Hku, k[4u64..k.len()].clone()))
+    }
+    if k.starts_with("HKEY_CURRENT_CONFIG\\") {
+        return .Some((.Hkcc, k[20u64..k.len()].clone()))
+    }
+    if k.starts_with("HKCC\\") {
+        return .Some((.Hkcc, k[5u64..k.len()].clone()))
+    }
+    .None
+}
+
+/// Converts a `neotales.win.reg.RegValue` into the VaelShell value
+/// representation returned by the `std/winreg` operations.
+priv fn reg_value_to_value(v: neotales.win.reg.RegValue) -> Value {
+    match v {
+        .Sz(s) => Value.Str(s.clone()),
+        .ExpandSz(s) => Value.Str(s.clone()),
+        .Dword(n) => Value.Long(n.to_i64()),
+        .Qword(n) => {
+            if n > 9223372036854775807u64 {
+                Value.Long(9223372036854775807i64)
+            } else {
+                Value.Long(n.to_i64())
+            }
+        },
+        .Binary(bytes) => Value.Binary(bytes.clone()),
+        .MultiSz(xs) => {
+            let out: Vec<Value> = []
+            for x in xs {
+                out.push(Value.Str(x.clone()))
+            }
+            Value.List(out)
+        },
     }
 }
 
+/// Returns the `REG_*` type name for a `neotales.win.reg.RegValue`.
+priv fn reg_value_type_name(v: neotales.win.reg.RegValue) -> str {
+    match v {
+        .Sz(_) => "REG_SZ",
+        .ExpandSz(_) => "REG_EXPAND_SZ",
+        .Dword(_) => "REG_DWORD",
+        .Qword(_) => "REG_QWORD",
+        .Binary(_) => "REG_BINARY",
+        .MultiSz(_) => "REG_MULTI_SZ",
+    }
+}
+
+/// Parses a decimal or `0x`-hex integer text as `i64`, defaulting to 0
+/// for unparseable input (the previous `reg.exe /d` path forwarded the
+/// raw text; the typed store needs a number).
+priv fn reg_parse_i64_text(s: str) -> i64 {
+    let t = s.trim()
+    if t.starts_with("0x") || t.starts_with("0X") {
+        if parse_hex_i64(t[2u64..t.len()].clone()) is .Some(n) {
+            return n
+        }
+        return 0i64
+    }
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed ?? 0i64
+}
+
+priv fn reg_fail(op: str, e: neotales.win.reg.RegError) -> VshError {
+    .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${neotales.win.reg.RegError.describe(e.clone())}", trace: [] }
+}
+
 /// Evaluates a `std/winreg` builtin operation (`reg-get`, `reg-set`, `reg-delete`,
-/// `reg-exists`, `reg-list`, `reg-keys`, `reg-values`) via Windows `reg.exe`.
+/// `reg-exists`, `reg-list`, `reg-keys`, `reg-values`) by delegating to
+/// `neotales.win.reg.RegStore`. Input validation (safe local key path and
+/// the `reg.exe /t` type allowlist) is unchanged and runs before the
+/// Windows platform check.
 pub fn eval_winreg_op(
     op: str,
     vals: Vec<Value>,
     name_opt: Option<str>,
     type_opt: Option<str>,
     value_opt: Option<Value>,
-) -> Value needs { std.sys.Process } fails { VshError } {
+) -> Value needs { neotales.win.reg.RegStore } fails { VshError } {
     if vals.is_empty() {
         fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} requires a registry key path", trace: [] }
     }
@@ -231,6 +333,13 @@ pub fn eval_winreg_op(
         fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} is only supported on Windows", trace: [] }
     }
 
+    let hive_sub = match reg_split_key(key.clone()) {
+        .Some(pair) => pair,
+        .None => fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: unsafe registry key path (must be a local key not starting with '/', '-', or '\\')", trace: [] },
+    }
+    let hive = hive_sub.0.clone()
+    let subkey = hive_sub.1.clone()
+
     if op == "reg-get" {
         let vname = if name_opt is .Some(n) {
             n.clone()
@@ -239,28 +348,16 @@ pub fn eval_winreg_op(
         } else {
             ""
         }
-        let args: Vec<str> = ["query", key]
-        if vname.is_empty() {
-            args.push("/ve")
-        } else {
-            args.push("/v")
-            args.push(vname)
+        let got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+            .Ok(neotales.win.reg.RegStore.get_value(hive.clone(), subkey.clone(), vname.clone())?)
+        } catch {
+            e => .Err(e),
         }
-        let out = run_reg_cmd(op, args)?
-        if out.code.to_i64() != 0i64 {
-            return Value.Null
+        match got {
+            .Ok(v) => return reg_value_to_value(v),
+            .Err(.NotFound) => return Value.Null,
+            .Err(e) => fail reg_fail(op.clone(), e),
         }
-        let parsed = parse_reg_query_output(out.text())
-        if parsed is .Record(rm) {
-            if rm.lookup("values") is .Some(.List(items)) {
-                if !items.is_empty() {
-                    if items[0u64].clone() is .Record(entry) {
-                        return entry.lookup("value") ?? Value.Null
-                    }
-                }
-            }
-        }
-        return Value.Null
     }
 
     if op == "reg-set" {
@@ -286,13 +383,13 @@ pub fn eval_winreg_op(
         let reg_type = if type_opt is .Some(t) && !t.is_empty() {
             t.clone()
         } else {
-            match val_v {
+            match val_v.clone() {
                 .Long(_) => "REG_DWORD",
                 .List(_) => "REG_MULTI_SZ",
                 _ => "REG_SZ",
             }
         }
-        let data_str = match val_v {
+        let data_str = match val_v.clone() {
             .List(xs) => {
                 let parts: Vec<str> = []
                 for x in xs { parts.push(Value.to_text(x.clone())) }
@@ -300,25 +397,42 @@ pub fn eval_winreg_op(
             },
             other => Value.to_text(other),
         }
-        let args: Vec<str> = ["add", key]
-        if vname.is_empty() {
-            args.push("/ve")
+        let rt = reg_upper(reg_type.clone())
+        let rv: neotales.win.reg.RegValue = if rt == "REG_DWORD" {
+            let n = reg_parse_i64_text(data_str.clone())
+            .Dword(if n < 0i64 { 0u32 } else { n.to_u32() })
+        } else if rt == "REG_QWORD" {
+            let n = reg_parse_i64_text(data_str.clone())
+            .Qword(if n < 0i64 { 0u64 } else { n.to_u64() })
+        } else if rt == "REG_MULTI_SZ" {
+            match val_v.clone() {
+                .List(xs) => {
+                    let parts: Vec<str> = []
+                    for x in xs { parts.push(Value.to_text(x.clone())) }
+                    .MultiSz(parts)
+                },
+                _ => .MultiSz(if data_str.is_empty() { [] } else { [data_str.clone()] }),
+            }
+        } else if rt == "REG_EXPAND_SZ" {
+            .ExpandSz(data_str.clone())
+        } else if rt == "REG_BINARY" {
+            .Binary(std.bytes.of_str(data_str.clone()))
+        } else if rt == "REG_NONE" {
+            // `RegValue` has no REG_NONE variant; store empty binary data.
+            .Binary([])
         } else {
-            args.push("/v")
-            args.push(vname)
+            .Sz(data_str.clone())
         }
-        args.push("/t")
-        args.push(reg_type)
-        args.push("/d")
-        args.push(data_str)
-        args.push("/f")
-        let out = run_reg_cmd(op, args)?
-        if out.code.to_i64() != 0i64 {
-            let err_msg = out.error_text().trim()
-            let msg = if err_msg.is_empty() { "std/winreg: reg-set failed" } else { "std/winreg: reg-set: ${err_msg}" }
-            fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
+        let stored: Result<(), neotales.win.reg.RegError> = try {
+            neotales.win.reg.RegStore.set_value(hive.clone(), subkey.clone(), vname.clone(), rv)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
         }
-        return Value.Void
+        match stored {
+            .Ok(()) => return Value.Void,
+            .Err(e) => fail reg_fail(op.clone(), e),
+        }
     }
 
     if op == "reg-delete" {
@@ -329,19 +443,20 @@ pub fn eval_winreg_op(
         } else {
             ""
         }
-        let args: Vec<str> = ["delete", key]
-        if !vname.is_empty() {
-            args.push("/v")
-            args.push(vname)
+        let deleted: Result<(), neotales.win.reg.RegError> = try {
+            if vname.is_empty() {
+                neotales.win.reg.RegStore.delete_tree(hive.clone(), subkey.clone())?
+            } else {
+                neotales.win.reg.RegStore.delete_value(hive.clone(), subkey.clone(), vname.clone())?
+            }
+            .Ok(())
+        } catch {
+            e => .Err(e),
         }
-        args.push("/f")
-        let out = run_reg_cmd(op, args)?
-        if out.code.to_i64() != 0i64 {
-            let err_msg = out.error_text().trim()
-            let msg = if err_msg.is_empty() { "std/winreg: reg-delete failed" } else { "std/winreg: reg-delete: ${err_msg}" }
-            fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
+        match deleted {
+            .Ok(()) => return Value.Void,
+            .Err(e) => fail reg_fail(op.clone(), e),
         }
-        return Value.Void
     }
 
     if op == "reg-exists" {
@@ -352,33 +467,75 @@ pub fn eval_winreg_op(
         } else {
             ""
         }
-        let args: Vec<str> = ["query", key]
-        if !vname.is_empty() {
-            args.push("/v")
-            args.push(vname)
+        if vname.is_empty() {
+            let listed: Result<Vec<str>, neotales.win.reg.RegError> = try {
+                .Ok(neotales.win.reg.RegStore.list_subkeys(hive.clone(), subkey.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match listed {
+                .Ok(_) => return Value.Bool(true),
+                .Err(_) => return Value.Bool(false),
+            }
         }
-        let out = run_reg_cmd(op, args)?
-        return Value.Bool(out.code.to_i64() == 0i64)
+        let got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+            .Ok(neotales.win.reg.RegStore.get_value(hive.clone(), subkey.clone(), vname.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Ok(_) => return Value.Bool(true),
+            .Err(_) => return Value.Bool(false),
+        }
     }
 
     if op == "reg-list" || op == "reg-keys" || op == "reg-values" {
-        let out = run_reg_cmd(op, ["query", key])?
-        if out.code.to_i64() != 0i64 {
-            let err_msg = out.error_text().trim()
-            let msg = if err_msg.is_empty() { "std/winreg: ${op} failed" } else { "std/winreg: ${op}: ${err_msg}" }
-            fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
-        }
-        let parsed = parse_reg_query_output(out.text())
-        if op == "reg-list" {
-            return parsed
-        }
-        if parsed is .Record(rm) {
-            if op == "reg-keys" {
-                return rm.lookup("keys") ?? Value.List([])
+        let keys: Vec<Value> = []
+        if op == "reg-list" || op == "reg-keys" {
+            let listed: Result<Vec<str>, neotales.win.reg.RegError> = try {
+                .Ok(neotales.win.reg.RegStore.list_subkeys(hive.clone(), subkey.clone())?)
+            } catch {
+                e => .Err(e),
             }
-            return rm.lookup("values") ?? Value.List([])
+            match listed {
+                .Err(e) => fail reg_fail(op.clone(), e),
+                .Ok(names) => {
+                    for n in names {
+                        keys.push(Value.Str(n.clone()))
+                    }
+                },
+            }
         }
-        return Value.List([])
+        let values: Vec<Value> = []
+        if op == "reg-list" || op == "reg-values" {
+            let listed: Result<Vec<(str, neotales.win.reg.RegValue)>, neotales.win.reg.RegError> = try {
+                .Ok(neotales.win.reg.RegStore.list_values(hive.clone(), subkey.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match listed {
+                .Err(e) => fail reg_fail(op.clone(), e),
+                .Ok(rows) => {
+                    for row in rows {
+                        let rec: Map<str, Value> = Map.new()
+                        rec.insert("name", Value.Str(row.0.clone()))
+                        rec.insert("type", Value.Str(reg_value_type_name(row.1.clone())))
+                        rec.insert("value", reg_value_to_value(row.1.clone()))
+                        values.push(Value.Record(rec))
+                    }
+                },
+            }
+        }
+        if op == "reg-keys" {
+            return Value.List(keys)
+        }
+        if op == "reg-values" {
+            return Value.List(values)
+        }
+        let out: Map<str, Value> = Map.new()
+        out.insert("keys", Value.List(keys))
+        out.insert("values", Value.List(values))
+        return Value.Record(out)
     }
 
     Value.Undefined

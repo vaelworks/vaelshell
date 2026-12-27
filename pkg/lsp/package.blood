@@ -5,4 +5,5 @@ Package {
     deps: [
         Dep { name: "vaelshell.engine", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

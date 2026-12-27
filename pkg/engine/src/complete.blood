@@ -179,7 +179,7 @@ priv fn completion_build_ctx(line: str, words: Vec<str>, command: str, prefix: s
 /// string) with the context record, returning its raw result. Errors are
 /// caught and yield `Value.Void`; captured stdout/stderr and any leaked
 /// scopes from a failing handler are discarded/restored.
-priv fn Evaluator.completion_invoke_handler(mut ev: Evaluator, handler: Value, ctx: Value) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+priv fn Evaluator.completion_invoke_handler(mut ev: Evaluator, handler: Value, ctx: Value) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let depth = ev.scopes.len()
     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
     let saved_err = std.mem.replace(mut ev.stderr_buf, std.bytes.Bytes.new())
@@ -397,7 +397,7 @@ priv fn completion_count_positionals(words: Vec<str>, arg_index: u64, params: Ve
 /// Evaluates a parameter's `@tab(expr)` and invokes the result (closure or
 /// function reference) with `ctx`, normalizing whatever it produces; a plain
 /// list/string/record result is normalized directly.
-priv fn Evaluator.completion_eval_tab(mut ev: Evaluator, expr: Expr, ctx: Value, prefix: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+priv fn Evaluator.completion_eval_tab(mut ev: Evaluator, expr: Expr, ctx: Value, prefix: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let depth = ev.scopes.len()
     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
     let saved_err = std.mem.replace(mut ev.stderr_buf, std.bytes.Bytes.new())
@@ -611,7 +611,7 @@ priv fn Evaluator.completion_command_candidates(ev: Evaluator, prefix: str) -> V
 /// `description`, and `kind` fields, filtered to the current word prefix,
 /// deduplicated, and sorted by text. Handler/`@tab` errors yield no
 /// candidates from that handler rather than failing completion.
-pub fn Evaluator.complete_input(mut ev: Evaluator, line: str, cursor: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, VshLibsecret } {
+pub fn Evaluator.complete_input(mut ev: Evaluator, line: str, cursor: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let cur = if cursor > line.len() { line.len() } else { cursor }
     let before = line[0u64..cur].clone()
     let words = completion_split_words(before.clone())
