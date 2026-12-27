@@ -80,15 +80,16 @@ let raw = unprotect($blob, --key "k")                                         //
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
 - **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh inspect`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
-- **`editors/`**: Editor integrations for VaelShell under `editors/` (all six):
+- **`editors/`**: Editor integrations for VaelShell under `editors/` (all seven):
   - **`editors/vscode`**: VS Code, Cursor, Windsurf, and VSCodium language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`), with setup guides for Neovim, Helix, and Zed.
   - **`editors/fresh`** (git submodule → [`vaelworks/fresh-vaelshell`](https://github.com/vaelworks/fresh-vaelshell)): Fresh (`sinelaw/fresh`) language pack — `grammars/vaelshell.sublime-syntax` grammar, `fresh.language` comment/indent rules, and `vsh lsp` (`autoStart`) wiring.
   - **`editors/ttt`**: TTT (`eugenioenko/ttt`) — synced TextMate grammar copy (`vaelshell.tmLanguage.json`) with TextMate + `vsh lsp` registration instructions.
   - **`editors/nano`**: GNU Nano — `vaelshell.nanorc` syntax highlighting for `.vsh`/`.vshm`.
   - **`editors/neovim`** (git submodule → [`vaelworks/vaelshell.nvim`](https://github.com/vaelworks/vaelshell.nvim)): Neovim — `ftdetect`, full `syntax/vaelshell.vim`, and `ftplugin` starting `vsh lsp` via `vim.lsp.start`.
   - **`editors/zed`** (git submodule → [`vaelworks/zed-vaelshell`](https://github.com/vaelworks/zed-vaelshell)): Zed — dev-extension manifest (`extension.toml`) and language config (`languages/vaelshell/config.toml`) registering `vaelshell` + `vaelshell-lsp`.
+  - **`editors/tree-sitter`** (git submodule → [`vaelworks/tree-sitter-vaelshell`](https://github.com/vaelworks/tree-sitter-vaelshell)): Standalone Tree-sitter grammar for VaelShell (`grammar.js`, committed generated `src/parser.c`, `queries/highlights.scm`, corpus tests) — pinned by `editors/zed` for Zed and reusable from Neovim (nvim-treesitter) and Helix.
 
-  `editors/neovim`, `editors/zed`, and `editors/fresh` are git submodules backed by their standalone `vaelworks/*` repos above. Clone with `git clone --recursive` (or run `git submodule update --init` after a plain clone) to populate them.
+  `editors/neovim`, `editors/zed`, `editors/fresh`, and `editors/tree-sitter` are git submodules backed by their standalone `vaelworks/*` repos above. Clone with `git clone --recursive` (or run `git submodule update --init` after a plain clone) to populate them.
 
 ## Build & test
 

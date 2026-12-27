@@ -7,3 +7,6 @@
 [submodule "editors/fresh"]
 	path = editors/fresh
 	url = https://github.com/vaelworks/fresh-vaelshell.git
+[submodule "editors/tree-sitter"]
+	path = editors/tree-sitter
+	url = https://github.com/vaelworks/tree-sitter-vaelshell.git
