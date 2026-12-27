@@ -81,6 +81,33 @@ pub fn main() -> u8 needs {
     let r11: Result<(), E2eError> = try check_untrusted_vshrc(bin.clone())
     if report("untrusted_vshrc_skipped", r11) { passed += 1 } else { failed += 1 }
 
+    let r12: Result<(), E2eError> = try check_lsp_stdio(bin.clone())
+    if report("lsp_stdio", r12) { passed += 1 } else { failed += 1 }
+
+    let r13: Result<(), E2eError> = try check_runtime_stack_traces(bin.clone())
+    if report("runtime_stack_traces", r13) { passed += 1 } else { failed += 1 }
+
+    let r14: Result<(), E2eError> = try check_vshrc_trust_lifecycle(bin.clone())
+    if report("vshrc_trust_lifecycle", r14) { passed += 1 } else { failed += 1 }
+
+    let r15: Result<(), E2eError> = try check_repl_jsonl_history(bin.clone())
+    if report("repl_jsonl_history", r15) { passed += 1 } else { failed += 1 }
+
+    let r16: Result<(), E2eError> = try check_script_and_shebang(bin.clone())
+    if report("script_and_shebang", r16) { passed += 1 } else { failed += 1 }
+
+    let r17: Result<(), E2eError> = try check_platform_workers_paths(bin.clone())
+    if report("platform_workers_paths", r17) { passed += 1 } else { failed += 1 }
+
+    let r18: Result<(), E2eError> = try check_ansi_progress_help_introspection(bin.clone())
+    if report("ansi_progress_help_introspection", r18) { passed += 1 } else { failed += 1 }
+
+    let r19: Result<(), E2eError> = try check_module_deps_semver(bin.clone())
+    if report("module_deps_semver", r19) { passed += 1 } else { failed += 1 }
+
+    let r20: Result<(), E2eError> = try check_timeout_dryrun_completions(bin.clone())
+    if report("timeout_dryrun_completions", r20) { passed += 1 } else { failed += 1 }
+
     write_out("vsh-e2e: passed=${passed} failed=${failed}\n")
     if failed == 0 { 0 } else { 1 }
 }
@@ -184,11 +211,60 @@ priv fn run_vsh_env(bin: str, args: Vec<str>, cwd: str, envs: Vec<(str, str)>) -
     for pair in envs.clone() {
         cmd = cmd.env(pair.0.clone(), pair.1.clone())
     }
+    // Bounded run so a hung child fails this check instead of the suite.
+    cmd = cmd.timeout_ms(30000u64)
     let res: Result<neotales.exec.Output, neotales.exec.ExecError> = try cmd.output()
     match res {
         .Ok(out) => RunOut { code: out.code, out: out.text(), err: out.error_text() },
         .Err(err) => fail E2eError.Spawn { message: "cannot run '${bin}': ${err.describe()}" },
     }
+}
+
+/// Like `run_vsh_env`, but feeds `input` to the child's stdin and then
+/// closes it (used by the LSP stdio and piped-REPL checks, whose input
+/// must be non-empty so the exec builder takes its stdin path).
+priv fn run_vsh_stdin(bin: str, args: Vec<str>, input: str, cwd: str, envs: Vec<(str, str)>) -> RunOut needs { std.sys.Process } fails { E2eError } {
+    let cmd = neotales.exec.Command.new(bin.clone()).args(args.clone())
+    if !cwd.is_empty() {
+        cmd = cmd.cwd(cwd.clone())
+    }
+    for pair in envs.clone() {
+        cmd = cmd.env(pair.0.clone(), pair.1.clone())
+    }
+    cmd = cmd.stdin_text(input.clone())
+    cmd = cmd.timeout_ms(30000u64)
+    let res: Result<neotales.exec.Output, neotales.exec.ExecError> = try cmd.output()
+    match res {
+        .Ok(out) => RunOut { code: out.code, out: out.text(), err: out.error_text() },
+        .Err(err) => fail E2eError.Spawn { message: "cannot run '${bin}': ${err.describe()}" },
+    }
+}
+
+/// Reads a text file, or `""` when it cannot be read (missing or
+/// malformed). Used to assert on artifacts `vsh` wrote (history JSONL).
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Writes `contents` to `path` (creating the parent directory first),
+/// ignoring failure: setup steps are best-effort and the spawned `vsh`
+/// run that consumes the file reports the real problem.
+priv fn write_setup_file(path: str, contents: str) needs { std.sys.Fs } {
+    let parent = try { std.path.parent(path.clone())? } catch { _ => "" }
+    if !parent.is_empty() {
+        let _made = try std.sys.Fs.make_dir_all(parent.clone())
+    }
+    let _wrote = try std.sys.write_text(path.clone(), contents.clone())
+}
+
+/// Frames one JSON-RPC message with a `Content-Length` header (CRLF
+/// separated) for the LSP stdio check. Bodies are ASCII, so the string
+/// length is also the byte length the header must carry.
+priv fn lsp_frame(json: str) -> str {
+    "Content-Length: ${json.len()}\r\n\r\n${json}"
 }
 
 /// Runs `vsh -c <script>` and requires exit 0; returns captured stdout.
@@ -376,4 +452,275 @@ priv fn check_untrusted_vshrc(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys
     ensure(out.out.contains("main-ran"), "main script did not run: '${out.out}'")?
     ensure(!out.out.contains("VSHRC_LOADED_MARKER"), "untrusted .vshrc executed in -c mode: '${out.out}'")?
     ensure(out.err.contains("skipping untrusted .vshrc"), "expected skip notice on stderr, got: '${out.err}'")?
+}
+
+priv fn check_lsp_stdio(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"file:///tmp\",\"capabilities\":{}}}"
+    let did_open = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/bad.vsh\",\"languageId\":\"vaelshell\",\"version\":1,\"text\":\"let broken = \"}}}"
+    let shutdown = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}"
+    let exit = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+    let wire = "${lsp_frame(init.clone())}${lsp_frame(did_open.clone())}${lsp_frame(shutdown.clone())}${lsp_frame(exit.clone())}"
+    let out = run_vsh_stdin(bin.clone(), ["lsp"], wire.clone(), "", [("VSH_CLEAN", "1")])?
+    ensure(out.code == 0, "vsh lsp exited ${out.code}: ${out.err.trim()}")?
+    ensure(out.out.contains("Content-Length:"), "LSP responses are not framed with Content-Length: '${out.out}'")?
+    ensure(out.out.contains("\"id\":1"), "LSP initialize response missing: '${out.out}'")?
+    ensure(out.out.contains("vaelshell-lsp"), "LSP response missing serverInfo name 'vaelshell-lsp': '${out.out}'")?
+    ensure(out.out.contains("\"capabilities\""), "LSP initialize response missing capabilities: '${out.out}'")?
+    ensure(out.out.contains("publishDiagnostics"), "LSP didOpen produced no publishDiagnostics: '${out.out}'")?
+    ensure(out.out.contains("\"id\":2"), "LSP shutdown response missing: '${out.out}'")?
+}
+
+priv fn check_runtime_stack_traces(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let script = "fn inner() { fail \"boom\" }; fn outer() { inner() }; outer()"
+    let text = run_vsh(bin.clone(), ["-c", script.clone()])?
+    ensure(text.code != 0, "nested fail unexpectedly exited 0: '${text.out}'")?
+    ensure(text.err.contains("boom"), "text trace missing failure message: '${text.err}'")?
+    ensure(text.err.contains("  at fn inner"), "text trace missing indented 'at fn inner' frame: '${text.err}'")?
+    ensure(text.err.contains("  at fn outer"), "text trace missing indented 'at fn outer' frame: '${text.err}'")?
+    let json = run_vsh(bin.clone(), ["--error-format=json", "-c", script.clone()])?
+    ensure(json.code != 0, "nested fail (json) unexpectedly exited 0: '${json.out}'")?
+    ensure(json.err.contains("\"trace\":["), "json error missing trace array: '${json.err}'")?
+    ensure(!json.err.contains("\"trace\":[]"), "json error trace is empty: '${json.err}'")?
+    ensure(json.err.contains("at fn inner"), "json trace missing 'at fn inner': '${json.err}'")?
+    ensure(json.err.contains("at fn outer"), "json trace missing 'at fn outer': '${json.err}'")?
+}
+
+priv fn check_vshrc_trust_lifecycle(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-trust")
+    let proj = std.path.join(base.clone(), "proj")
+    let home = std.path.join(base.clone(), "home")
+    let state = std.path.join(base.clone(), "state")
+    let _m1 = try std.sys.Fs.make_dir_all(proj.clone())
+    let _m2 = try std.sys.Fs.make_dir_all(home.clone())
+    let _m3 = try std.sys.Fs.make_dir_all(state.clone())
+    let rc_path = std.path.join(proj.clone(), ".vshrc")
+    let _w = try std.sys.write_text(rc_path.clone(), "println \"VSHRC_LOADED_MARKER\"\n")
+    let envs: Vec<(str, str)> = [
+        ("PWD", proj.clone()),
+        ("HOME", home.clone()),
+        ("XDG_STATE_HOME", state.clone()),
+        ("XDG_CONFIG_HOME", std.path.join(home.clone(), ".config")),
+    ]
+    let trusted = run_vsh_env(bin.clone(), ["trust", proj.clone()], "", envs.clone())?
+    ensure(trusted.code == 0, "vsh trust exited ${trusted.code}: ${trusted.err.trim()}")?
+    ensure(trusted.out.contains("trusted"), "vsh trust did not confirm trust: '${trusted.out}'")?
+    let listed = run_vsh_env(bin.clone(), ["trust", "list"], "", envs.clone())?
+    ensure(listed.code == 0, "vsh trust list exited ${listed.code}: ${listed.err.trim()}")?
+    ensure(listed.out.contains(proj.clone()), "vsh trust list does not list ${proj}: '${listed.out}'")?
+    let loaded = run_vsh_env(bin.clone(), ["-c", "println \"main-ran\""], proj.clone(), envs.clone())?
+    ensure(loaded.code == 0, "trusted .vshrc run exited ${loaded.code}: ${loaded.err.trim()}")?
+    ensure(loaded.out.contains("VSHRC_LOADED_MARKER"), "trusted .vshrc did not load in -c mode: '${loaded.out}'")?
+    ensure(loaded.out.contains("main-ran"), "main script did not run after trusted .vshrc: '${loaded.out}'")?
+    let _w2 = try std.sys.write_text(rc_path.clone(), "println \"VSHRC_MODIFIED_MARKER\"\n")
+    let stale = run_vsh_env(bin.clone(), ["-c", "println \"main-ran-stale\""], proj.clone(), envs.clone())?
+    ensure(stale.code == 0, "stale-trust run exited ${stale.code}: ${stale.err.trim()}")?
+    ensure(stale.out.contains("main-ran-stale"), "main script did not run with stale trust: '${stale.out}'")?
+    ensure(!stale.out.contains("VSHRC_MODIFIED_MARKER"), "modified .vshrc executed despite invalidated trust: '${stale.out}'")?
+    ensure(stale.err.contains("skipping untrusted .vshrc"), "expected skip notice after .vshrc modification, got: '${stale.err}'")?
+    let untrusted = run_vsh_env(bin.clone(), ["untrust", proj.clone()], "", envs.clone())?
+    ensure(untrusted.code == 0, "vsh untrust exited ${untrusted.code}: ${untrusted.err.trim()}")?
+    ensure(untrusted.out.contains("untrusted"), "vsh untrust did not confirm removal: '${untrusted.out}'")?
+    let relisted = run_vsh_env(bin.clone(), ["trust", "list"], "", envs.clone())?
+    ensure(relisted.code == 0, "vsh trust list after untrust exited ${relisted.code}: ${relisted.err.trim()}")?
+    ensure(!relisted.out.contains(proj.clone()), "vsh trust list still lists ${proj} after untrust: '${relisted.out}'")?
+}
+
+priv fn check_repl_jsonl_history(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-history")
+    let proj = std.path.join(base.clone(), "proj")
+    let home = std.path.join(base.clone(), "home")
+    let _m1 = try std.sys.Fs.make_dir_all(proj.clone())
+    let _m2 = try std.sys.Fs.make_dir_all(home.clone())
+    let hist_path = std.path.join(base.clone(), "history.jsonl")
+    let envs: Vec<(str, str)> = [
+        ("PWD", proj.clone()),
+        ("HOME", home.clone()),
+        ("XDG_STATE_HOME", std.path.join(base.clone(), "state")),
+        ("XDG_CONFIG_HOME", std.path.join(home.clone(), ".config")),
+        ("VSH_HISTORY_FILE", hist_path.clone()),
+    ]
+    let session1 = "fn greet(n) {\n  \"hi $$n\"\n}\ngreet \"world\"\nlet x = 42\nprintln $$x\nexit\n"
+    let first = run_vsh_stdin(bin.clone(), ["--clean"], session1.clone(), proj.clone(), envs.clone())?
+    ensure(first.code == 0, "first REPL session exited ${first.code}: ${first.err.trim()}")?
+    ensure(first.out.contains("hi world"), "first REPL session did not run the multi-line fn: '${first.out}'")?
+    ensure(first.out.contains("42"), "first REPL session did not run 'println $$x': '${first.out}'")?
+    let hist = read_text_or_empty(hist_path.clone())
+    ensure(hist.contains("\"exit_code\":0"), "history JSONL missing exit_code 0 records: '${hist}'")?
+    ensure(hist.contains("\"cwd\":\""), "history JSONL missing cwd fields: '${hist}'")?
+    ensure(hist.contains("fn greet(n) {\\n"), "history JSONL did not preserve the multi-line fn: '${hist}'")?
+    ensure(hist.contains("hi $$n"), "history JSONL missing the fn body line: '${hist}'")?
+    ensure(hist.contains("greet \\\"world\\\""), "history JSONL missing the greet command: '${hist}'")?
+    let session2 = "let recs = history --as-records\nprintln \"COUNT:$(length $$recs)\"\nlet first = $$recs[0]\nprintln \"FIRSTCMD:$$first.cmd\"\nprintln \"FIRSTCWD:$$first.cwd\"\nprintln \"FIRSTEC:$$first.exit_code\"\nlet okh = history --ok\nlet okjoined = $$okh | join \";\"\nprintln \"OKJOIN:$$okjoined\"\nexit\n"
+    let second = run_vsh_stdin(bin.clone(), ["--clean"], session2.clone(), proj.clone(), envs.clone())?
+    ensure(second.code == 0, "second REPL session exited ${second.code}: ${second.err.trim()}")?
+    ensure(second.out.contains("FIRSTEC:0"), "history --as-records first record exit_code is not 0: '${second.out}'")?
+    ensure(second.out.contains("FIRSTCWD:${proj}"), "history --as-records first record cwd is not ${proj}: '${second.out}'")?
+    ensure(second.out.contains("FIRSTCMD:fn greet(n) {"), "history --as-records lost the multi-line fn: '${second.out}'")?
+    ensure(second.out.contains("\"hi $$n\""), "history --as-records lost the fn body line: '${second.out}'")?
+    ensure(second.out.contains("greet \"world\""), "history --ok lost the greet command: '${second.out}'")?
+    ensure(second.out.contains("let x = 42"), "history --ok lost the let command: '${second.out}'")?
+}
+
+priv fn check_script_and_shebang(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-script")
+    let main_path = std.path.join(base.clone(), "main.vsh")
+    let child_path = std.path.join(base.clone(), "child.vsh")
+    let child_src = "#!/usr/bin/env vsh\nprintln \"CHILD_FILE:$$SCRIPT_FILE\"\nprintln \"CHILD_DIR:$$SCRIPT_DIR\"\nprintln \"CHILD_N:$(length $$args)\"\nprintln \"CHILD_ARG0:$$($$args[0])\"\n"
+    let main_src = "println \"MAIN_FILE:$$SCRIPT_FILE\"\nprintln \"MAIN_DIR:$$SCRIPT_DIR\"\nprintln \"MAIN_N:$(length $$args)\"\nprintln \"MAIN_ARG0:$$($$args[0])\"\n./child.vsh arg2\n"
+    write_setup_file(child_path.clone(), child_src.clone())
+    write_setup_file(main_path.clone(), main_src.clone())
+    // PWD must be set explicitly: with an exact child environment `vsh`
+    // resolves ./child.vsh (and its $SCRIPT_FILE/$SCRIPT_DIR) via $PWD.
+    let envs: Vec<(str, str)> = [("VSH_CLEAN", "1"), ("PWD", base.clone())]
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        if !path_env.is_empty() {
+            envs.push(("PATH", path_env.clone()))
+        }
+    }
+    if std.sys.Env.var("PATHEXT") is .Some(pathext_env) {
+        if !pathext_env.is_empty() {
+            envs.push(("PATHEXT", pathext_env.clone()))
+        }
+    }
+    let out = run_vsh_env(bin.clone(), ["--clean", main_path.clone(), "arg1"], base.clone(), envs.clone())?
+    ensure(out.code == 0, "main.vsh exited ${out.code}: ${out.err.trim()} ${out.out.trim()}")?
+    ensure(out.out.contains("MAIN_FILE:${main_path}"), "parent $$SCRIPT_FILE mismatch: '${out.out}'")?
+    ensure(out.out.contains("MAIN_DIR:${base}"), "parent $$SCRIPT_DIR mismatch: '${out.out}'")?
+    ensure(out.out.contains("MAIN_N:1"), "parent $$args length is not 1: '${out.out}'")?
+    ensure(out.out.contains("MAIN_ARG0:arg1"), "parent $$args[0] is not arg1: '${out.out}'")?
+    ensure(out.out.contains("CHILD_FILE:${child_path}"), "child $$SCRIPT_FILE mismatch: '${out.out}'")?
+    ensure(out.out.contains("CHILD_DIR:${base}"), "child $$SCRIPT_DIR mismatch: '${out.out}'")?
+    ensure(out.out.contains("CHILD_N:1"), "child $$args length is not 1: '${out.out}'")?
+    ensure(out.out.contains("CHILD_ARG0:arg2"), "child $$args[0] is not arg2: '${out.out}'")?
+}
+
+priv fn check_platform_workers_paths(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let script = "import std/paths\nimport std/workers\nprintln \"ELEVATED:$(is-elevated())\"\nprintln \"ELEVATED_BARE:$(is-elevated)\"\nadd-path \"/opt/e2e-tools\"\nprintln \"HASPATH:$(has-path(\"/opt/e2e-tools\"))\"\nlet joined = join-path(\"a\", \"b\", \"c.txt\")\nprintln \"JOIN_OK:$(contains $$joined \"c.txt\")\"\nlet popped = pop-path($$joined)\nprintln \"POP_OK:$(contains $$popped \"b\")|$$(contains $$popped \"c.txt\")\"\nlet items = [1, 2, 3, 4, 5, 6]\nlet q = queue-work $$items { |n| println \"item-$$n\"; $$n * 10 }\nprintln \"QLEN:$(length $$q)\"\nlet q0 = $$q[0]\nprintln \"Q0RES:$$q0.result\"\nprintln \"Q0OUT:$$q0.stdout\"\nprintln \"Q5RES:$$($$q[5].result)\""
+    let out = run_c(bin.clone(), script)?
+    if !(out.contains("ELEVATED:true") || out.contains("ELEVATED:false")) {
+        fail E2eError.Check { message: "is-elevated() did not return a bool: '${out}'" }
+    }
+    ensure(out.contains("HASPATH:true"), "std/paths add-path/has-path failed: '${out}'")?
+    ensure(out.contains("JOIN_OK:true"), "std/paths join-path failed: '${out}'")?
+    ensure(out.contains("POP_OK:true|false"), "std/paths pop-path failed: '${out}'")?
+    ensure(out.contains("QLEN:6"), "std/workers queue-work did not process 6 items: '${out}'")?
+    ensure(out.contains("Q0RES:10"), "std/workers queue-work first result is not 10: '${out}'")?
+    ensure(out.contains("Q5RES:60"), "std/workers queue-work last result is not 60: '${out}'")?
+    ensure(out.contains("Q0OUT:item-1"), "std/workers queue-work did not capture worker stdout: '${out}'")?
+    let posix_script = "let e = echo \"hello-posix\"\nprintln \"E:$$e\"\nlet t = echo \"abc\" | tr \"a\" \"x\"\nprintln \"T:$$t\"\nlet s = \"b\\na\\nc\" | sort\nprintln \"S:$$s\""
+    let posix = run_vsh(bin.clone(), ["--posix-fallbacks", "-c", posix_script.clone()])?
+    ensure(posix.code == 0, "--posix-fallbacks run exited ${posix.code}: ${posix.err.trim()}")?
+    ensure(posix.out.contains("E:hello-posix"), "--posix-fallbacks echo failed: '${posix.out}'")?
+    ensure(posix.out.contains("T:xbc"), "--posix-fallbacks tr failed: '${posix.out}'")?
+    ensure(posix.out.contains("S:a\nb\nc"), "--posix-fallbacks sort failed: '${posix.out}'")?
+    if std.os.target() is .Linux {
+        let mounted = run_c(bin.clone(), "import linux/mounts; println \"MOUNTED:$(is-mounted(\"/\"))\"")?
+        ensure(mounted.trim() == "MOUNTED:true", "linux/mounts is-mounted \"/\" is not true: '${mounted}'")?
+    } else if std.os.target() is .Windows {
+        let reg = run_c(bin.clone(), "import win/registry; println \"REG:$(reg-exists \"HKLM\\\\SOFTWARE\")\"")?
+        ensure(reg.trim() == "REG:true", "win/registry reg-exists HKLM\\\\SOFTWARE is not true: '${reg}'")?
+    } else if std.os.target() is .MacOs {
+        let jobs = run_c(bin.clone(), "import darwin/launchd; let jobs = launchd-list(); println \"LAUNCHD_N:$(length $$jobs)\"")?
+        ensure(jobs.contains("LAUNCHD_N:"), "darwin/launchd launchd-list did not return a list: '${jobs}'")?
+    }
+}
+
+priv fn check_ansi_progress_help_introspection(bin: str) needs { std.sys.Process } fails { E2eError } {
+    let ansi_script = "import std/ansi\nlet cs = color-support()\nprintln \"MODE:$$cs.mode|TC:$$cs.truecolor|EN:$$cs.enabled\"\nprintln \"CM:$(color-mode())\""
+    let no_color = run_vsh_env(bin.clone(), ["--clean", "-c", ansi_script.clone()], "", [("NO_COLOR", "1"), ("VSH_CLEAN", "1")])?
+    ensure(no_color.code == 0, "NO_COLOR ansi run exited ${no_color.code}: ${no_color.err.trim()}")?
+    ensure(no_color.out.contains("MODE:none|TC:false|EN:false"), "NO_COLOR=1 did not detect color mode 'none': '${no_color.out}'")?
+    ensure(no_color.out.contains("CM:none"), "color-mode() is not 'none' under NO_COLOR=1: '${no_color.out}'")?
+    let truecolor = run_vsh_env(bin.clone(), ["--clean", "-c", ansi_script.clone()], "", [("COLORTERM", "truecolor"), ("VSH_CLEAN", "1")])?
+    ensure(truecolor.code == 0, "COLORTERM ansi run exited ${truecolor.code}: ${truecolor.err.trim()}")?
+    ensure(truecolor.out.contains("MODE:truecolor|TC:true|EN:true"), "COLORTERM=truecolor did not detect 'truecolor': '${truecolor.out}'")?
+    ensure(truecolor.out.contains("CM:truecolor"), "color-mode() is not 'truecolor' under COLORTERM=truecolor: '${truecolor.out}'")?
+    let script = "import std/progress\nimport std/help\nlet pb = progress-bar 5 10 --width 10 --label \"half\"\nprintln \"PB:$$pb\"\nlet sf = spinner-frame(1, style: \"line\", label: \"spin\")\nprintln \"SF:$$sf\"\n@help(\"Greet a user.\")\nfn greet2(@index(0) @alias(\"n\") @help(\"Target recipient.\") name: string = \"world\") string { \"hi $$name\" }\nfn my-mark() string { \"m\" }\nlet hp = help greet2 --param name\nprintln \"HP:$$hp\"\nlet recs = list-functions \"my-*\" --as-records\nprintln \"RECN:$(length $$recs)\"\nlet r0 = $$recs[0]\nprintln \"REC0:$$r0.name|$$r0.kind\"\nlet gf = get-function(\"greet2\")\nprintln \"GF:$$gf.name|$$gf.kind\"\nlet mods = list-modules\nprintln \"MODS:$(join $$mods \",\")\""
+    let out = run_c(bin.clone(), script)?
+    ensure(out.contains("PB:[#####-----] 50% (5/10) half"), "std/progress progress-bar mismatch: '${out}'")?
+    ensure(out.contains("SF:"), "std/progress spinner-frame produced nothing: '${out}'")?
+    ensure(out.contains("spin"), "std/progress spinner-frame missing label: '${out}'")?
+    ensure(out.contains("HP:greet2 --name (-n)"), "std/help 'help <fn> --param <name>' header mismatch: '${out}'")?
+    ensure(out.contains("Target recipient."), "std/help param help text missing: '${out}'")?
+    ensure(out.contains("RECN:1"), "list-functions --as-records did not find exactly my-mark: '${out}'")?
+    ensure(out.contains("REC0:my-mark|"), "list-functions --as-records record name mismatch: '${out}'")?
+    ensure(out.contains("GF:greet2|user"), "get-function record mismatch: '${out}'")?
+    ensure(out.contains("std/help"), "list-modules is missing std/help: '${out}'")?
+    ensure(out.contains("std/progress"), "list-modules is missing std/progress: '${out}'")?
+}
+
+priv fn check_module_deps_semver(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-modules")
+    let mods = std.path.join(base.clone(), "mods")
+    let _made_mods = try std.sys.Fs.make_dir_all(mods.clone())
+    for ver in ["1.2.0", "1.5.0", "2.0.0"] {
+        let dir = std.path.join(mods.clone(), "helper@${ver}")
+        let manifest = "export module {\n  name: \"helper\",\n  version: \"${ver}\",\n  files: [\"mod.vsh\"]\n}\n"
+        let body = "export fn helper-ver() string { \"${ver}\" }\n"
+        write_setup_file(std.path.join(dir.clone(), "module.vshm"), manifest.clone())
+        write_setup_file(std.path.join(dir.clone(), "mod.vsh"), body.clone())
+    }
+    let app_dir = std.path.join(mods.clone(), "app")
+    let app_manifest = "export module {\n  name: \"app\",\n  version: \"1.0.0\",\n  dep: [\n    { type: \"git\", url: \"https://github.com/acme/helper\", version: \"^1.0.0\" },\n    { type: \"std\", name: \"std/json\", version: \"^0.1.0\" }\n  ],\n  files: [\"mod.vsh\"]\n}\n"
+    let app_body = "export fn app-summary() string {\n  let hv = helper-ver()\n  let j = '{\"ok\":true}' | parse-json\n  \"$$hv|$$j.ok\"\n}\n"
+    write_setup_file(std.path.join(app_dir.clone(), "module.vshm"), app_manifest.clone())
+    write_setup_file(std.path.join(app_dir.clone(), "mod.vsh"), app_body.clone())
+    let new_dir = std.path.join(mods.clone(), "too_new")
+    let new_manifest = "export module {\n  name: \"too_new\",\n  version: \"1.0.0\",\n  dep: [\n    { type: \"std\", name: \"std/json\", version: \">=9.0.0\" }\n  ],\n  files: [\"mod.vsh\"]\n}\n"
+    write_setup_file(std.path.join(new_dir.clone(), "module.vshm"), new_manifest.clone())
+    write_setup_file(std.path.join(new_dir.clone(), "mod.vsh"), "export let x := 1\n")
+    let envs: Vec<(str, str)> = [("VSH_CLEAN", "1"), ("VSH_MODULES_DIR", mods.clone())]
+    let ok_script = "import app\nprintln \"SUMMARY:$(app-summary())\"\nlet hm = get-module(\"helper\")\nprintln \"HMVER:$$hm.version\""
+    let ok = run_vsh_env(bin.clone(), ["--clean", "-c", ok_script.clone()], "", envs.clone())?
+    ensure(ok.code == 0, "import app exited ${ok.code}: ${ok.err.trim()}")?
+    ensure(ok.out.contains("SUMMARY:1.5.0|true"), "import app did not resolve helper 1.5.0 for dep ^1.0.0: '${ok.out}'")?
+    ensure(ok.out.contains("HMVER:1.5.0"), "get-module(helper) version is not 1.5.0: '${ok.out}'")?
+    let bad = run_vsh_env(bin.clone(), ["--clean", "--error-format=json", "-c", "import too_new"], "", envs.clone())?
+    ensure(bad.code != 0, "import too_new unexpectedly succeeded: '${bad.out}'")?
+    ensure(bad.err.contains("std/json"), "too_new error does not name std/json: '${bad.err}'")?
+    ensure(bad.err.contains(">=9.0.0"), "too_new error does not name the >=9.0.0 requirement: '${bad.err}'")?
+    ensure(bad.err.contains("0.1.0"), "too_new error does not name the engine version 0.1.0 (version mismatch): '${bad.err}'")?
+}
+
+priv fn check_timeout_dryrun_completions(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {
+    let base = make_work_dir("vsh-e2e-timeout")
+    let dry_target = std.path.join(base.clone(), "dry-out.txt")
+    let dry_script = "import std/fs; write-file \"${esc_path(dry_target.clone())}\" \"data\"; println \"done\""
+    let dry = run_vsh(bin.clone(), ["--dry-run", "-c", dry_script.clone()])?
+    ensure(dry.code == 0, "--dry-run write-file exited ${dry.code}: ${dry.err.trim()}")?
+    ensure(dry.out.contains("done"), "--dry-run script did not finish: '${dry.out}'")?
+    ensure(dry.err.contains("[dry-run] write-file"), "--dry-run did not log '[dry-run] write-file': '${dry.err}'")?
+    let dry_exists = std.sys.Fs.exists(dry_target.clone()) catch { std.sys.IoError { .. } => false }
+    let dry_absent = !dry_exists
+    ensure(dry_absent, "--dry-run mutated the filesystem at ${dry_target}")?
+    let proj = std.path.join(base.clone(), "proj")
+    let home = std.path.join(base.clone(), "home")
+    let state = std.path.join(base.clone(), "state")
+    let _m1 = try std.sys.Fs.make_dir_all(proj.clone())
+    let _m2 = try std.sys.Fs.make_dir_all(home.clone())
+    let _m3 = try std.sys.Fs.make_dir_all(state.clone())
+    let _w = try std.sys.write_text(std.path.join(proj.clone(), ".vshrc"), "println \"RC_MARKER\"\n")
+    let clean_envs: Vec<(str, str)> = [
+        ("VSH_CLEAN", "1"),
+        ("PWD", proj.clone()),
+        ("HOME", home.clone()),
+        ("XDG_STATE_HOME", state.clone()),
+        ("XDG_CONFIG_HOME", std.path.join(home.clone(), ".config")),
+    ]
+    let cleaned = run_vsh_env(bin.clone(), ["-c", "println \"main-ran\""], proj.clone(), clean_envs.clone())?
+    ensure(cleaned.code == 0, "VSH_CLEAN=1 run exited ${cleaned.code}: ${cleaned.err.trim()}")?
+    ensure(cleaned.out.contains("main-ran"), "main script did not run under VSH_CLEAN=1: '${cleaned.out}'")?
+    ensure(!cleaned.out.contains("RC_MARKER"), "VSH_CLEAN=1 did not skip the rc file: '${cleaned.out}'")?
+    ensure(!cleaned.err.contains("skipping untrusted"), "VSH_CLEAN=1 should skip rc silently, got: '${cleaned.err}'")?
+    let timeout_script = "${bin} -c \"sleep 5\"; println \"after-timeout\""
+    let timed = run_vsh(bin.clone(), ["--timeout", "100ms", "-c", timeout_script.clone()])?
+    ensure(timed.code != 0, "--timeout 100ms did not stop a 5s external command: '${timed.out}'")?
+    ensure(timed.err.contains("timed out"), "--timeout 100ms produced no timeout error: '${timed.err}'")?
+    let comp_script = "fn deploy(\n  @help(\"target environment\")\n  @alias(\"e\")\n  @tab({ |ctx| [\"dev\", \"prod\", \"stage\"] })\n  env: string,\n  @tab([\"fast\", \"slow\"])\n  mode: string = \"fast\"\n) string {\n  $$mode\n}\nlet a = complete-line(\"deploy --env pr\")\nfor x in $$a { print \"A:$($$x.text);\" }\nprintln \"\"\n"
+    let comp_fn = "${comp_script}register-completer \"git\" { |ctx| [\"checkout\", \"cherry-pick\", \"commit\", \"status\"] }\nlet g = complete-line(\"git ch\")\nfor x in $$g { print \"G:$($$x.text);\" }\nprintln \"\"\nlet b = complete-line(\"deploy prod f\")\nfor x in $$b { print \"B:$($$x.text);\" }\nprintln \"\"\nprintln \"CALL:$$(deploy --env prod)\""
+    let comp = run_c(bin.clone(), comp_fn)?
+    ensure(comp.contains("A:prod;"), "@tab completion for --env failed: '${comp}'")?
+    ensure(comp.contains("G:checkout;G:cherry-pick;"), "register-completer + complete-line failed: '${comp}'")?
+    ensure(comp.contains("B:fast;"), "@tab positional completion failed: '${comp}'")?
+    ensure(comp.contains("CALL:fast"), "deploy call after completion setup failed: '${comp}'")?
 }
