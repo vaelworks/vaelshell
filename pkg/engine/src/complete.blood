@@ -10,6 +10,32 @@ pub fn Evaluator.history_snapshot(ev: Evaluator) -> Vec<str> {
     out
 }
 
+/// Returns a snapshot of the structured history entries, oldest first.
+pub fn Evaluator.history_entries_snapshot(ev: Evaluator) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    for e in ev.history_entries.clone() {
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Returns the set of names known to resolve as commands in this session:
+/// global builtins, in-scope user functions, and aliases. (Used by the REPL's
+/// live syntax highlighting to color a known command green.)
+pub fn Evaluator.known_command_names(ev: Evaluator) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in global_builtin_functions() {
+        out.insert(n.clone())
+    }
+    for k in ev.funcs.keys_view() {
+        out.insert(k.clone())
+    }
+    for k in ev.aliases.keys_view() {
+        out.insert(k.clone())
+    }
+    out
+}
+
 /// Builds one completion candidate record `{ text, description, kind }`.
 priv fn completion_make_candidate(text: str, description: str, kind: str) -> Value {
     let m: Map<str, Value> = Map.new()

@@ -182,3 +182,199 @@ test "needs_continuation detects unterminated heredocs" {
     assert !needs_continuation("let s = <<-EOF\n\tbody\n\tEOF")
     assert !needs_continuation("println \"no heredoc here\"")
 }
+
+/// Strips ANSI CSI `...m` sequences (test helper for highlight preservation).
+priv fn test_strip_ansi(s: str) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    let outb = std.bytes.Bytes.new()
+    let i = 0u64
+    let in_esc = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_esc {
+            if b == 109u8 {
+                in_esc = false
+            }
+        } else if b == 27u8 {
+            in_esc = true
+        } else {
+            outb.push_byte(b)
+        }
+        i += 1u64
+    }
+    outb.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Builds the known-command set used by the highlight tests.
+priv fn test_known_cmds() -> Set<str> {
+    let out: Set<str> = Set.new()
+    out.insert("println")
+    out.insert("echo")
+    out.insert("deploy")
+    out
+}
+
+test "find_history_hint returns newest suffix, empty for empty or exact buffer" {
+    let history: Vec<str> = ["println one", "echo two", "println three", "ls"]
+    assert find_history_hint(history.clone(), "println") == " three"
+    assert find_history_hint(history.clone(), "p") == "rintln three"
+    assert find_history_hint(history.clone(), "echo") == " two"
+    assert find_history_hint(history.clone(), "println three") == ""
+    assert find_history_hint(history.clone(), "") == ""
+    assert find_history_hint(history.clone(), "nope") == ""
+    assert find_history_hint([], "x") == ""
+    // An exact match is skipped in favor of a longer older entry.
+    let hist2: Vec<str> = ["build prod", "build"]
+    assert find_history_hint(hist2.clone(), "build") == " prod"
+}
+
+test "highlight_input_line plain when disabled, colored categories when enabled" {
+    let known = test_known_cmds()
+    // Disabled: byte-identical.
+    let plain_line = "let x = println \"hi\" --flag 42 // note"
+    assert highlight_input_line(plain_line.clone(), known.clone(), false) == plain_line
+
+    // Enabled: keyword magenta, string yellow, flag dim, number green, comment dim gray.
+    let c1 = highlight_input_line(plain_line.clone(), known.clone(), true)
+    assert c1.contains("\x1b[35mlet\x1b[0m")
+    assert c1.contains("\x1b[33m\"hi\"\x1b[0m")
+    assert c1.contains("\x1b[2m--flag\x1b[0m")
+    assert c1.contains("\x1b[32m42\x1b[0m")
+    assert c1.contains("\x1b[90m// note\x1b[0m")
+
+    // Known command in position 0 is green; unknown is red.
+    let c2 = highlight_input_line("println \"hi\"", known.clone(), true)
+    assert c2.contains("\x1b[32mprintln\x1b[0m")
+    let c3 = highlight_input_line("frobnicate x", known.clone(), true)
+    assert c3.contains("\x1b[31mfrobnicate\x1b[0m")
+
+    // $variables blue, durations green, @attributes magenta.
+    let c4 = highlight_input_line("echo $$name 5s", known.clone(), true)
+    assert c4.contains("\x1b[34m$$name\x1b[0m")
+    assert c4.contains("\x1b[32m5s\x1b[0m")
+    let c5 = highlight_input_line("fn f(@alias(\"n\") name: string) string { name }", known.clone(), true)
+    assert c5.contains("\x1b[35m@alias\x1b[0m")
+    assert c5.contains("\x1b[35mfn\x1b[0m")
+
+    // Empty input highlights to itself.
+    assert highlight_input_line("", known.clone(), true) == ""
+}
+
+test "highlight_input_line preserves exact text and falls back on unclosed string" {
+    let known = test_known_cmds()
+    let lines: Vec<str> = [
+        "println   \"a  b\"\t--x=1  ",
+        "  deploy --env_name pr",
+        "let x = 42 // a comment with $$dollar and \"quotes\"",
+        "echo 'single  spaced' end",
+        "println \"esc \\\"q\\\" and $$var\"",
+    ]
+    for line in lines.clone() {
+        let colored = highlight_input_line(line.clone(), known.clone(), true)
+        assert test_strip_ansi(colored.clone()) == line.clone()
+    }
+    // Unfinished string while typing: lexing fails, plain fallback (no ANSI).
+    let unclosed = "println \"unterminated"
+    assert highlight_input_line(unclosed.clone(), known.clone(), true) == unclosed
+    let unclosed2 = "let s = 'abc"
+    assert highlight_input_line(unclosed2.clone(), known.clone(), true) == unclosed2
+}
+
+test "prev_word_pos and next_word_pos move by word, UTF-8 safe" {
+    let buf = "foo bar-baz  qux"
+    assert buf.len() == 16u64
+    assert prev_word_pos(buf.clone(), 16u64) == 13u64
+    assert prev_word_pos(buf.clone(), 13u64) == 4u64
+    assert prev_word_pos(buf.clone(), 4u64) == 0u64
+    assert prev_word_pos(buf.clone(), 0u64) == 0u64
+    assert prev_word_pos(buf.clone(), 5u64) == 4u64
+    assert next_word_pos(buf.clone(), 0u64) == 3u64
+    assert next_word_pos(buf.clone(), 3u64) == 11u64
+    assert next_word_pos(buf.clone(), 11u64) == 16u64
+    assert next_word_pos(buf.clone(), 16u64) == 16u64
+    assert next_word_pos(buf.clone(), 5u64) == 11u64
+    // Cursor past the end clamps.
+    assert prev_word_pos(buf.clone(), 99u64) == 13u64
+    assert next_word_pos(buf.clone(), 99u64) == 16u64
+    assert prev_word_pos("", 0u64) == 0u64
+    assert next_word_pos("", 0u64) == 0u64
+
+    // UTF-8: "aé€ b" = a(0) é(1..3) €(3..6) space(6) b(7), 8 bytes.
+    let utf = "aé€ b"
+    assert utf.len() == 8u64
+    assert prev_word_pos(utf.clone(), 8u64) == 7u64
+    assert prev_word_pos(utf.clone(), 7u64) == 0u64
+    assert next_word_pos(utf.clone(), 0u64) == 6u64
+    assert next_word_pos(utf.clone(), 6u64) == 8u64
+}
+
+test "delete_prev_word, delete_to_line_start, and delete_to_line_end helpers" {
+    let (s1, c1) = delete_prev_word("foo bar", 7u64)
+    assert s1 == "foo "
+    assert c1 == 4u64
+    let (s1b, c1b) = delete_prev_word("foo bar  ", 9u64)
+    assert s1b == "foo "
+    assert c1b == 4u64
+    let (s1c, c1c) = delete_prev_word("foo bar", 5u64)
+    assert s1c == "foo ar"
+    assert c1c == 4u64
+    let (s1d, c1d) = delete_prev_word("ab", 99u64)
+    assert s1d == ""
+    assert c1d == 0u64
+
+    let (s2, c2) = delete_to_line_start("hello", 3u64)
+    assert s2 == "lo"
+    assert c2 == 0u64
+    let (s2b, c2b) = delete_to_line_start("hello", 0u64)
+    assert s2b == "hello"
+    assert c2b == 0u64
+
+    let (s3, c3) = delete_to_line_end("hello", 3u64)
+    assert s3 == "hel"
+    assert c3 == 3u64
+    let (s3b, c3b) = delete_to_line_end("hello", 5u64)
+    assert s3b == "hello"
+    assert c3b == 5u64
+
+    // UTF-8 word deletion removes whole codepoints.
+    let (s4, c4) = delete_prev_word("aé€ b", 8u64)
+    assert s4 == "aé€ "
+    assert c4 == 7u64
+}
+
+test "bracketed paste helpers extract and strip markers verbatim" {
+    let pasted = "\x1b[200~echo a\techo b\r\nthird line\x1b[201~"
+    let res = parse_bracketed_paste(std.bytes.of_str(pasted.clone()))
+    assert res.is_some()
+    match res.clone() {
+        .Some(v) => assert std.text.from_utf8_lossy(v.clone()) == "echo a\techo b\r\nthird line",
+        .None => assert false,
+    }
+    // Missing end marker, missing start marker, and plain input yield None.
+    assert parse_bracketed_paste(std.bytes.of_str("\x1b[200~abc")).is_none()
+    assert parse_bracketed_paste(std.bytes.of_str("abc\x1b[201~")).is_none()
+    assert parse_bracketed_paste(std.bytes.of_str("plain")).is_none()
+    // Empty paste is Some(empty), not None.
+    let empty_res = parse_bracketed_paste(std.bytes.of_str("\x1b[200~\x1b[201~"))
+    assert empty_res.is_some()
+    match empty_res.clone() {
+        .Some(v) => assert v.is_empty(),
+        .None => assert false,
+    }
+    // Marker stripping keeps every other byte, newlines included.
+    assert strip_bracketed_paste_markers(pasted.clone()) == "echo a\techo b\r\nthird line"
+    assert strip_bracketed_paste_markers("no markers here") == "no markers here"
+    assert strip_bracketed_paste_markers("\x1b[200~multi\nline\ttext\x1b[201~tail") == "multi\nline\ttexttail"
+}
+
+test "repl cooked session exposes $host.rprompt and $host.transient_prompt" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Stdio.Capture.feed_text("$$host.rprompt = \"RP>\"\n$$host.transient_prompt = \"TP>\"\nprintln \"$$host.rprompt|$$host.transient_prompt\"\nexit\n")
+        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [] }
+        let code = run_repl(opts)
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("RP>|TP>\n")
+    }
+}
+

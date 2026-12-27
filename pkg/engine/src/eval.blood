@@ -84,6 +84,17 @@ priv enum Flow {
     FallingThrough,
 }
 
+/// One structured history entry, persisted as a single JSONL line
+/// `{"cmd":...,"cwd":...,"exit_code":...,"duration_ms":...}` in the history
+/// file (legacy plain-text lines load as entries with empty `cwd`, exit code
+/// 0, and duration 0).
+pub struct HistoryEntry {
+    pub cmd: str = "",
+    pub cwd: str = "",
+    pub exit_code: i64 = 0i64,
+    pub duration_ms: i64 = 0i64,
+}
+
 pub struct Evaluator {
     scopes: Vec<Map<str, Slot>>,
     funcs: Map<str, FnDef>,
@@ -94,6 +105,7 @@ pub struct Evaluator {
     priv aliases: Map<str, str>,
     priv completers: Map<str, Value>,
     priv history_items: Vec<str>,
+    priv history_entries: Vec<HistoryEntry>,
     priv cd_hooks: Vec<CdHook>,
     priv next_hook_id: i64,
     priv typedefs: Map<str, Vec<(str, TypeHint)>>,
@@ -101,6 +113,8 @@ pub struct Evaluator {
     priv globals_map: Map<str, Value>,
     priv script_args_val: Value,
     priv host_prompt: str,
+    priv host_rprompt: str,
+    priv host_transient_prompt: str,
     priv host_name: str,
     priv dir_stack: Vec<str>,
     priv active_dir_rcs: Vec<DirRcLayer>,
@@ -181,7 +195,7 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "http"
 }
 
-priv fn build_host_record(host_name: str, prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
+priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
     let plat = neotales.os.env.Platform.host()
     let os_name = match plat {
         .Windows => "windows",
@@ -212,6 +226,8 @@ priv fn build_host_record(host_name: str, prompt: str, config_dir: str, state_di
     m.insert("PATH_SEP", Value.Str(path_sep))
     m.insert("NAME", Value.Str(host_name.clone()))
     m.insert("prompt", Value.Str(prompt.clone()))
+    m.insert("rprompt", Value.Str(rprompt.clone()))
+    m.insert("transient_prompt", Value.Str(transient_prompt.clone()))
     m.insert("CONFIG_DIR", Value.Str(config_dir.clone()))
     m.insert("STATE_DIR", Value.Str(state_dir.clone()))
     m.insert("HISTORY_FILE", Value.Str(history_file.clone()))
@@ -257,6 +273,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         aliases: Map.new(),
         completers: Map.new(),
         history_items: [],
+        history_entries: [],
         cd_hooks: [],
         next_hook_id: 1i64,
         typedefs: Map.new(),
@@ -264,6 +281,8 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         globals_map: Map.new(),
         script_args_val: sargs_val.clone(),
         host_prompt: "vsh> ",
+        host_rprompt: "",
+        host_transient_prompt: "",
         host_name: hname.clone(),
         dir_stack: [],
         active_dir_rcs: [],
@@ -300,7 +319,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         defer_frames: [],
         on_exit_handlers: [],
     }
-    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive && !ev.non_interactive), assigned: true })
+    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.host_rprompt.clone(), ev.host_transient_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
     let sfile = if !opts.script_file.is_empty() { ev.resolve_user_path(opts.script_file) } else { "" }
     let sdir = if !sfile.is_empty() {
@@ -318,6 +337,64 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
 /// Returns the current interactive prompt string (`$host.prompt`).
 pub fn Evaluator.prompt(ev: Evaluator) -> str {
     ev.host_prompt.clone()
+}
+
+/// Returns the current right-aligned prompt string (`$host.rprompt`, default `""`).
+pub fn Evaluator.rprompt(ev: Evaluator) -> str {
+    ev.host_rprompt.clone()
+}
+
+/// Returns the current transient prompt string (`$host.transient_prompt`, default `""`):
+/// when non-empty in raw TTY mode, submitted lines are rewritten with it.
+pub fn Evaluator.transient_prompt(ev: Evaluator) -> str {
+    ev.host_transient_prompt.clone()
+}
+
+/// Builds the value returned by the `history` builtin.
+///
+/// Without filters this preserves the legacy in-memory history strings
+/// (`history_items`, including any name-only pushes). When structured entries
+/// are available (loaded/appended JSONL history), `--cwd` (entries recorded
+/// in the current cwd) and `--ok` (exit code 0) filter those entries; with
+/// `--as-records` each entry becomes a `{ cmd, cwd, exit_code, duration_ms }`
+/// record. Legacy-only sessions synthesize entries with the current cwd and
+/// exit code 0.
+priv fn Evaluator.history_result_value(ev: Evaluator, only_cwd: bool, only_ok: bool, as_records: bool) -> Value {
+    if !only_cwd && !only_ok && !as_records {
+        let out: Vec<Value> = []
+        for h in ev.history_items { out.push(Value.Str(h.clone())) }
+        return Value.List(out)
+    }
+    let base: Vec<HistoryEntry> = []
+    if !ev.history_entries.is_empty() {
+        for e in ev.history_entries.clone() {
+            base.push(e.clone())
+        }
+    } else {
+        for h in ev.history_items.clone() {
+            base.push(HistoryEntry { cmd: h.clone(), cwd: ev.cwd.clone(), exit_code: 0i64, duration_ms: 0i64 })
+        }
+    }
+    let out: Vec<Value> = []
+    for e in base.clone() {
+        if only_cwd && e.cwd != ev.cwd {
+            continue
+        }
+        if only_ok && e.exit_code != 0i64 {
+            continue
+        }
+        if as_records {
+            let m: Map<str, Value> = Map.new()
+            m.insert("cmd", Value.Str(e.cmd.clone()))
+            m.insert("cwd", Value.Str(e.cwd.clone()))
+            m.insert("exit_code", Value.Long(e.exit_code))
+            m.insert("duration_ms", Value.Long(e.duration_ms))
+            out.push(Value.Record(m))
+        } else {
+            out.push(Value.Str(e.cmd.clone()))
+        }
+    }
+    Value.List(out)
 }
 
 /// Evaluates one chunk of source inside a persistent `Evaluator` session (preserving variables, functions, cwd, env, and history).
@@ -476,7 +553,7 @@ fn Evaluator.sandbox_check_write(mut ev: Evaluator, path: str, op_desc: str) -> 
 priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
     let m = ev.globals_map.clone()
     m.insert("args", ev.script_args_val.clone())
-    m.insert("host", build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive))
+    m.insert("host", build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.host_rprompt.clone(), ev.host_transient_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive))
     let root_m = ev.scopes[0u64].clone()
     root_m.insert("globals", Slot { kind: .Const, type_hint: .None, value: Value.Record(m), assigned: true })
     ev.scopes[0u64] = root_m
@@ -774,9 +851,16 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     }
                 },
                 .HostField(key) => {
-                    if key == "prompt" {
-                        ev.host_prompt = Value.to_text(val)
-                        let updated_host = build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive)
+                    if key == "prompt" || key == "rprompt" || key == "transient_prompt" {
+                        let s = Value.to_text(val)
+                        if key == "prompt" {
+                            ev.host_prompt = s.clone()
+                        } else if key == "rprompt" {
+                            ev.host_rprompt = s.clone()
+                        } else {
+                            ev.host_transient_prompt = s.clone()
+                        }
+                        let updated_host = build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.host_rprompt.clone(), ev.host_transient_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive)
                         let root_m = ev.scopes[0u64].clone()
                         root_m.insert("host", Slot { kind: .Const, type_hint: .None, value: updated_host, assigned: true })
                         ev.scopes[0u64] = root_m
@@ -3420,9 +3504,27 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.Void
     }
     if name == "history" {
-        let out: Vec<Value> = []
-        for h in ev.history_items { out.push(Value.Str(h.clone())) }
-        return Value.List(out)
+        let only_cwd = false
+        let only_ok = false
+        let as_records = false
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    let s = Value.to_text(v.clone())
+                    if s == "--cwd" { only_cwd = true }
+                    else if s == "--ok" { only_ok = true }
+                    else if s == "--as-records" || s == "--as_records" { as_records = true }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "cwd" { only_cwd = Value.is_truthy(v.clone()) }
+                    else if k == "ok" { only_ok = Value.is_truthy(v.clone()) }
+                    else if k == "as-records" || k == "as_records" { as_records = Value.is_truthy(v.clone()) }
+                },
+            }
+        }
+        return ev.history_result_value(only_cwd, only_ok, as_records)
     }
     if name == "readline" {
         if !args.is_empty() {
@@ -5105,6 +5207,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let prog_fail = false
     let help_param_opt: Option<str> = .None
     let as_records_flag = false
+    let hist_cwd_flag = false
+    let hist_ok_flag = false
     let skip_flag = false
     let filter_opt: Option<str> = .None
     let cursor_opt: Option<u64> = .None
@@ -5120,6 +5224,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         match args[ai].clone() {
             .LongOpt { name: oname, value } => {
                 if oname == "insensitive" { insensitive = true }
+                if name == "history" && oname == "cwd" {
+                    hist_cwd_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
+                if name == "history" && oname == "ok" {
+                    hist_ok_flag = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                }
                 if oname == "no-headers" { no_headers_flag = true }
                 if oname == "no-color" { no_color_flag = true }
                 if oname == "prepend" { prepend_path_flag = true }
@@ -6018,9 +6128,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     }
 
     if name == "history" {
-        let out: Vec<Value> = []
-        for h in ev.history_items { out.push(Value.Str(h.clone())) }
-        return .Some(Value.List(out))
+        return .Some(ev.history_result_value(hist_cwd_flag, hist_ok_flag, as_records_flag))
     }
 
     if name == "add-cd-hook" {

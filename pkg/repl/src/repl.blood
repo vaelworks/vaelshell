@@ -225,6 +225,417 @@ pub fn repl_reverse_search(history: Vec<str>, query: str, start: u64) -> Option<
     .None
 }
 
+/// Returns the inline history-autosuggestion suffix for `buf`: when `buf` is
+/// non-empty, the newest history entry that starts with `buf` (and is longer
+/// than `buf`), minus the `buf` prefix; otherwise `""`.
+pub fn find_history_hint(history: Vec<str>, buf: str) -> str {
+    if buf.is_empty() {
+        return ""
+    }
+    let idx = history.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let entry = history[idx].clone()
+        if entry.len() > buf.len() && entry.starts_with(buf.clone()) {
+            return entry[buf.len()..entry.len()].clone()
+        }
+    }
+    ""
+}
+
+/// Returns `true` when byte `b` is part of a word for word-wise cursor motion
+/// (alphanumerics, `_`, `-`, `.`, and any non-ASCII UTF-8 byte). Other ASCII
+/// punctuation and whitespace are word separators.
+priv fn repl_is_word_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8 || b >= 128u8
+}
+
+/// Returns the byte offset of the start of the word at or before `cursor` in
+/// `buf` (Ctrl-Left / Alt-B): skips separators left, then word characters.
+/// UTF-8 safe (multi-byte characters are word characters, and the result is
+/// always a codepoint boundary).
+pub fn prev_word_pos(buf: str, cursor: u64) -> u64 {
+    let pos = if cursor > buf.len() { buf.len() } else { cursor }
+    while pos > 0u64 && !repl_is_word_byte(buf.byte(pos - 1u64)) {
+        pos -= 1u64
+    }
+    while pos > 0u64 && repl_is_word_byte(buf.byte(pos - 1u64)) {
+        pos -= 1u64
+    }
+    pos
+}
+
+/// Returns the byte offset just past the word at or after `cursor` in `buf`
+/// (Ctrl-Right / Alt-F): skips separators right, then word characters.
+/// UTF-8 safe (see [`prev_word_pos`]).
+pub fn next_word_pos(buf: str, cursor: u64) -> u64 {
+    let pos = if cursor > buf.len() { buf.len() } else { cursor }
+    let n = buf.len()
+    while pos < n && !repl_is_word_byte(buf.byte(pos)) {
+        pos += 1u64
+    }
+    while pos < n && repl_is_word_byte(buf.byte(pos)) {
+        pos += 1u64
+    }
+    pos
+}
+
+/// Deletes the word before `cursor` (Ctrl-W), returning the new buffer and
+/// cursor. UTF-8 safe (see [`prev_word_pos`]).
+pub fn delete_prev_word(buf: str, cursor: u64) -> (str, u64) {
+    let cur = if cursor > buf.len() { buf.len() } else { cursor }
+    let start = prev_word_pos(buf.clone(), cur)
+    let out = "${buf[0u64..start].clone()}${buf[cur..buf.len()].clone()}"
+    (out, start)
+}
+
+/// Deletes from the start of the line to `cursor` (Ctrl-U), returning the new
+/// buffer (cursor becomes 0).
+pub fn delete_to_line_start(buf: str, cursor: u64) -> (str, u64) {
+    let cur = if cursor > buf.len() { buf.len() } else { cursor }
+    (buf[cur..buf.len()].clone(), 0u64)
+}
+
+/// Deletes from `cursor` to the end of the line (Ctrl-K), returning the new
+/// buffer (cursor unchanged).
+pub fn delete_to_line_end(buf: str, cursor: u64) -> (str, u64) {
+    let cur = if cursor > buf.len() { buf.len() } else { cursor }
+    (buf[0u64..cur].clone(), cur)
+}
+
+/// Returns `true` when `bytes` at offset `i` start with the bracketed-paste
+/// marker `ESC [ 2 0 <last> ~` for the given final digit (`0` = paste start
+/// `ESC[200~`, `1` = paste end `ESC[201~`).
+priv fn repl_is_paste_marker(bytes: Vec<u8>, i: u64, last_digit: u8) -> bool {
+    i + 5u64 < bytes.len() && bytes[i] == 27u8 && bytes[i + 1u64] == 91u8 && bytes[i + 2u64] == 50u8 && bytes[i + 3u64] == 48u8 && bytes[i + 4u64] == last_digit && bytes[i + 5u64] == 126u8
+}
+
+/// Extracts the verbatim pasted text between `\x1b[200~` and `\x1b[201~`
+/// markers in `bytes`, returning `None` when either marker is missing.
+/// (Pure helper behind raw-mode bracketed paste, which handles the markers
+/// incrementally; this whole-input form is directly unit-testable.)
+pub fn parse_bracketed_paste(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let start = 0u64
+    let found_start: Option<u64> = .None
+    while start < bytes.len() {
+        if repl_is_paste_marker(bytes.clone(), start, 48u8) {
+            found_start = .Some(start + 6u64)
+            break
+        }
+        start += 1u64
+    }
+    let content_start = match found_start {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let i = content_start
+    while i < bytes.len() {
+        if repl_is_paste_marker(bytes.clone(), i, 49u8) {
+            let out: Vec<u8> = []
+            for j in content_start..i {
+                out.push(bytes[j])
+            }
+            return .Some(out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Removes bracketed-paste markers (`\x1b[200~` / `\x1b[201~`) from `text`,
+/// preserving every other byte verbatim (including embedded newlines).
+pub fn strip_bracketed_paste_markers(text: str) -> str {
+    let bytes = std.bytes.of_str(text.clone())
+    let outb = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < bytes.len() {
+        if repl_is_paste_marker(bytes.clone(), i, 48u8) || repl_is_paste_marker(bytes.clone(), i, 49u8) {
+            i += 6u64
+            continue
+        }
+        outb.push_byte(bytes[i])
+        i += 1u64
+    }
+    outb.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Returns the byte offset where the quoted string starting at `start` in
+/// `text` ends (just past its closing quote, or `text.len()` if unterminated).
+priv fn repl_highlight_string_end(text: str, start: u64) -> u64 {
+    if start >= text.len() {
+        return text.len()
+    }
+    let q = text.byte(start)
+    let i = start + 1u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if q != 39u8 && b == 92u8 {
+            i += 2u64
+            continue
+        }
+        if b == q {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    text.len()
+}
+
+/// Returns `true` when `kind` is a VaelShell keyword token kind.
+priv fn repl_highlight_is_keyword(kind: vaelshell.engine.TokenKind) -> bool {
+    kind == vaelshell.engine.TokenKind.KwVar
+        || kind == vaelshell.engine.TokenKind.KwLet
+        || kind == vaelshell.engine.TokenKind.KwConst
+        || kind == vaelshell.engine.TokenKind.KwFn
+        || kind == vaelshell.engine.TokenKind.KwTypedef
+        || kind == vaelshell.engine.TokenKind.KwIf
+        || kind == vaelshell.engine.TokenKind.KwElse
+        || kind == vaelshell.engine.TokenKind.KwSwitch
+        || kind == vaelshell.engine.TokenKind.KwCase
+        || kind == vaelshell.engine.TokenKind.KwDefault
+        || kind == vaelshell.engine.TokenKind.KwFallthrough
+        || kind == vaelshell.engine.TokenKind.KwFor
+        || kind == vaelshell.engine.TokenKind.KwIn
+        || kind == vaelshell.engine.TokenKind.KwWhile
+        || kind == vaelshell.engine.TokenKind.KwBreak
+        || kind == vaelshell.engine.TokenKind.KwContinue
+        || kind == vaelshell.engine.TokenKind.KwReturn
+        || kind == vaelshell.engine.TokenKind.KwTry
+        || kind == vaelshell.engine.TokenKind.KwCatch
+        || kind == vaelshell.engine.TokenKind.KwTrue
+        || kind == vaelshell.engine.TokenKind.KwFalse
+        || kind == vaelshell.engine.TokenKind.KwNull
+        || kind == vaelshell.engine.TokenKind.KwUndefined
+        || kind == vaelshell.engine.TokenKind.KwEnv
+        || kind == vaelshell.engine.TokenKind.KwExport
+        || kind == vaelshell.engine.TokenKind.KwUnset
+        || kind == vaelshell.engine.TokenKind.KwMatch
+        || kind == vaelshell.engine.TokenKind.KwImport
+        || kind == vaelshell.engine.TokenKind.KwModule
+        || kind == vaelshell.engine.TokenKind.KwSource
+        || kind == vaelshell.engine.TokenKind.KwDefer
+}
+
+/// Returns the byte offset of token `t` in `line`, given the byte offset of
+/// each line start in `line_starts` (tokens carry 1-based line/col).
+priv fn repl_highlight_token_offset(line: str, line_starts: Vec<u64>, t: vaelshell.engine.Token) -> u64 {
+    if t.line >= 1u64 && t.line <= line_starts.len() {
+        let off = line_starts[t.line - 1u64] + (t.col - 1u64)
+        if off > line.len() { line.len() } else { off }
+    } else {
+        line.len()
+    }
+}
+
+/// Returns the byte offset just past token `t` (which starts at `start`) in
+/// the original source `line`, preserving quotes/escapes for strings.
+priv fn repl_highlight_token_end(line: str, t: vaelshell.engine.Token, start: u64) -> u64 {
+    if t.kind == vaelshell.engine.TokenKind.StrDouble || t.kind == vaelshell.engine.TokenKind.StrSingle {
+        return repl_highlight_string_end(line.clone(), start)
+    }
+    if start < line.len() && line.byte(start) == 92u8 {
+        // Backslash-escaped word token: original is 2 bytes, text is 1.
+        let e = start + 2u64
+        return if e > line.len() { line.len() } else { e }
+    }
+    let e = start + t.text.len()
+    if e > line.len() { line.len() } else { e }
+}
+
+/// Renders a between-token gap of highlighted source, coloring any `//` (or
+/// `#`) comment through end-of-line in dim gray. All other bytes pass through.
+priv fn repl_highlight_gap_text(gap: str) -> str {
+    let n = gap.len()
+    let i = 0u64
+    let comment_at: Option<u64> = .None
+    while i < n {
+        let b = gap.byte(i)
+        if (b == 47u8 && i + 1u64 < n && gap.byte(i + 1u64) == 47u8) || b == 35u8 {
+            comment_at = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let c = match comment_at {
+        .Some(v) => v,
+        .None => return gap.clone(),
+    }
+    let end = c
+    while end < n && gap.byte(end) != 10u8 {
+        end += 1u64
+    }
+    "${gap[0u64..c].clone()}\x1b[90m${gap[c..end].clone()}\x1b[0m${gap[end..n].clone()}"
+}
+
+/// Live syntax highlighting for one REPL input line.
+///
+/// When `color_enabled` is false, returns `line` unchanged. Otherwise the
+/// line is tokenized with `vaelshell.engine.tokenize`; if lexing fails (for
+/// example an unfinished string while typing) the plain line is returned.
+/// Keywords are magenta, a known command in position 0 is green (unknown is
+/// red), strings yellow, `$variables` blue, numbers/durations green,
+/// `@attributes` magenta, `--flags` dim, and `//` comments dim gray. The
+/// original whitespace and characters are preserved exactly — ANSI codes are
+/// only inserted around token spans taken from the original text.
+pub fn highlight_input_line(line: str, known_cmds: Set<str>, color_enabled: bool) -> str {
+    if !color_enabled {
+        return line.clone()
+    }
+    let toks_opt: Option<Vec<vaelshell.engine.Token>> = try {
+        Option.Some(vaelshell.engine.tokenize(line)?)
+    } catch {
+        _ => Option.None,
+    }
+    let toks = match toks_opt {
+        .Some(ts) => ts,
+        .None => return line.clone(),
+    }
+    let line_starts: Vec<u64> = [0u64]
+    for i in 0..line.len() {
+        if line.byte(i) == 10u8 {
+            line_starts.push(i + 1u64)
+        }
+    }
+    let spans: Vec<(u64, u64, str)> = []
+    let ti = 0u64
+    let seen_token = false
+    while ti < toks.len() {
+        let t = toks[ti].clone()
+        if t.kind == vaelshell.engine.TokenKind.Eof {
+            ti += 1u64
+            continue
+        }
+        let start = repl_highlight_token_offset(line.clone(), line_starts.clone(), t.clone())
+        let is_first = !seen_token
+        seen_token = true
+        // --flag (dim)
+        if t.kind == vaelshell.engine.TokenKind.Minus && ti + 2u64 < toks.len() {
+            let t2 = toks[ti + 1u64].clone()
+            let t3 = toks[ti + 2u64].clone()
+            if t2.kind == vaelshell.engine.TokenKind.Minus && t3.kind == vaelshell.engine.TokenKind.Ident
+                && repl_highlight_token_offset(line.clone(), line_starts.clone(), t2.clone()) == start + 1u64
+                && repl_highlight_token_offset(line.clone(), line_starts.clone(), t3.clone()) == start + 2u64 {
+                spans.push((start, repl_highlight_token_end(line.clone(), t3, start + 2u64), "\x1b[2m"))
+                ti += 3u64
+                continue
+            }
+        }
+        // -f short flag (dim)
+        if t.kind == vaelshell.engine.TokenKind.Minus && ti + 1u64 < toks.len() {
+            let t2 = toks[ti + 1u64].clone()
+            if t2.kind == vaelshell.engine.TokenKind.Ident && t2.text.len() == 1u64
+                && repl_highlight_token_offset(line.clone(), line_starts.clone(), t2.clone()) == start + 1u64 {
+                spans.push((start, repl_highlight_token_end(line.clone(), t2, start + 1u64), "\x1b[2m"))
+                ti += 2u64
+                continue
+            }
+        }
+        // @attribute (magenta)
+        if t.kind == vaelshell.engine.TokenKind.At && ti + 1u64 < toks.len() {
+            let t2 = toks[ti + 1u64].clone()
+            if t2.kind == vaelshell.engine.TokenKind.Ident
+                && repl_highlight_token_offset(line.clone(), line_starts.clone(), t2.clone()) == start + 1u64 {
+                spans.push((start, repl_highlight_token_end(line.clone(), t2, start + 1u64), "\x1b[35m"))
+                ti += 2u64
+                continue
+            }
+        }
+        // $variable / $record.field (blue)
+        if t.kind == vaelshell.engine.TokenKind.Dollar && ti + 1u64 < toks.len() {
+            let t2 = toks[ti + 1u64].clone()
+            if t2.kind == vaelshell.engine.TokenKind.Ident
+                && repl_highlight_token_offset(line.clone(), line_starts.clone(), t2.clone()) == start + 1u64 {
+                let end = repl_highlight_token_end(line.clone(), t2.clone(), start + 1u64)
+                let j = ti + 2u64
+                while j + 1u64 < toks.len() && toks[j].kind == vaelshell.engine.TokenKind.Dot && toks[j + 1u64].kind == vaelshell.engine.TokenKind.Ident {
+                    let dot_off = repl_highlight_token_offset(line.clone(), line_starts.clone(), toks[j].clone())
+                    let id_off = repl_highlight_token_offset(line.clone(), line_starts.clone(), toks[j + 1u64].clone())
+                    if dot_off != end || id_off != end + 1u64 {
+                        break
+                    }
+                    end = repl_highlight_token_end(line.clone(), toks[j + 1u64].clone(), id_off)
+                    j += 2u64
+                }
+                spans.push((start, end, "\x1b[34m"))
+                ti = j
+                continue
+            }
+            if t2.kind == vaelshell.engine.TokenKind.LBrace {
+                // ${...} (blue): span through the closing brace when present.
+                let end = repl_highlight_token_end(line.clone(), t2.clone(), repl_highlight_token_offset(line.clone(), line_starts.clone(), t2.clone()))
+                let j = ti + 2u64
+                let closed = false
+                while j < toks.len() && !closed {
+                    let tj = toks[j].clone()
+                    if tj.kind == vaelshell.engine.TokenKind.Eof {
+                        break
+                    }
+                    end = repl_highlight_token_end(line.clone(), tj.clone(), repl_highlight_token_offset(line.clone(), line_starts.clone(), tj.clone()))
+                    j += 1u64
+                    if tj.kind == vaelshell.engine.TokenKind.RBrace {
+                        closed = true
+                    }
+                }
+                spans.push((start, end, "\x1b[34m"))
+                ti = j
+                continue
+            }
+        }
+        if repl_highlight_is_keyword(t.kind.clone()) {
+            spans.push((start, repl_highlight_token_end(line.clone(), t.clone(), start), "\x1b[35m"))
+            ti += 1u64
+            continue
+        }
+        if t.kind == vaelshell.engine.TokenKind.StrDouble || t.kind == vaelshell.engine.TokenKind.StrSingle {
+            spans.push((start, repl_highlight_string_end(line.clone(), start), "\x1b[33m"))
+            ti += 1u64
+            continue
+        }
+        if t.kind == vaelshell.engine.TokenKind.IntLit || t.kind == vaelshell.engine.TokenKind.FloatLit || t.kind == vaelshell.engine.TokenKind.DurationLit {
+            spans.push((start, repl_highlight_token_end(line.clone(), t.clone(), start), "\x1b[32m"))
+            ti += 1u64
+            continue
+        }
+        if is_first && t.kind == vaelshell.engine.TokenKind.Ident {
+            let color = if known_cmds.contains(t.text.clone()) { "\x1b[32m" } else { "\x1b[31m" }
+            spans.push((start, repl_highlight_token_end(line.clone(), t.clone(), start), color))
+            ti += 1u64
+            continue
+        }
+        ti += 1u64
+    }
+    let outb = std.bytes.Bytes.new()
+    let pos = 0u64
+    for span in spans.clone() {
+        if span.0 < pos {
+            continue
+        }
+        if span.0 > pos {
+            outb.push_str(repl_highlight_gap_text(line[pos..span.0].clone()))
+        }
+        let end = if span.1 > line.len() { line.len() } else { span.1 }
+        if end > span.0 {
+            outb.push_str(span.2.clone())
+            outb.push_str(line[span.0..end].clone())
+            outb.push_str("\x1b[0m")
+            pos = end
+        }
+    }
+    if pos < line.len() {
+        outb.push_str(repl_highlight_gap_text(line[pos..line.len()].clone()))
+    }
+    outb.to_str() catch { std.Malformed { .. } => line.clone() }
+}
+
+/// Returns the autosuggestion hint to display for the current edit state:
+/// the [`find_history_hint`] suffix only when the cursor is at end of line.
+priv fn repl_current_hint(history: Vec<str>, buf: Vec<u8>, cursor: u64) -> str {
+    if cursor != buf.len() || buf.is_empty() {
+        return ""
+    }
+    find_history_hint(history.clone(), std.text.from_utf8_lossy(buf.clone()))
+}
+
 /// Writes `s` to stdout, ignoring I/O errors.
 priv fn repl_write_out(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
@@ -265,9 +676,11 @@ priv fn repl_run_stty(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
 
 /// Saves the terminal state (`stty -F /dev/tty -g`) and switches the terminal
 /// to raw no-echo mode, returning the saved state for later restoration.
+/// On success, bracketed paste is enabled (`ESC[?2004h`) so pasted text
+/// arrives wrapped in `ESC[200~`/`ESC[201~` markers instead of bare Enters.
 /// `None` means raw mode is unavailable and the caller should fall back to
 /// the cooked-line loop.
-priv fn repl_terminal_enter_raw() -> Option<str> needs { std.sys.Process } {
+priv fn repl_terminal_enter_raw() -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
     let saved_opt = repl_run_stty(["-F", "/dev/tty", "-g"])
     let saved = match saved_opt {
         .Some(s) => s.trim(),
@@ -277,13 +690,19 @@ priv fn repl_terminal_enter_raw() -> Option<str> needs { std.sys.Process } {
         return .None
     }
     match repl_run_stty(["-F", "/dev/tty", "raw", "-echo"]) {
-        .Some(_) => .Some(saved),
+        .Some(_) => {
+            repl_write_out("\x1b[?2004h")
+            .Some(saved)
+        },
         .None => .None,
     }
 }
 
-/// Restores a saved terminal state (`stty -F /dev/tty <saved>`).
-priv fn repl_terminal_restore(saved: str) needs { std.sys.Process } {
+/// Restores a saved terminal state (`stty -F /dev/tty <saved>`), disabling
+/// bracketed paste (`ESC[?2004l`) first so it is off before any command runs
+/// and on Ctrl-C/Ctrl-D/exit paths (this is the single restore choke point).
+priv fn repl_terminal_restore(saved: str) needs { std.sys.Process, std.sys.Stdio } {
+    repl_write_out("\x1b[?2004l")
     let _ = repl_run_stty(["-F", "/dev/tty", saved.clone()])
 }
 
@@ -342,15 +761,100 @@ priv fn repl_delete_at(buf: Vec<u8>, cursor: u64) -> Vec<u8> {
     out
 }
 
+/// Counts the UTF-8 codepoints in `s` (terminal columns, approximating width).
+priv fn repl_cp_len(s: str) -> u64 {
+    repl_count_codepoints_from(std.bytes.of_str(s.clone()), 0u64)
+}
+
 /// Redraws the prompt and edit buffer, clearing to end-of-line and moving
 /// the terminal cursor back to the edit cursor.
-priv fn repl_redraw(prompt: str, buf: Vec<u8>, cursor: u64) needs { std.sys.Stdio } {
+///
+/// When color is enabled the buffer is syntax-highlighted via
+/// [`highlight_input_line`] (original text preserved). When `hint` is
+/// non-empty (autosuggestion at end of line) it is rendered dim gray after
+/// the buffer and the cursor moved back over it. When `rprompt` is
+/// non-empty and fits in `term_cols` columns it is rendered right-aligned on
+/// the same line, with the cursor moved back to the edit position.
+priv fn repl_redraw(prompt: str, buf: Vec<u8>, cursor: u64, hint: str, rprompt: str, term_cols: u64, known_cmds: Set<str>, color_enabled: bool) needs { std.sys.Stdio } {
     let s = std.text.from_utf8_lossy(buf.clone())
-    repl_write_out("\r${prompt}${s}\x1b[K")
-    let tail = repl_count_codepoints_from(buf.clone(), cursor)
-    if tail > 0u64 {
-        repl_write_out("\x1b[${tail}D")
+    let shown = highlight_input_line(s.clone(), known_cmds.clone(), color_enabled)
+    let prompt_cp = repl_cp_len(prompt.clone())
+    let buf_cp = repl_count_codepoints_from(buf.clone(), 0u64)
+    let cursor_cp = buf_cp - repl_count_codepoints_from(buf.clone(), cursor)
+    let edit_col = prompt_cp + cursor_cp
+    let outb = std.bytes.Bytes.new()
+    outb.push_str("\r")
+    outb.push_str(prompt.clone())
+    outb.push_str(shown.clone())
+    let hint_shown = cursor == buf.len() && !hint.is_empty()
+    let shown_end_col = prompt_cp + buf_cp
+    if hint_shown {
+        outb.push_str("\x1b[90m")
+        outb.push_str(hint.clone())
+        outb.push_str("\x1b[0m")
+        shown_end_col += repl_cp_len(hint.clone())
     }
+    outb.push_str("\x1b[K")
+    let current_col = shown_end_col
+    if !rprompt.is_empty() {
+        let rp_cp = repl_cp_len(rprompt.clone())
+        if shown_end_col + rp_cp < term_cols {
+            let pad = term_cols - shown_end_col - rp_cp
+            for _i in 0..pad {
+                outb.push_byte(32u8)
+            }
+            outb.push_str(rprompt.clone())
+            current_col = term_cols
+        }
+    }
+    repl_write_bytes(std.bytes.Bytes.into_vec(move outb))
+    if current_col > edit_col {
+        repl_write_out("\x1b[${current_col - edit_col}D")
+    }
+}
+
+/// Draws up to 8 completion-menu lines below the prompt line (the cursor is
+/// on the prompt line on entry and is moved back up to it on exit) and
+/// returns the number of lines drawn. The active candidate is reversed; its
+/// description (when present) is dim gray.
+priv fn repl_draw_menu_lines(texts: Vec<str>, descs: Vec<str>, active: u64) -> u64 needs { std.sys.Stdio } {
+    if texts.is_empty() {
+        return 0u64
+    }
+    let start = if active >= 8u64 { active - 7u64 } else { 0u64 }
+    let shown = texts.len() - start
+    if shown > 8u64 {
+        shown = 8u64
+    }
+    let shown_lines = shown
+    let k = 0u64
+    while k < shown_lines {
+        let idx = start + k
+        let desc = if idx < descs.len() { descs[idx].clone() } else { "" }
+        let desc_part = if desc.is_empty() { "" } else { " \x1b[90m${desc}\x1b[0m" }
+        if idx == active {
+            repl_write_out("\r\n\x1b[2K\x1b[7m  ${texts[idx].clone()}${desc_part}\x1b[0m")
+        } else {
+            repl_write_out("\r\n\x1b[2K  ${texts[idx].clone()}${desc_part}")
+        }
+        k += 1u64
+    }
+    repl_write_out("\x1b[${shown_lines}A")
+    shown_lines
+}
+
+/// Clears `n` completion-menu lines drawn below the prompt line, returning
+/// the cursor to the prompt line.
+priv fn repl_clear_menu_lines(n: u64) needs { std.sys.Stdio } {
+    if n == 0u64 {
+        return
+    }
+    let k = 0u64
+    while k < n {
+        repl_write_out("\r\n\x1b[2K")
+        k += 1u64
+    }
+    repl_write_out("\x1b[${n}A")
 }
 
 /// Returns the longest common byte prefix of `texts`.
@@ -378,25 +882,38 @@ priv fn repl_common_prefix(texts: Vec<str>) -> str {
 
 /// Applies Tab completion to the edit buffer: asks the evaluator for
 /// candidates at `cursor`, completing a single match inline (with a trailing
-/// space at end-of-line unless the candidate ends with `/`), or inserting
-/// the longest common prefix and listing the candidates below the line when
-/// there are several. Returns the new buffer and cursor.
-priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, buf: Vec<u8>, cursor: u64) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
+/// space at end-of-line unless the candidate ends with `/`), or — when there
+/// are several matches — inserting the longest common prefix and returning
+/// the candidate texts/descriptions so the caller can open the interactive
+/// completion menu. Returns `(buf, cursor, menu_open, texts, descs,
+/// replace_start, insert_end)` where `insert_end` is the cursor position at
+/// which the completed word currently ends in the returned buffer.
+priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, buf: Vec<u8>, cursor: u64) -> (Vec<u8>, u64, bool, Vec<str>, Vec<str>, u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let line = std.text.from_utf8_lossy(buf.clone())
     let cands = ev.complete_input(line.clone(), cursor)
     let texts: Vec<str> = []
+    let descs: Vec<str> = []
     for c in cands.clone() {
         match c {
             .Record(m) => match m.lookup("text") {
-                .Some(tv) => texts.push(vaelshell.engine.Value.to_text(tv)),
+                .Some(tv) => {
+                    texts.push(vaelshell.engine.Value.to_text(tv))
+                    let desc = match m.lookup("description") {
+                        .Some(dv) => vaelshell.engine.Value.to_text(dv),
+                        .None => "",
+                    }
+                    descs.push(desc.clone())
+                },
                 .None => (),
             },
             _ => (),
         }
     }
+    let no_menu_texts: Vec<str> = []
+    let no_menu_descs: Vec<str> = []
     if texts.is_empty() {
         repl_write_bytes([7u8])
-        return (buf.clone(), cursor)
+        return (buf.clone(), cursor, false, no_menu_texts, no_menu_descs, cursor, cursor)
     }
     // Find the start of the word being completed; for `--name=value` the
     // replaceable part starts after the `=`.
@@ -430,8 +947,7 @@ priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, b
             new_buf.push(32u8)
             new_cursor += 1u64
         }
-        repl_redraw(prompt.clone(), new_buf.clone(), new_cursor)
-        return (new_buf, new_cursor)
+        return (new_buf, new_cursor, false, no_menu_texts, no_menu_descs, replace_start, new_cursor)
     }
     let lcp = repl_common_prefix(texts.clone())
     let new_buf: Vec<u8> = buf.clone()
@@ -450,9 +966,7 @@ priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, b
         new_buf = built
         new_cursor = replace_start + lcp.len()
     }
-    repl_write_out("\r\n${std.text.join(texts.clone(), "  ")}\r\n")
-    repl_redraw(prompt.clone(), new_buf.clone(), new_cursor)
-    (new_buf, new_cursor)
+    (new_buf, new_cursor, true, texts.clone(), descs.clone(), replace_start, new_cursor)
 }
 
 /// Reads one edited line in raw terminal mode and returns `(status, line)`
@@ -463,11 +977,50 @@ priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, b
 /// on EOF/Ctrl-C), so commands run in cooked mode. Leftover input bytes and
 /// the escape-sequence state persist in `queue`/`esc_state` across lines so
 /// pasted input spanning lines is not lost.
+///
+/// Raw-mode editing extras: bracketed paste (`ESC[200~`...`ESC[201~` text is
+/// inserted verbatim without submitting or completing), inline history
+/// autosuggestions (dim gray at end of line; Right-arrow/Ctrl-E accepts),
+/// live syntax highlighting, an interactive Tab completion menu (up to 8
+/// candidates with descriptions; Tab/Down and Shift-Tab/Up cycle, Enter
+/// inserts, Esc/printable closes), word-wise motion/editing (Ctrl-Left/Right,
+/// Alt-B/F, Ctrl-W/U/K), a right-aligned `$host.rprompt`, and rewriting the
+/// submitted line with `$host.transient_prompt` when set.
 priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, history: Vec<str>, mut queue: Vec<u8>, mut esc_state: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
     let saved_opt = repl_terminal_enter_raw()
     let saved_state = match saved_opt {
         .Some(s) => s,
         .None => return (3u64, ""),
+    }
+    let known_cmds = ev.known_command_names()
+    let rprompt_str = ev.rprompt()
+    let transient_str = ev.transient_prompt()
+    let color_enabled = true
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => {
+            if !v.is_empty() {
+                color_enabled = false
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("TERM") {
+        .Some(v) => {
+            if v == "dumb" {
+                color_enabled = false
+            }
+        },
+        .None => (),
+    }
+    let term_cols = 80u64
+    match std.sys.Env.var("COLUMNS") {
+        .Some(v) => {
+            let parsed: u64 = std.num.parse_u64(v.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if parsed > 0u64 {
+                term_cols = parsed
+            }
+        },
+        .None => (),
     }
     let buf: Vec<u8> = []
     let cursor = 0u64
@@ -477,7 +1030,16 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
     let search_active = false
     let status = 0u64
     let done = false
-    repl_redraw(prompt.clone(), buf.clone(), cursor)
+    let csi_params: Vec<u8> = []
+    let paste_mode = false
+    let menu_active = false
+    let menu_texts: Vec<str> = []
+    let menu_descs: Vec<str> = []
+    let menu_active_idx = 0u64
+    let menu_replace_start = 0u64
+    let menu_insert_end = 0u64
+    let menu_displayed = 0u64
+    repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
     while !done {
         if queue.is_empty() {
             let chunk = std.bytes.Bytes.new()
@@ -502,20 +1064,78 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
         }
         queue = rest
         if esc_state == 1u64 {
-            // After ESC: expect '[' (CSI) or 'O' (SS3).
+            // After ESC: '[' starts a CSI sequence, 'O' an SS3 sequence,
+            // 'b'/'f' are Alt-B/Alt-F word motion; anything else ends the
+            // escape (closing an open menu / stray paste ESC reprocesses it).
             if b == 91u8 {
                 esc_state = 2u64
+                csi_params = []
             } else if b == 79u8 {
                 esc_state = 3u64
+            } else if b == 98u8 || b == 102u8 {
+                esc_state = 0u64
+                if !paste_mode {
+                    if menu_active {
+                        repl_clear_menu_lines(menu_displayed)
+                        menu_displayed = 0u64
+                        menu_active = false
+                    }
+                    let text_now = std.text.from_utf8_lossy(buf.clone())
+                    cursor = if b == 98u8 { prev_word_pos(text_now.clone(), cursor) } else { next_word_pos(text_now.clone(), cursor) }
+                    repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                }
             } else {
                 esc_state = 0u64
+                if paste_mode {
+                    let nq: Vec<u8> = [b]
+                    for q in queue.clone() {
+                        nq.push(q)
+                    }
+                    queue = nq
+                } else if menu_active {
+                    repl_clear_menu_lines(menu_displayed)
+                    menu_displayed = 0u64
+                    menu_active = false
+                    let nq: Vec<u8> = [b]
+                    for q in queue.clone() {
+                        nq.push(q)
+                    }
+                    queue = nq
+                }
             }
             continue
         }
         if esc_state == 2u64 || esc_state == 3u64 {
+            if esc_state == 2u64 && ((b >= 32u8 && b <= 47u8) || (b >= 48u8 && b <= 63u8)) {
+                // CSI parameter/intermediate byte: accumulate until a final byte.
+                csi_params.push(b)
+                continue
+            }
+            let params = if esc_state == 2u64 { std.text.from_utf8_lossy(csi_params.clone()) } else { "" }
             esc_state = 0u64
+            csi_params = []
+            if params == "200" && b == 126u8 {
+                paste_mode = true
+                continue
+            }
+            if params == "201" && b == 126u8 {
+                if paste_mode {
+                    paste_mode = false
+                    repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                }
+                continue
+            }
+            if paste_mode {
+                continue
+            }
             if b == 65u8 {
-                // Up arrow: previous history entry.
+                // Up arrow: menu previous, else previous history entry.
+                if menu_active {
+                    menu_active_idx = if menu_active_idx == 0u64 { menu_texts.len() - 1u64 } else { menu_active_idx - 1u64 }
+                    repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                    menu_displayed = repl_draw_menu_lines(menu_texts.clone(), menu_descs.clone(), menu_active_idx)
+                    continue
+                }
                 if !history.is_empty() {
                     match hist_idx.clone() {
                         .Some(idx) => {
@@ -534,7 +1154,13 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                     }
                 }
             } else if b == 66u8 {
-                // Down arrow: next history entry (or the saved current line).
+                // Down arrow: menu next, else next history entry (or saved line).
+                if menu_active {
+                    menu_active_idx = if menu_active_idx + 1u64 >= menu_texts.len() { 0u64 } else { menu_active_idx + 1u64 }
+                    repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                    menu_displayed = repl_draw_menu_lines(menu_texts.clone(), menu_descs.clone(), menu_active_idx)
+                    continue
+                }
                 match hist_idx.clone() {
                     .Some(idx) => {
                         if idx + 1u64 < history.len() {
@@ -549,27 +1175,160 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                     .None => (),
                 }
             } else if b == 67u8 {
-                cursor = repl_cursor_right(buf.clone(), cursor)
+                // Right arrow: Ctrl-Right jumps a word; plain Right at end of
+                // line accepts the autosuggestion hint when one is showing.
+                if menu_active {
+                    repl_clear_menu_lines(menu_displayed)
+                    menu_displayed = 0u64
+                    menu_active = false
+                }
+                if params.contains("5") {
+                    cursor = next_word_pos(std.text.from_utf8_lossy(buf.clone()), cursor)
+                } else if cursor == buf.len() {
+                    let hint_now = find_history_hint(history.clone(), std.text.from_utf8_lossy(buf.clone()))
+                    if !hint_now.is_empty() {
+                        buf = std.bytes.of_str("${std.text.from_utf8_lossy(buf.clone())}${hint_now}")
+                        cursor = buf.len()
+                    } else {
+                        cursor = repl_cursor_right(buf.clone(), cursor)
+                    }
+                } else {
+                    cursor = repl_cursor_right(buf.clone(), cursor)
+                }
             } else if b == 68u8 {
-                cursor = repl_cursor_left(buf.clone(), cursor)
+                // Left arrow: Ctrl-Left jumps a word, plain Left steps back.
+                if menu_active {
+                    repl_clear_menu_lines(menu_displayed)
+                    menu_displayed = 0u64
+                    menu_active = false
+                }
+                if params.contains("5") {
+                    cursor = prev_word_pos(std.text.from_utf8_lossy(buf.clone()), cursor)
+                } else {
+                    cursor = repl_cursor_left(buf.clone(), cursor)
+                }
+            } else if b == 90u8 {
+                // Shift-Tab: menu previous.
+                if menu_active {
+                    menu_active_idx = if menu_active_idx == 0u64 { menu_texts.len() - 1u64 } else { menu_active_idx - 1u64 }
+                    repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                    menu_displayed = repl_draw_menu_lines(menu_texts.clone(), menu_descs.clone(), menu_active_idx)
+                    continue
+                }
+            } else if b == 72u8 {
+                // Home (CSI/SS3 H).
+                if menu_active {
+                    repl_clear_menu_lines(menu_displayed)
+                    menu_displayed = 0u64
+                    menu_active = false
+                }
+                cursor = 0u64
+            } else if b == 70u8 {
+                // End (CSI/SS3 F).
+                if menu_active {
+                    repl_clear_menu_lines(menu_displayed)
+                    menu_displayed = 0u64
+                    menu_active = false
+                }
+                cursor = buf.len()
+            } else if b == 126u8 && params == "3" {
+                // Delete key: remove the character at the cursor.
+                if menu_active {
+                    repl_clear_menu_lines(menu_displayed)
+                    menu_displayed = 0u64
+                    menu_active = false
+                }
+                buf = repl_delete_at(buf.clone(), cursor)
             }
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+            if menu_active {
+                menu_displayed = repl_draw_menu_lines(menu_texts.clone(), menu_descs.clone(), menu_active_idx)
+            }
             continue
         }
         if b == 27u8 {
             esc_state = 1u64
             continue
         }
+        if paste_mode {
+            // Bracketed paste content: inserted verbatim (Enter/Tab do not
+            // submit or complete); CR/LF both become a newline byte.
+            if b == 13u8 || b == 10u8 {
+                buf = repl_insert_bytes(buf.clone(), cursor, [10u8])
+                cursor += 1u64
+            } else if b == 9u8 || b >= 32u8 {
+                buf = repl_insert_bytes(buf.clone(), cursor, [b])
+                cursor += 1u64
+            }
+            continue
+        }
+        if menu_active {
+            if b == 9u8 {
+                // Tab cycles to the next menu candidate.
+                menu_active_idx = if menu_active_idx + 1u64 >= menu_texts.len() { 0u64 } else { menu_active_idx + 1u64 }
+                repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                menu_displayed = repl_draw_menu_lines(menu_texts.clone(), menu_descs.clone(), menu_active_idx)
+                continue
+            }
+            if b == 13u8 || b == 10u8 {
+                // Enter inserts the selected candidate (not submit), closing
+                // the menu.
+                let cand = menu_texts[menu_active_idx].clone()
+                repl_clear_menu_lines(menu_displayed)
+                menu_displayed = 0u64
+                menu_active = false
+                let built: Vec<u8> = []
+                for i in 0..menu_replace_start {
+                    built.push(buf[i])
+                }
+                for cb in std.bytes.of_str(cand.clone()) {
+                    built.push(cb)
+                }
+                for i in menu_insert_end..buf.len() {
+                    built.push(buf[i])
+                }
+                let new_cursor = menu_replace_start + cand.len()
+                if new_cursor == built.len() && !cand.ends_with("/") {
+                    built.push(32u8)
+                    new_cursor += 1u64
+                }
+                buf = built
+                cursor = new_cursor
+                repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                continue
+            }
+            // Any other key (incl. printable characters) closes the menu and
+            // is then processed normally below.
+            repl_clear_menu_lines(menu_displayed)
+            menu_displayed = 0u64
+            menu_active = false
+        }
         if b == 13u8 || b == 10u8 {
-            repl_write_out("\r\n")
+            if !transient_str.is_empty() {
+                repl_write_out("\r\x1b[2K${transient_str}${std.text.from_utf8_lossy(buf.clone())}\r\n")
+            } else {
+                repl_write_out("\r\n")
+            }
             status = 0u64
             done = true
             break
         }
         if b == 9u8 {
-            let (nb, nc) = repl_apply_completion(mut ev, prompt.clone(), buf.clone(), cursor)
+            let (nb, nc, mopen, mtexts, mdescs, mrs, mie) = repl_apply_completion(mut ev, buf.clone(), cursor)
             buf = nb
             cursor = nc
+            if mopen {
+                menu_active = true
+                menu_texts = mtexts.clone()
+                menu_descs = mdescs.clone()
+                menu_active_idx = 0u64
+                menu_replace_start = mrs
+                menu_insert_end = mie
+                repl_redraw(prompt.clone(), buf.clone(), cursor, "", rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+                menu_displayed = repl_draw_menu_lines(menu_texts.clone(), menu_descs.clone(), menu_active_idx)
+            } else {
+                repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+            }
             continue
         }
         if b == 3u8 {
@@ -585,17 +1344,54 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                 break
             }
             buf = repl_delete_at(buf.clone(), cursor)
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
         if b == 1u8 {
             cursor = 0u64
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
         if b == 5u8 {
-            cursor = buf.len()
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            // Ctrl-E: accept the autosuggestion hint at end of line, else
+            // jump to end of line.
+            if cursor == buf.len() {
+                let hint_now = find_history_hint(history.clone(), std.text.from_utf8_lossy(buf.clone()))
+                if !hint_now.is_empty() {
+                    buf = std.bytes.of_str("${std.text.from_utf8_lossy(buf.clone())}${hint_now}")
+                    cursor = buf.len()
+                }
+            } else {
+                cursor = buf.len()
+            }
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+            continue
+        }
+        if b == 23u8 {
+            // Ctrl-W: delete previous word.
+            search_active = false
+            let (ns, nc2) = delete_prev_word(std.text.from_utf8_lossy(buf.clone()), cursor)
+            buf = std.bytes.of_str(ns.clone())
+            cursor = nc2
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+            continue
+        }
+        if b == 21u8 {
+            // Ctrl-U: delete from start of line to cursor.
+            search_active = false
+            let (ns, nc2) = delete_to_line_start(std.text.from_utf8_lossy(buf.clone()), cursor)
+            buf = std.bytes.of_str(ns.clone())
+            cursor = nc2
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
+            continue
+        }
+        if b == 11u8 {
+            // Ctrl-K: delete from cursor to end of line.
+            search_active = false
+            let (ns, nc2) = delete_to_line_end(std.text.from_utf8_lossy(buf.clone()), cursor)
+            buf = std.bytes.of_str(ns.clone())
+            cursor = nc2
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
         if b == 18u8 {
@@ -622,7 +1418,7 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                     .None => repl_write_bytes([7u8]),
                 }
             }
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
         search_active = false
@@ -630,13 +1426,13 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
             let (nb2, nc2) = repl_backspace(buf.clone(), cursor)
             buf = nb2
             cursor = nc2
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
         if b >= 32u8 {
             buf = repl_insert_bytes(buf.clone(), cursor, [b])
             cursor += 1u64
-            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
     }
@@ -652,11 +1448,16 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
 /// `$host.HISTORY_FILE`. Multi-line blocks (unclosed delimiters, quotes, or a
 /// trailing `\`) are buffered behind a `... ` continuation prompt and only
 /// evaluated once complete; every submitted command is appended to the
-/// history file. On clean exit of a login shell, logout files run.
+/// history file as a structured JSONL entry (cwd, exit code, and duration
+/// are recorded once execution finishes). On clean exit of a login shell,
+/// logout files run.
 ///
 /// When stdin is a TTY (Unix), lines are instead edited in raw mode (saved
-/// with `stty -g`, restored before each command runs) with Tab completion
-/// (via `Evaluator.complete_input`), arrow-key history navigation, and
+/// with `stty -g`, restored before each command runs) with bracketed paste,
+/// inline history autosuggestions, live syntax highlighting, an interactive
+/// Tab completion menu, word-wise editing, `$host.rprompt`/
+/// `$host.transient_prompt`, Tab completion (via
+/// `Evaluator.complete_input`), arrow-key history navigation, and
 /// Ctrl-A/Ctrl-E/Ctrl-C/Ctrl-D editing. When stdin is not a TTY — piped
 /// input or `Stdio.Capture` in tests — the cooked-line loop below runs
 /// unchanged; any failure to enter raw mode also falls back to it.
@@ -733,8 +1534,12 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
             let to_eval = pending_buf.clone()
             pending_buf = ""
 
+            let hist_recorded = false
+            let hist_start_ns = 0u64
             if !to_eval.trim().is_empty() {
+                hist_start_ns = std.sys.Clock.now()
                 ev.append_history_line(history_path.clone(), to_eval.clone())
+                hist_recorded = true
             }
 
             let eval_res: Option<vaelshell.engine.RunOutput> = try {
@@ -761,6 +1566,14 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
                     std.sys.Stdio.eprintln("runtime error (${code}): ${message}")
                     Option.None
                 },
+            }
+            if hist_recorded {
+                let result_code = exit_code.to_i64()
+                if eval_res is .Some(rout) {
+                    result_code = rout.code.to_i64()
+                }
+                let elapsed_ms = if hist_start_ns > 0u64 { ((std.sys.Clock.now() - hist_start_ns) / 1000000u64).to_i64() } else { 0i64 }
+                ev.update_last_history_result(history_path.clone(), result_code, elapsed_ms)
             }
             if !running { break }
             if eval_res is .Some(out) {

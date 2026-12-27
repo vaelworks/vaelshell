@@ -1601,7 +1601,8 @@ test "history load and append roundtrip" {
 
         ev.append_history_line(ev.history_file.clone(), "cmd-three")
         let saved = std.sys.Fs.read_text("/home/u/.local/state/vsh/history")?
-        assert saved == "cmd-one\n\ncmd-two\ncmd-three\n"
+        // Legacy lines are preserved verbatim; new entries are JSONL.
+        assert saved == "cmd-one\n\ncmd-two\n{\"cmd\":\"cmd-three\",\"cwd\":\"/work\",\"exit_code\":0,\"duration_ms\":0}\n"
         let out2 = ev.eval_chunk("let h2 = history()\nlet joined = $$h2 | join \",\"\nprintln \"$$joined\"\n")?
         assert out2.stdout.contains("cmd-three")
 
@@ -1610,7 +1611,7 @@ test "history load and append roundtrip" {
         ev2.load_history("/home/u/fresh/history")
         ev2.append_history_line("/home/u/fresh/history", "first-entry")
         let saved2 = std.sys.Fs.read_text("/home/u/fresh/history")?
-        assert saved2 == "first-entry\n"
+        assert saved2 == "{\"cmd\":\"first-entry\",\"cwd\":\"/work\",\"exit_code\":0,\"duration_ms\":0}\n"
     }
 }
 
@@ -3233,4 +3234,130 @@ test "did-you-mean, edit distance, and source caret helpers" {
     assert std_module_functions("http").contains("http-get")
     assert global_builtin_functions().contains("map")
     assert global_builtin_functions().contains("on-exit")
+}
+
+test "JSONL history roundtrip preserves multi-line commands, legacy lines, and result updates" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.local/state/vsh")?
+        std.sys.write_text("/home/u/.local/state/vsh/history", "legacy-cmd\n{\"cmd\":\"let x = 1\\nprintln $$x\",\"cwd\":\"/work\",\"exit_code\":3,\"duration_ms\":42}\n")?
+
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev.load_history(ev.history_file.clone())
+        let items = ev.history_snapshot()
+        assert items.len() == 2u64
+        assert items[0] == "legacy-cmd"
+        assert items[1] == "let x = 1\nprintln $$x"
+        let entries = ev.history_entries_snapshot()
+        assert entries.len() == 2u64
+        assert entries[0].cmd == "legacy-cmd"
+        assert entries[0].cwd == ""
+        assert entries[0].exit_code == 0i64
+        assert entries[1].cmd == "let x = 1\nprintln $$x"
+        assert entries[1].cwd == "/work"
+        assert entries[1].exit_code == 3i64
+        assert entries[1].duration_ms == 42i64
+
+        // Appending a multi-line command writes one JSONL line with the
+        // embedded newlines escaped, and it round-trips back.
+        ev.append_history_line(ev.history_file.clone(), "fn f() {\n  1\n}")
+        let saved = std.sys.Fs.read_text("/home/u/.local/state/vsh/history")?
+        assert saved.contains("fn f() {\\n  1\\n}")
+        assert saved.starts_with("legacy-cmd\n{\"cmd\":\"let x = 1\\nprintln $$x\"")
+        let ev2 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev2.load_history(ev2.history_file.clone())
+        let entries2 = ev2.history_entries_snapshot()
+        assert entries2.len() == 3u64
+        assert entries2[2].cmd == "fn f() {\n  1\n}"
+        assert entries2[2].cwd == "/work"
+
+        // The REPL's post-execution result update rewrites the last JSONL line.
+        ev2.update_last_history_result(ev2.history_file.clone(), 7i64, 99i64)
+        let ev3 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev3.load_history(ev3.history_file.clone())
+        let entries3 = ev3.history_entries_snapshot()
+        assert entries3.len() == 3u64
+        assert entries3[2].exit_code == 7i64
+        assert entries3[2].duration_ms == 99i64
+        assert entries3[2].cmd == "fn f() {\n  1\n}"
+
+        // Pure helpers: legacy line and JSONL serialization.
+        let legacy = parse_history_entry_line("plain old cmd")
+        assert legacy.cmd == "plain old cmd"
+        assert legacy.cwd == ""
+        let one = HistoryEntry { cmd: "a\nb", cwd: "/w", exit_code: 5i64, duration_ms: 6i64 }
+        let line = history_entry_to_jsonl(one)
+        assert line == "{\"cmd\":\"a\\nb\",\"cwd\":\"/w\",\"exit_code\":5,\"duration_ms\":6}"
+        let back = parse_history_entry_line(line.clone())
+        assert back.cmd == "a\nb"
+        assert back.exit_code == 5i64
+    }
+}
+
+test "history --cwd, --ok, and --as-records filters in command and call styles" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.local/state/vsh")?
+        std.sys.write_text("/home/u/.local/state/vsh/history", "{\"cmd\":\"cmd-one\",\"cwd\":\"/work\",\"exit_code\":0,\"duration_ms\":5}\n{\"cmd\":\"cmd-two\",\"cwd\":\"/other\",\"exit_code\":0,\"duration_ms\":6}\n{\"cmd\":\"cmd-three\",\"cwd\":\"/work\",\"exit_code\":3,\"duration_ms\":7}\nlegacy-cmd\n")?
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev.load_history(ev.history_file.clone())
+
+        // --as-records returns structured records with all four fields.
+        let recs = ev.eval_chunk("let rs = history(\"--as-records\")\nfor r in $$rs { println \"$$r.cmd|$$r.cwd|$$r.exit_code|$$r.duration_ms\" }\n")?
+        assert recs.stdout.contains("cmd-one|/work|0|5\n")
+        assert recs.stdout.contains("cmd-two|/other|0|6\n")
+        assert recs.stdout.contains("cmd-three|/work|3|7\n")
+        assert recs.stdout.contains("legacy-cmd||0|0\n")
+
+        // Command-style --cwd keeps only entries recorded in the current cwd.
+        let cwd_out = ev.eval_chunk("let hs = history --cwd\nfor x in $$hs { println \"H:$$x\" }\n")?
+        assert cwd_out.stdout.contains("H:cmd-one\n")
+        assert cwd_out.stdout.contains("H:cmd-three\n")
+        assert !cwd_out.stdout.contains("cmd-two")
+        assert !cwd_out.stdout.contains("legacy-cmd")
+
+        // Command-style --ok keeps only exit-code-0 entries.
+        let ok_out = ev.eval_chunk("let hs = history --ok\nfor x in $$hs { println \"K:$$x\" }\n")?
+        assert ok_out.stdout.contains("K:cmd-one\n")
+        assert ok_out.stdout.contains("K:cmd-two\n")
+        assert ok_out.stdout.contains("K:legacy-cmd\n")
+        assert !ok_out.stdout.contains("cmd-three")
+
+        // Combined filters (call-style named flags) intersect.
+        let both = ev.eval_chunk("let hs = history(cwd: true, ok: true)\nfor x in $$hs { println \"B:$$x\" }\n")?
+        assert both.stdout.contains("B:cmd-one\n")
+        assert !both.stdout.contains("cmd-two")
+        assert !both.stdout.contains("cmd-three")
+        assert !both.stdout.contains("legacy-cmd")
+
+        // Default history() stays the plain legacy list (plus any command
+        // names the intervening chunks pushed, by pre-existing design).
+        let plain = ev.eval_chunk("let h = history()\nlet joined = $$h | join \",\"\nprintln \"$$joined\"\n")?
+        assert plain.stdout.contains("cmd-one")
+        assert plain.stdout.contains("cmd-two")
+        assert plain.stdout.contains("cmd-three")
+        assert plain.stdout.contains("legacy-cmd")
+    }
+}
+
+test "$host.rprompt and $host.transient_prompt defaults and assignment" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        assert ev.rprompt() == ""
+        assert ev.transient_prompt() == ""
+        let out0 = ev.eval_chunk("println \"[$$host.rprompt][$$host.transient_prompt]\"\n")?
+        assert out0.stdout == "[][]\n"
+
+        let out1 = ev.eval_chunk("$$host.rprompt = \"R> \"\n$$host.transient_prompt = \"T> \"\nprintln \"$$host.rprompt|$$host.transient_prompt\"\n")?
+        assert out1.stdout == "R> |T> \n"
+        assert ev.rprompt() == "R> "
+        assert ev.transient_prompt() == "T> "
+        assert ev.prompt() == "vsh> "
+
+        // $host.prompt assignment still works alongside the new fields.
+        let out2 = ev.eval_chunk("$$host.prompt = \"P> \"\nprintln \"$$host.prompt|$$host.rprompt\"\n")?
+        assert out2.stdout == "P> |R> \n"
+        assert ev.prompt() == "P> "
+        assert ev.rprompt() == "R> "
+    }
 }

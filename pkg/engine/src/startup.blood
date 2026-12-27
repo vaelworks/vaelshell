@@ -373,8 +373,65 @@ priv fn system_config_dir_for(env_vars: Map<str, str>) -> str {
     "/etc/vsh"
 }
 
+/// Serializes one history entry as a compact JSONL line
+/// `{"cmd":...,"cwd":...,"exit_code":...,"duration_ms":...}` (embedded
+/// newlines in multi-line commands are escaped by the JSON writer).
+pub fn history_entry_to_jsonl(entry: HistoryEntry) -> str {
+    let m: Map<str, Value> = Map.new()
+    m.insert("cmd", Value.Str(entry.cmd.clone()))
+    m.insert("cwd", Value.Str(entry.cwd.clone()))
+    m.insert("exit_code", Value.Long(entry.exit_code))
+    m.insert("duration_ms", Value.Long(entry.duration_ms))
+    stringify_json_value(Value.Record(m))
+}
+
+/// Parses one history-file line into a [`HistoryEntry`].
+///
+/// Lines starting with `{` are parsed as JSON objects
+/// `{ cmd, cwd, exit_code, duration_ms }` (missing fields default to
+/// `""`/`0`); embedded `\n` escapes in multi-line commands are restored.
+/// Any other line is a legacy plain-text entry with empty `cwd`.
+pub fn parse_history_entry_line(line: str) -> HistoryEntry {
+    let t = line.trim()
+    if t.starts_with("{") {
+        let val_opt: Option<Value> = try {
+            Option.Some(parse_json_value(t)?)
+        } catch {
+            _ => Option.None,
+        }
+        if val_opt is .Some(.Record(m)) {
+            let cmd = match m.lookup("cmd") {
+                .Some(v) => Value.to_text(v.clone()),
+                .None => "",
+            }
+            let cwd = match m.lookup("cwd") {
+                .Some(v) => Value.to_text(v.clone()),
+                .None => "",
+            }
+            let exit_code = match m.lookup("exit_code") {
+                .Some(.Long(n)) => n,
+                .Some(v) => value_to_i64(v.clone()),
+                .None => 0i64,
+            }
+            let duration_ms = match m.lookup("duration_ms") {
+                .Some(.Long(n)) => n,
+                .Some(v) => value_to_i64(v.clone()),
+                .None => 0i64,
+            }
+            if !cmd.is_empty() {
+                return HistoryEntry { cmd: cmd, cwd: cwd, exit_code: exit_code, duration_ms: duration_ms }
+            }
+        }
+    }
+    HistoryEntry { cmd: t.clone(), cwd: "", exit_code: 0i64, duration_ms: 0i64 }
+}
+
 /// Loads non-empty lines from the history file at `path` into the in-memory
 /// history (`history()`), ignoring any I/O errors. Missing files are a no-op.
+///
+/// Lines starting with `{` are parsed as JSONL history entries (see
+/// [`parse_history_entry_line`]); other lines are treated as legacy
+/// plain-text history for backwards compatibility.
 pub fn Evaluator.load_history(mut ev: Evaluator, path: str) needs { std.sys.Fs } {
     if path.is_empty() {
         return
@@ -390,19 +447,25 @@ pub fn Evaluator.load_history(mut ev: Evaluator, path: str) needs { std.sys.Fs }
     for line in src.lines() {
         let t = line.trim()
         if !t.is_empty() {
-            ev.history_items.push(t.clone())
+            let entry = parse_history_entry_line(t.clone())
+            if !entry.cmd.is_empty() {
+                ev.history_items.push(entry.cmd.clone())
+                ev.history_entries.push(entry.clone())
+            }
         }
     }
 }
 
-/// Appends one non-empty `line` to the in-memory history and to the history
-/// file at `path` (creating parent directories). I/O errors are ignored.
-pub fn Evaluator.append_history_line(mut ev: Evaluator, path: str, line: str) needs { std.sys.Fs } {
-    let trimmed = line.trim()
-    if trimmed.is_empty() || path.is_empty() {
+/// Appends one structured `entry` to the in-memory history and as one
+/// compact JSONL line to the history file at `path` (creating parent
+/// directories). I/O errors are ignored. Existing file content (including
+/// legacy plain-text lines) is preserved verbatim.
+pub fn Evaluator.append_history_entry(mut ev: Evaluator, path: str, entry: HistoryEntry) needs { std.sys.Fs } {
+    if entry.cmd.trim().is_empty() || path.is_empty() {
         return
     }
-    ev.history_items.push(trimmed.clone())
+    ev.history_items.push(entry.cmd.clone())
+    ev.history_entries.push(entry.clone())
     let resolved = ev.resolve_user_path(path)
     let parent = std.path.parent(resolved.clone()) catch { NotFound { .. } => "." }
     if !parent.is_empty() {
@@ -417,7 +480,61 @@ pub fn Evaluator.append_history_line(mut ev: Evaluator, path: str, line: str) ne
         std.sys.IoError { .. } => "",
         std.Malformed { .. } => "",
     }
-    std.sys.write_text(resolved.clone(), "${existing}${trimmed}\n") catch {
+    std.sys.write_text(resolved.clone(), "${existing}${history_entry_to_jsonl(entry.clone())}\n") catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Appends one non-empty `line` to the in-memory history and to the history
+/// file at `path` (creating parent directories) as a JSONL entry recorded in
+/// the current working directory with exit code/duration 0. I/O errors are
+/// ignored. See [`Evaluator.append_history_entry`].
+pub fn Evaluator.append_history_line(mut ev: Evaluator, path: str, line: str) needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || path.is_empty() {
+        return
+    }
+    let entry = HistoryEntry { cmd: trimmed.clone(), cwd: ev.cwd.clone(), exit_code: 0i64, duration_ms: 0i64 }
+    ev.append_history_entry(path, entry)
+}
+
+/// Records the final `exit_code`/`duration_ms` of the most recent history
+/// entry: updates the in-memory entry and rewrites its JSONL line (the last
+/// line of the history file) in place. No-op when there is no entry or the
+/// file cannot be read/written.
+pub fn Evaluator.update_last_history_result(mut ev: Evaluator, path: str, exit_code: i64, duration_ms: i64) needs { std.sys.Fs } {
+    if ev.history_entries.is_empty() || path.is_empty() {
+        return
+    }
+    let last_idx = ev.history_entries.len() - 1u64
+    let updated = ev.history_entries[last_idx].clone()
+    updated.exit_code = exit_code
+    updated.duration_ms = duration_ms
+    ev.history_entries[last_idx] = updated.clone()
+    let resolved = ev.resolve_user_path(path)
+    let existing = std.sys.Fs.read_text(resolved.clone()) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if existing.is_empty() {
+        return
+    }
+    let file_lines: Vec<str> = []
+    for l in existing.lines() {
+        file_lines.push(l.clone())
+    }
+    if file_lines.is_empty() {
+        return
+    }
+    let idx = file_lines.len() - 1u64
+    while idx > 0u64 && file_lines[idx].trim().is_empty() {
+        idx -= 1u64
+    }
+    if file_lines[idx].trim().is_empty() {
+        return
+    }
+    file_lines[idx] = history_entry_to_jsonl(updated.clone())
+    std.sys.write_text(resolved.clone(), "${std.text.join(file_lines.clone(), "\n")}\n") catch {
         std.sys.IoError { .. } => (),
     }
 }
