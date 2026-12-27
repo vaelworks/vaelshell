@@ -578,6 +578,25 @@ priv fn Parser.parse_fn_decl(mut p: Parser, fn_attrs: Vec<FnAttr>) -> Stmt fails
                 let eval_tok = p.advance()
                 let _ = p.expect(.RParen, "expected ')' after @example")?
                 attrs.push(.Example(eval_tok.text))
+            } else if atok.text == "tab" {
+                let _ = p.expect(.LParen, "expected '(' after @tab")?
+                p.skip_newlines()
+                // Parse the completion expression: a `{ |ctx| ... }` closure,
+                // a zero-arg `{ ... }` block (stored as a zero-param closure),
+                // a list literal, or an identifier / function reference.
+                let tab_expr: Expr = if p.peek().kind == .LBrace && !p.looks_like_closure() && !p.looks_like_record_lit() {
+                    let body = p.parse_block()?
+                    Expr.ClosureExpr { params: [], body: body }
+                } else {
+                    let parsed = p.parse_expr()?
+                    match parsed {
+                        .BlockExpr(body) => Expr.ClosureExpr { params: [], body: body },
+                        other => other,
+                    }
+                }
+                p.skip_newlines()
+                let _ = p.expect(.RParen, "expected ')' after @tab(...)")?
+                attrs.push(.Tab(tab_expr))
             } else {
                 fail .ParseError { line: atok.line, col: atok.col, message: "unknown parameter attribute '@${atok.text}'" }
             }
@@ -592,7 +611,13 @@ priv fn Parser.parse_fn_decl(mut p: Parser, fn_attrs: Vec<FnAttr>) -> Stmt fails
         if p.peek().kind == .Dollar {
             let _ = p.advance()
         }
-        let pname = p.expect(.Ident, "expected parameter name")?
+        // A parameter may also be named `env` (e.g. `fn deploy(@alias("e") env: string)`)
+        // even though `env` is a reserved global elsewhere.
+        let pname = if p.peek().kind == .KwEnv {
+            p.advance()
+        } else {
+            p.expect(.Ident, "expected parameter name")?
+        }
         let ptype: Option<TypeHint> = .None
         if p.peek().kind == .Colon {
             let _ = p.advance()
@@ -981,7 +1006,7 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
         if t.kind == .Minus && p.peek_at(1u64).kind == .Minus && !p.peek_at(1u64).preceded_by_space {
             let _ = p.advance() // -
             let _ = p.advance() // -
-            if p.peek().kind == .Ident && !p.peek().preceded_by_space {
+            if (p.peek().kind == .Ident || p.peek().kind == .KwEnv) && !p.peek().preceded_by_space {
                 let opt_name = p.advance().text
                 if p.peek().kind == .Eq && !p.peek().preceded_by_space {
                     let _ = p.advance()
@@ -1245,12 +1270,12 @@ priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { VshError }
     let args: Vec<CallArg> = []
     p.skip_newlines()
     while p.peek().kind != .RParen && p.peek().kind != .Eof {
-        if p.peek().kind == .Ident && p.peek_at(1u64).kind == .Colon {
+        if (p.peek().kind == .Ident || p.peek().kind == .KwEnv) && p.peek_at(1u64).kind == .Colon {
             let k = p.advance().text
             let _ = p.advance() // :
             let v = p.parse_call_arg_expr()?
             args.push(.Named { name: k, value: v })
-        } else if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Minus && !p.peek_at(1u64).preceded_by_space && p.peek_at(2u64).kind == .Ident && !p.peek_at(2u64).preceded_by_space {
+        } else if p.peek().kind == .Minus && p.peek_at(1u64).kind == .Minus && !p.peek_at(1u64).preceded_by_space && (p.peek_at(2u64).kind == .Ident || p.peek_at(2u64).kind == .KwEnv) && !p.peek_at(2u64).preceded_by_space {
             let _ = p.advance() // -
             let _ = p.advance() // -
             let k = p.advance().text

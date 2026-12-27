@@ -96,6 +96,7 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         loaded_modules: ev.loaded_modules.clone(),
         loading_modules: Set.new(),
         aliases: ev.aliases.clone(),
+        completers: ev.completers.clone(),
         history_items: [],
         cd_hooks: [],
         next_hook_id: 1i64,

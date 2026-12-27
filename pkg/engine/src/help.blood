@@ -146,7 +146,13 @@ pub fn global_builtin_functions() -> Vec<str> {
         "unprotect", "ok", "fail", "exit",
         "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
+        "register-completer", "unregister-completer", "complete-line",
     ]
+}
+
+/// Returns `true` when `name` is a global builtin always available without `import`.
+pub fn is_known_builtin(name: str) -> bool {
+    global_builtin_functions().contains(name)
 }
 
 /// Formats an optional `TypeHint` for help output (`"any"` when omitted).
@@ -240,8 +246,9 @@ priv fn collect_param_aliases(attrs: Vec<ParamAttr>) -> Vec<str> {
 
 priv fn param_is_in(attrs: Vec<ParamAttr>) -> bool {
     for a in attrs {
-        if a == .In {
-            return true
+        match a {
+            .In => return true,
+            _ => (),
         }
     }
     false
@@ -573,5 +580,8 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "get-function" { return .Some("get-function <name> — Return introspection metadata record for an in-scope function, or null if not in scope.") }
     if name == "list-modules" { return .Some("list-modules [glob] [--as-records|-r] — List modules currently loaded in scope, optionally filtered by a glob pattern.") }
     if name == "get-module" { return .Some("get-module <name> — Return metadata record for a loaded module, or null if not loaded.") }
+    if name == "register-completer" { return .Some("register-completer <target> <block> — Register a completion handler `{ |ctx| ... }` for a command or function name.") }
+    if name == "unregister-completer" { return .Some("unregister-completer <target> — Remove the completion handler registered for <target>; returns true if one existed.") }
+    if name == "complete-line" { return .Some("complete-line <line> [--cursor <n>] — Return completion candidates (records with text/description/kind) for a command line.") }
     .None
 }

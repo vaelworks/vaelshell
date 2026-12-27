@@ -42,7 +42,7 @@
       "patterns": [
         {
           "name": "entity.other.attribute-name.vsh",
-          "match": "@(?:help|example|alias|index|in|desc)\\b"
+          "match": "@(?:help|example|alias|index|in|desc|tab)\\b"
         }
       ]
     },

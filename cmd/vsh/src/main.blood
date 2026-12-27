@@ -32,7 +32,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh test [paths...] [--filter <glob>]\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly; directory-scoped\n.vshrc files still load unless --no-rc, --no-profile, or --clean is used.\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>]\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly; directory-scoped\n.vshrc files still load unless --no-rc, --no-profile, or --clean is used.\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -83,6 +83,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             opts.custom_rc = a[5u64..a.len()].clone()
             i += 1u64
             continue
+        }
+        if a == "complete" && mode.is_empty() {
+            let rest: Vec<str> = []
+            for idx2 in (i + 1u64)..args.len() { rest.push(args[idx2].clone()) }
+            return run_complete_cli(opts, rest)
         }
         if a == "--" {
             i += 1u64
@@ -213,6 +218,123 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         return out.code.to_u8()
     }
     1u8
+}
+
+priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let opts = opts_in.clone()
+    let line_parts: Vec<str> = []
+    let cursor_opt: Option<u64> = .None
+    let json_flag = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            write_out("Usage: vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile|--login|--rc <file>]\n\nPrint completion candidates for <line> (one candidate text per line, or a JSON array with --json), after loading startup and directory .vshrc files unless suppressed.\n")
+            return 0u8
+        }
+        if a == "--json" {
+            json_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "--cursor" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh complete: --cursor requires a number\n")
+                return 2u8
+            }
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(args[i + 1u64].clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => { cursor_opt = .Some(n) },
+                .None => {
+                    write_err("vsh complete: --cursor requires a number\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--cursor=") {
+            let parsed2: Option<u64> = try { Option.Some(std.num.parse_u64(a[9u64..a.len()].clone())?) } catch { _ => Option.None }
+            match parsed2 {
+                .Some(n) => { cursor_opt = .Some(n) },
+                .None => {
+                    write_err("vsh complete: --cursor requires a number\n")
+                    return 2u8
+                },
+            }
+            i += 1u64
+            continue
+        }
+        if a == "--clean" {
+            opts.no_rc = true
+            opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-rc" || a == "--norc" {
+            opts.no_rc = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-profile" || a == "--noprofile" {
+            opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "-l" || a == "--login" {
+            opts.is_login = true
+            i += 1u64
+            continue
+        }
+        if a == "--rc" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh complete: --rc requires a file path\n")
+                return 2u8
+            }
+            opts.custom_rc = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--rc=") {
+            opts.custom_rc = a[5u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            i += 1u64
+            while i < args.len() {
+                line_parts.push(args[i].clone())
+                i += 1u64
+            }
+            break
+        }
+        line_parts.push(a.clone())
+        i += 1u64
+    }
+
+    let line = std.text.join(line_parts, " ")
+    let cursor = cursor_opt ?? line.len()
+    opts.is_interactive = true
+    let ev = vaelshell.engine.Evaluator.new(opts)
+    ev.run_startup_files()
+    let cands = ev.complete_input(line.clone(), cursor)
+    if json_flag {
+        write_out("${vaelshell.engine.stringify_json_value(vaelshell.engine.Value.List(cands))}\n")
+        return 0u8
+    }
+    for c in cands {
+        let text = match c {
+            .Record(m) => match m.lookup("text") {
+                .Some(tv) => vaelshell.engine.Value.to_text(tv),
+                .None => "",
+            },
+            other => vaelshell.engine.Value.to_text(other),
+        }
+        if !text.is_empty() {
+            write_out("${text}\n")
+        }
+    }
+    0u8
 }
 
 priv fn write_out(s: str) needs { std.sys.Stdio } {

@@ -41,7 +41,7 @@ clear-all $tok
 - **`pkg/engine` (`vaelshell.engine`)**: Embeddable VaelShell lexer, parser, static checker, interpreter, formats (JSON/YAML/TOML/INI/CSV/TSV/SemVer), and `module.vshm` / `vsh pkg` loader.
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
-- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh test`, `vsh lsp`, `vsh pkg`).
+- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
 - **`editors/vscode`**: VS Code / Cursor / Windsurf language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`) with setup guides for Neovim, Helix, and Zed.
 
 ## Build & test
@@ -63,6 +63,28 @@ blood build vaelshell.cli.main -o ./vsh
 - **Directory-scoped `.vshrc` (direnv-style):** every ancestor `.vshrc` from the filesystem root to the cwd loads outermost-first at startup (REPL, scripts, and `vsh -c`) and on every `cd`/`pushd`/`popd`; leaving a directory LIFO-unloads its layer, rolling back the env vars, variables, functions, and aliases it changed (restoring shadowed values). `~/.vshrc` itself is skipped as an overlay — it remains the global interactive rc only.
 - **Flags:** `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, and `--clean` (both) skip loading (including directory `.vshrc` files). Scripts (`vsh <file>`, `vsh -c`) stay clean of profile/global rc unless `--login` or `--rc` is passed explicitly, but directory `.vshrc` files still load unless `--no-rc`/`--no-profile`/`--clean` is used.
 - **REPL upgrades:** startup files run once at REPL start, multi-line blocks (unclosed delimiters/quotes/trailing `\`) buffer behind a `... ` prompt, and every submitted command is appended to `$host.HISTORY_FILE` (`history()` builtin).
+- **Interactive editing:** on a TTY the REPL edits lines in raw mode (terminal state saved/restored with `stty` around every command) with Tab completion, Up/Down history navigation, and Ctrl-A/E/C/D editing; piped/captured stdin keeps the deterministic cooked-line loop.
+
+## Completion
+
+Parameters declare their own completion with `@tab(expr)` — a `{ |ctx| ... }` closure, a zero-arg `{ ... }` block, a list literal, or a function reference. Handlers receive a `{ line, words, command, prefix, arg_index, param, cursor }` record and return candidate strings or `{ text, description?, kind? }` records. External commands register handlers with `register-completer "git" { |ctx| [...] }` (removed by `unregister-completer`); directory `.vshrc` completers unload on `cd` out. The `complete-line <line> [--cursor <n>]` builtin and the `vsh complete` CLI subcommand expose the same engine (command/alias/builtin/`$PATH` completion, `$variable`/`$env.KEY` completion, flag-name completion, and file-path fallback) to shells and scripts:
+
+```vsh
+fn deploy(
+  @help("target environment")
+  @alias("e")
+  @tab({ |ctx| ["dev", "prod", "stage"] })
+  env: string
+) string { "deploying" }
+
+register-completer "git" { |ctx| ["checkout", "cherry-pick", "commit", "status"] }
+let cands = complete-line("git ch")   // checkout, cherry-pick, ...
+```
+
+```sh
+./vsh complete 'list-'            # list-functions, list-modules, ...
+./vsh complete 'git ch' --json    # JSON candidate records
+```
 
 ```sh
 vsh                    # interactive REPL with vshrc + persistent history
@@ -74,7 +96,7 @@ printf 'fn f() {\n  1\n}\nf\n' | ./vsh --clean   # multi-line input works piped 
 ## Milestones & TODO
 
 - **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), first-class `block` closures + built-in test runner (`test`, `run-tests`, `vsh test`) and `std/assert`, interpreter, global predicates (including `is-elevated` and `is-not-empty`), scope-aware introspection (`list-functions`, `get-function`, `list-modules`, `get-module`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver` including `semver-satisfies` range matching, `ansi` including color capability detection, `progress` with live `\r` status lines / progress bars / spinners, `workers` with PowerShell-style background jobs and bounded `queue-work`, `help` with `@help` / `@example` attributes and `help` / `help-info`, `log`, `datetime`, `paths`, `winreg`, `assert`), `std/*` engine version validation (`import std/<mod>@<range>`), `pkg/posix`, `module.vshm` typed `dep`/`deps` dependencies with SemVer range resolution + `vsh pkg` (`add`, `install`, `list`, `update`, `remove`, `sync`).
-- **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`) with profile/vshrc/logout startup bootstrap, multi-line buffering, and persistent history; completion and job control still TODO.
+- **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`) with profile/vshrc/logout startup bootstrap, multi-line buffering, persistent history, raw-mode Tab completion (`@tab`/`register-completer`/`complete-line`/`vsh complete`) and arrow-key history navigation; job control still TODO.
 - **Milestone 3 (TODO):**
   - **Code signing & signed-only execution policy:** sign `.vsh` scripts and `module.vshm` modules, and support an execution policy that only allows signed scripts/modules to run or be imported.
 

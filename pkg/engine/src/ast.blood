@@ -15,8 +15,9 @@ pub enum FnAttr {
     Example(str),
 }
 
-/// Parameter attribute such as `@alias("a")`, `@index(0)`, `@in`, `@desc("...")`, `@help("...")`, or `@example("...")`.
-@derive(Eq)
+/// Parameter attribute such as `@alias("a")`, `@index(0)`, `@in`, `@desc("...")`, `@help("...")`, `@example("...")`, or `@tab(expr)`.
+/// (No `@derive(Eq)`: `Tab` carries an arbitrary `Expr`, and callers only
+/// pattern-match on attributes.)
 pub enum ParamAttr {
     Alias(str),
     Index(u64),
@@ -24,6 +25,7 @@ pub enum ParamAttr {
     Desc(str),
     Help(str),
     Example(str),
+    Tab(Expr),
 }
 
 pub struct FnParam {

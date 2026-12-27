@@ -14,7 +14,7 @@ It builds on the portable execution lessons of `neotales/blood/lib/exec_script` 
 
 ### Roadmap
 1. **Milestone 1 — Script Runner & Checker:** `.vsh` lexer, parser, static checker (`vsh check`), interpreter (`vsh run`, `vsh -c`), builtins, JSON/YAML/TOML, `neotales.exec`/`env`/`dotenv`.
-2. **Milestone 2 — Interactive REPL:** Interactive prompt, history, completion, job control, signals.
+2. **Milestone 2 — Interactive REPL:** Interactive prompt, history, completion (`@tab`, `register-completer`, `complete-line`, `vsh complete`, REPL Tab/history), job control, signals.
 3. **Milestone 3 — Package Manager & Help Docs:** Git / `github.com`-first package manager (`vsh.toml`, `vsh.lock`) and auto-generated `--help` from function attributes/doc comments.
 
 ---
@@ -198,7 +198,7 @@ Functions support **two call styles** that bind to the exact same parameter list
 - **Command style** (space-separated, at statement/pipeline level): positional args + `--option value` / `--option=value` + short/long `bool` flags (`-b`, `--beta`, `--no-beta`).
 - **Expression style** (`name(...)`, no space before `(`): comma-separated positional and/or named (`option: value`) arguments.
 
-Functions support `@help("...")` (or `@desc("...")`) and repeatable `@example("...")` attributes above `fn` (or `export fn`), and parameters support **default values** (`param: T = defaultExpr`), **generic type parameters** (`fn append<T>(...)`), **union type hints** (`string | list[string]`), **spread / rest parameters** (`...param: list[string]`), and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`, `@help("...")`, repeatable `@example("...")`), written either vertically or horizontally (no `[]` wrapper needed):
+Functions support `@help("...")` (or `@desc("...")`) and repeatable `@example("...")` attributes above `fn` (or `export fn`), and parameters support **default values** (`param: T = defaultExpr`), **generic type parameters** (`fn append<T>(...)`), **union type hints** (`string | list[string]`), **spread / rest parameters** (`...param: list[string]`), and **`@` attributes** (`@alias("a")`, `@index(0)`, `@in`, `@desc("...")`, `@help("...")`, repeatable `@example("...")`, `@tab(expr)` for parameter completion — see below), written either vertically or horizontally (no `[]` wrapper needed):
 
 ```vsh
 fn collect(...items: list[string]) list[string] {
@@ -273,6 +273,49 @@ echo "hello" | my-func -b
 
 // No @in, record -> binds matching parameter names (alpha, beta)
 { alpha: "hello", beta: true } | my-func
+```
+
+### Parameter Completion (`@tab(...)`, `register-completer`, `complete-line`)
+
+Any parameter can carry an `@tab(expr)` attribute declaring how its values complete. `expr` may be:
+
+- a closure `{ |ctx| ... }` (invoked with the completion context record, see below),
+- a zero-arg block `{ ... }` (invoked with no arguments),
+- a list literal `["dev", "prod"]` (used directly), or
+- an identifier / function reference naming a function in scope (invoked like the closure form).
+
+```vsh
+fn deploy(
+  @help("target environment")
+  @alias("e")
+  @tab({ |ctx| ["dev", "prod", "stage"] })
+  env: string,
+  @tab(["fast", "slow"])
+  @index(1)
+  mode: string = "fast"
+) string {
+  "$env/$mode"
+}
+```
+
+The context record passed to handlers has fields `{ line, words, command, prefix, arg_index, param, cursor }` (`words` is the `list[string]` of words on the line up to the cursor, `prefix` the word fragment being completed, `param` the parameter name when completing a specific parameter, and `arg_index`/`cursor` are `long`s).
+Handlers return a `list[string]` or a `list[record]` of `{ text, description?, kind? }` records; results are filtered to candidates whose `text` starts with the current prefix, then deduplicated and sorted.
+
+Completion (via `complete-line`, `vsh complete`, or REPL Tab) resolves, in order:
+
+1. **`$` prefixes** complete variable names in scope plus reserved globals (`$env`, `$host`, `$globals`, `$args`, `$PWD`, `$CWD`, `$LAST_EXIT_CODE`, `$SCRIPT_DIR`, `$SCRIPT_FILE`); a `$env.` prefix completes `$env.<KEY>` environment variable names.
+2. **Command position** completes user functions (with their `@help` as description), aliases, global builtins, imported `std/*` builtins, and executable files on `$PATH`; a `./`, `../`, `/`, or `~/` prefix completes file/directory paths instead (directories end with `/`).
+3. **Argument position** first uses a completer registered for the command (see below); then, for user functions: if the previous word is `--<name>` / `-<alias>` (or the word is `--<name>=<prefix>`), that parameter's `@tab` handler runs with `param` set to the parameter name; if the current word starts with `-`, `--<param>` and `-<alias>` flag names complete (with `@help`/`@desc` as description); otherwise the positional parameter for this argument position (respecting `@index` or declaration order) supplies its `@tab` handler. Anything unmatched falls back to file/directory path completion relative to the current directory.
+
+External commands (and whole commands) can register a completer with the global builtins `register-completer <target> <block>` and `unregister-completer <target>` (both call styles work: `register-completer "git" { |ctx| ... }` and `register-completer("git", { |ctx| ... })`; unregister returns whether one was registered). Completers registered by a directory-scoped `.vshrc` are rolled back when that layer unloads on `cd` out (see §10).
+
+`complete-line <line> [--cursor <n>]` returns the candidate records (`{ text, description, kind }`) for a command line without executing it. The same engine backs the `vsh complete` CLI subcommand and interactive REPL Tab completion (§10).
+
+```vsh
+register-completer "git" { |ctx| ["checkout", "cherry-pick", "commit", "status"] }
+let cands = complete-line("git ch")        // [{ text: "checkout", ... }, { text: "cherry-pick", ... }]
+let flags = complete-line("deploy --")     // [{ text: "--env", description: "target environment", kind: "parameter" }, ...]
+unregister-completer "git"
 ```
 
 ---
@@ -358,6 +401,7 @@ let ok = $count > 0 ? true : false
     - `get-module <name>` — returns the module metadata record (`name`, `version`, `kind`, `path`, `functions`, `vars`) if loaded in scope, or `null` otherwise.
   - Secrets: `secret(...)`, `unprotect($secret)`.
   - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
+  - Completion: `register-completer <target> <block>`, `unregister-completer <target> -> bool`, `complete-line <line> [--cursor <n>] -> list[record]` (see §5 "Parameter Completion").
     - `cd` hooks receive `(oldpath, newpath)` and may return `void`, `null`, or `string`. When `pre = true` and a `string` is returned, it overrides the actual destination path.
     - `$PWD`, `$CWD`, `$LAST_EXIT_CODE` (and `$env.LAST_EXIT_CODE`) are updated automatically; `~` expands to the user's home directory in paths.
   - Modules & imports: `module std/help { ... }` and `import std/json`, `import std/util`, or local file paths.
@@ -525,7 +569,7 @@ On startup and on every directory change (`cd`, `pushd`, `popd`), `vsh` synchron
 
 - **Discovery:** all ancestor directories of the cwd, from the filesystem root down to the cwd itself, are checked outermost-first; every directory containing a regular `.vshrc` file contributes one layer. The home directory itself is skipped, so `~/.vshrc` remains the user-global interactive rc rather than a project overlay.
 - **Loading:** newly applicable layers are sourced outermost → innermost, on top of any login profile / interactive rc, with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at the `.vshrc` while it runs (errors are reported on stderr without aborting). This applies to the interactive REPL, `vsh <file.vsh>` / `vsh run <file.vsh>`, and `vsh -c ...` alike — a child directory inherits its ancestors' layers, and the innermost layer wins on conflicts.
-- **Unloading:** when a directory (or branch) is left, its layers unload innermost-first (LIFO). Everything the `.vshrc` changed — exported environment variables, variables, functions, and aliases — is rolled back to its pre-load state: keys it added are removed, and keys it shadowed get their previous values back. Moving into a child or sibling subdirectory keeps the common ancestor layers loaded and only loads/unloads the differing tail of the chain.
+- **Unloading:** when a directory (or branch) is left, its layers unload innermost-first (LIFO). Everything the `.vshrc` changed — exported environment variables, variables, functions, aliases, and completers registered with `register-completer` — is rolled back to its pre-load state: keys it added are removed, and keys it shadowed get their previous values back. Moving into a child or sibling subdirectory keeps the common ancestor layers loaded and only loads/unloads the differing tail of the chain. A project `.vshrc` can thus register project-specific CLI/function completers that cleanly unload on `cd` out.
 - **Opt-out:** directory `.vshrc` loading/unloading is skipped entirely while `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, or `--clean` (both) is active.
 
 ```sh
@@ -549,11 +593,24 @@ vsh --clean -c 'println "$APP_ENV"'  # prints undefined
 
 Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty). The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`.
 
+### `vsh complete` (shell completion integration)
+
+```sh
+vsh complete 'list-'                          # one candidate per line: list-functions, list-modules, ...
+vsh complete 'git ch' --cursor 6 --json       # JSON array of { text, description, kind } records
+vsh complete deploy --env pr                  # unquoted words are joined with spaces
+vsh --clean complete 'list-'                  # startup flags also work before the subcommand
+```
+
+`vsh complete <line> [--cursor <n>] [--json]` initializes an evaluator, runs the normal startup files (login profile when `--login`, interactive rc, and directory-scoped `.vshrc` files — so functions and completers registered there are available) unless `--clean`/`--norc`/`--no-rc` or `--no-profile` suppresses them, then prints the candidates from the same completion engine as `complete-line` (§5): one candidate text per line by default, or a JSON array of `{ text, description, kind }` records with `--json`. This is the entry point shells use (via `complete -C` or similar) for `vsh` tab completion.
+
 ### Interactive REPL
 
 - **Startup:** `run_repl` sources profile/rc files once (per the flags above; the CLI sets `is_interactive` when launching the REPL) and loads persistent history from `$host.HISTORY_FILE`.
 - **Multi-line buffering:** input is accumulated until balanced. Open `{`/`[`/`(` delimiters, unclosed single/double/backtick quotes (backslash escapes honored in double/backtick quotes), and a trailing `\` continuation all trigger the `... ` continuation prompt; `//` comments are skipped when scanning. Only the complete buffer is evaluated.
 - **Persistent history:** every non-empty submitted command is appended to `$host.HISTORY_FILE` (parent directories are created as needed; I/O errors are ignored) and is available via the `history()` builtin.
+- **Raw-mode line editing (TTY only):** when stdin is a terminal (Unix `/dev/pts/*`), each line is edited in raw no-echo mode — the terminal state is saved with `stty -g` (via `stty -F /dev/tty`) and **always restored before the command runs** and on exit/EOF/Ctrl-C. Supported keys: **Tab** completes via the completion engine (a single match completes inline; multiple matches insert their longest common prefix and list the candidates below the line), **Up/Down arrows** walk the in-memory history, **Left/Right** move the cursor, **Backspace** deletes, **Ctrl-A/Ctrl-E** jump to line start/end, **Ctrl-C** cancels the current line, **Ctrl-D** exits on an empty line, and **Enter** submits (honoring multi-line continuation).
+- **Cooked mode (non-TTY):** when stdin is piped or captured (tests), the original cooked-line loop runs completely unchanged, keeping piped sessions 100% deterministic; if raw mode cannot be entered (`stty` unavailable), the REPL likewise falls back smoothly to cooked lines.
 
 ```sh
 vsh                    # interactive REPL (loads ~/.config/vsh/vshrc.vsh etc.)
@@ -577,7 +634,7 @@ vsh --login script.vsh # script that explicitly opts into profile loading
   - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `semver`, `secret`, `list`, `slice`, `record`, `result`, `error`, `fn`, `null`, `undefined`).
   - `eval` — interpreter, scope/closures, `try`/`catch`/`result`, path traversal `$.`, command & option-flag dispatch.
   - `builtins` — core builtins, `std/*` modules, optional `vaelshell.posix` fallbacks (Windows-default).
-  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh check`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`).
+  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh check`, `vsh complete`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`).
 
 ---
 

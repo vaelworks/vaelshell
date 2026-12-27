@@ -78,6 +78,7 @@ pub struct Evaluator {
     priv loaded_modules: Map<str, LoadedModule>,
     priv loading_modules: Set<str>,
     priv aliases: Map<str, str>,
+    priv completers: Map<str, Value>,
     priv history_items: Vec<str>,
     priv cd_hooks: Vec<CdHook>,
     priv next_hook_id: i64,
@@ -224,6 +225,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         loaded_modules: Map.new(),
         loading_modules: Set.new(),
         aliases: Map.new(),
+        completers: Map.new(),
         history_items: [],
         cd_hooks: [],
         next_hook_id: 1i64,
@@ -952,7 +954,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
     }
 }
 
-priv fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
+fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     match expr {
         .StrLit(s) => Value.Str(s.clone()),
         .InterpStr(raw) => Value.Str(ev.interpolate_str(raw)?),
@@ -2161,6 +2163,101 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         let target = target_opt ?? ""
         return ev.eval_get_module_op(target)
     }
+    if name == "register-completer" {
+        let target_opt: Option<str> = .None
+        let handler_opt: Option<Value> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() { target_opt = .Some(Value.to_text(v.clone())) }
+                    else if handler_opt.is_none() { handler_opt = .Some(v) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "target" || k == "name" || k == "command" {
+                        target_opt = .Some(Value.to_text(v))
+                    } else if handler_opt.is_none() {
+                        handler_opt = .Some(v)
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? ""
+        let handler = match handler_opt {
+            .Some(h) => h,
+            .None => fail .RuntimeError { code: 1i64, message: "register-completer requires (target, block)", trace: [] },
+        }
+        if target.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "register-completer requires a non-empty target command", trace: [] }
+        }
+        match handler.clone() {
+            .ClosureVal { .. } => (),
+            .FnRef(_) => (),
+            .Str(_) => (),
+            .List(_) => (),
+            _ => fail .RuntimeError { code: 1i64, message: "register-completer handler must be a closure, function, or list (got ${Value.type_name(handler.clone())})", trace: [] },
+        }
+        ev.completers.insert(target.clone(), handler.clone())
+        return Value.Bool(true)
+    }
+    if name == "unregister-completer" {
+        let target_opt: Option<str> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    if target_opt.is_none() {
+                        target_opt = .Some(Value.to_text(ev.eval_expr(e, .None)?))
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "target" || k == "name" || k == "command" {
+                        target_opt = .Some(Value.to_text(v))
+                    } else if target_opt.is_none() {
+                        target_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? ""
+        let had = ev.completers.lookup(target.clone()).is_some()
+        let _ = ev.completers.remove(target.clone())
+        return Value.Bool(had)
+    }
+    if name == "complete-line" {
+        let line_opt: Option<str> = if piped_in is .Some(pv) { .Some(Value.to_text(pv)) } else { .None }
+        let cursor_opt: Option<u64> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if line_opt.is_none() {
+                        line_opt = .Some(Value.to_text(v.clone()))
+                    } else if cursor_opt.is_none() {
+                        match v {
+                            .Long(n) => { if n >= 0i64 { cursor_opt = .Some(n.to_u64()) } },
+                            _ => (),
+                        }
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "cursor" || k == "c" {
+                        match v {
+                            .Long(n) => { if n >= 0i64 { cursor_opt = .Some(n.to_u64()) } },
+                            _ => (),
+                        }
+                    } else if line_opt.is_none() {
+                        line_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        let line = line_opt ?? ""
+        let cursor = cursor_opt ?? line.len()
+        return Value.List(ev.complete_input(line, cursor))
+    }
     if name == "append" || name == "prepend" {
         let target_opt: Option<Value> = piped_in.clone()
         let item_opt: Option<Value> = .None
@@ -2930,8 +3027,9 @@ fn Evaluator.invoke_user_fn(
     let in_param_idx: Option<u64> = .None
     for i in 0..fdef.params.len() {
         for a in fdef.params[i].attrs {
-            if a == .In {
-                in_param_idx = .Some(i)
+            match a {
+                .In => { in_param_idx = .Some(i) },
+                _ => (),
             }
         }
     }
@@ -4042,6 +4140,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "get-function"
         || name == "list-modules"
         || name == "get-module"
+        || name == "register-completer"
+        || name == "unregister-completer"
+        || name == "complete-line"
         || name == "test"
         || name == "run-tests"
         || name == "ok"
@@ -4091,6 +4192,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let as_records_flag = false
     let skip_flag = false
     let filter_opt: Option<str> = .None
+    let cursor_opt: Option<u64> = .None
     let ansi_codes = std.bytes.Bytes.new()
     let vals: Vec<Value> = []
     let var_names: Vec<Option<str>> = []
@@ -4344,6 +4446,20 @@ priv fn Evaluator.try_value_pipeline_builtin(
                         } else { Value.Str("") }
                     } else { Value.Str("") }
                     filter_opt = .Some(Value.to_text(fv))
+                }
+                if oname == "cursor" && name == "complete-line" {
+                    let cv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Long(0i64) }
+                    } else { Value.Long(0i64) }
+                    match cv {
+                        .Long(n) => { if n >= 0i64 { cursor_opt = .Some(n.to_u64()) } },
+                        _ => (),
+                    }
                 }
             },
             .ShortFlag { flag, value } => {
@@ -4749,6 +4865,58 @@ priv fn Evaluator.try_value_pipeline_builtin(
             ""
         }
         return .Some(ev.eval_get_module_op(target))
+    }
+
+    if name == "register-completer" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "register-completer requires (target, block)", trace: [] }
+        }
+        let target = Value.to_text(vals[0u64].clone())
+        let handler = vals[1u64].clone()
+        if target.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "register-completer requires a non-empty target command", trace: [] }
+        }
+        match handler.clone() {
+            .ClosureVal { .. } => (),
+            .FnRef(_) => (),
+            .Str(_) => (),
+            .List(_) => (),
+            _ => fail .RuntimeError { code: 1i64, message: "register-completer handler must be a closure, function, or list (got ${Value.type_name(handler.clone())})", trace: [] },
+        }
+        ev.completers.insert(target.clone(), handler.clone())
+        return .Some(Value.Bool(true))
+    }
+
+    if name == "unregister-completer" {
+        if vals.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "unregister-completer requires a target command", trace: [] }
+        }
+        let target = Value.to_text(vals[0u64].clone())
+        let had = ev.completers.lookup(target.clone()).is_some()
+        let _ = ev.completers.remove(target.clone())
+        return .Some(Value.Bool(had))
+    }
+
+    if name == "complete-line" {
+        let line = if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        let cur = match cursor_opt.clone() {
+            .Some(c) => c,
+            .None => {
+                if vals.len() >= 2u64 {
+                    match vals[1u64].clone() {
+                        .Long(n) => if n >= 0i64 { n.to_u64() } else { line.len() },
+                        _ => line.len(),
+                    }
+                } else {
+                    line.len()
+                }
+            },
+        }
+        return .Some(Value.List(ev.complete_input(line, cur)))
     }
 
     if name == "append" || name == "prepend" {

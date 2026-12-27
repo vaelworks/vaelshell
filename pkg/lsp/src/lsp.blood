@@ -451,7 +451,7 @@ priv fn build_completion_items(doc_src: str) -> Vec<vaelshell.engine.Value> {
         items.push(make_completion_item(g.clone(), 6i64, "reserved global"))
     }
 
-    let attrs = ["@help", "@example", "@alias", "@index", "@in", "@desc"]
+    let attrs = ["@help", "@example", "@alias", "@index", "@in", "@desc", "@tab"]
     for a in attrs {
         items.push(make_completion_item(a.clone(), 14i64, "attribute"))
     }

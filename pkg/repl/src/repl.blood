@@ -95,6 +95,400 @@ pub fn needs_continuation(buf: str) -> bool {
     brace_depth > 0i64 || bracket_depth > 0i64 || paren_depth > 0i64
 }
 
+/// Writes `s` to stdout, ignoring I/O errors.
+priv fn repl_write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Writes raw `bytes` to stdout, ignoring I/O errors.
+priv fn repl_write_bytes(bytes: Vec<u8>) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(bytes)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Returns `true` when stdin is an interactive terminal (Unix `/dev/pts/*`).
+/// Under `Stdio.Capture` (tests) or piped input this is false, so the REPL
+/// keeps its deterministic cooked-line path.
+priv fn repl_stdin_is_tty() -> bool needs { std.sys.Fs } {
+    let link_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_link("/proc/self/fd/0")?)
+    } catch {
+        _ => Option.None,
+    }
+    match link_opt {
+        .Some(link) => link.starts_with("/dev/pts/") || link == "/dev/tty" || link.starts_with("/dev/tty"),
+        .None => false,
+    }
+}
+
+/// Runs `stty` with `args`, returning its trimmed stdout on exit code 0.
+priv fn repl_run_stty(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out_opt: Option<neotales.exec.Output> = try {
+        Option.Some(neotales.exec.Command.new("stty").args(args).output()?)
+    } catch {
+        _ => Option.None,
+    }
+    match out_opt {
+        .Some(o) => if o.code == 0i32 { .Some(o.text()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Saves the terminal state (`stty -F /dev/tty -g`) and switches the terminal
+/// to raw no-echo mode, returning the saved state for later restoration.
+/// `None` means raw mode is unavailable and the caller should fall back to
+/// the cooked-line loop.
+priv fn repl_terminal_enter_raw() -> Option<str> needs { std.sys.Process } {
+    let saved_opt = repl_run_stty(["-F", "/dev/tty", "-g"])
+    let saved = match saved_opt {
+        .Some(s) => s.trim(),
+        .None => return .None,
+    }
+    if saved.is_empty() {
+        return .None
+    }
+    match repl_run_stty(["-F", "/dev/tty", "raw", "-echo"]) {
+        .Some(_) => .Some(saved),
+        .None => .None,
+    }
+}
+
+/// Restores a saved terminal state (`stty -F /dev/tty <saved>`).
+priv fn repl_terminal_restore(saved: str) needs { std.sys.Process } {
+    let _ = repl_run_stty(["-F", "/dev/tty", saved.clone()])
+}
+
+/// Inserts `ins` into `buf` at byte offset `cursor`, returning the new buffer.
+priv fn repl_insert_bytes(buf: Vec<u8>, cursor: u64, ins: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..cursor {
+        out.push(buf[i])
+    }
+    for b in ins {
+        out.push(b)
+    }
+    for i in cursor..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+/// Deletes the character before `cursor` from `buf` (UTF-8 aware), returning
+/// the new buffer and cursor.
+priv fn repl_backspace(buf: Vec<u8>, cursor: u64) -> (Vec<u8>, u64) {
+    if cursor == 0u64 {
+        return (buf.clone(), cursor)
+    }
+    let char_start = cursor - 1u64
+    while char_start > 0u64 && buf[char_start] >= 128u8 && buf[char_start] <= 191u8 {
+        char_start -= 1u64
+    }
+    let out: Vec<u8> = []
+    for i in 0..char_start {
+        out.push(buf[i])
+    }
+    for i in cursor..buf.len() {
+        out.push(buf[i])
+    }
+    (out, char_start)
+}
+
+/// Deletes the character at `cursor` from `buf` (UTF-8 aware), returning the
+/// new buffer (cursor unchanged).
+priv fn repl_delete_at(buf: Vec<u8>, cursor: u64) -> Vec<u8> {
+    if cursor >= buf.len() {
+        return buf.clone()
+    }
+    let end = cursor + 1u64
+    while end < buf.len() && buf[end] >= 128u8 && buf[end] <= 191u8 {
+        end += 1u64
+    }
+    let out: Vec<u8> = []
+    for i in 0..cursor {
+        out.push(buf[i])
+    }
+    for i in end..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+/// Redraws the prompt and edit buffer, clearing to end-of-line and moving
+/// the terminal cursor back to the edit cursor.
+priv fn repl_redraw(prompt: str, buf: Vec<u8>, cursor: u64) needs { std.sys.Stdio } {
+    let s = std.text.from_utf8_lossy(buf.clone())
+    repl_write_out("\r${prompt}${s}\x1b[K")
+    let tail = buf.len() - cursor
+    if tail > 0u64 {
+        repl_write_out("\x1b[${tail}D")
+    }
+}
+
+/// Returns the longest common byte prefix of `texts`.
+priv fn repl_common_prefix(texts: Vec<str>) -> str {
+    if texts.is_empty() {
+        return ""
+    }
+    let first = texts[0u64].clone()
+    let prefix_len = first.len()
+    for t in texts.clone() {
+        let lim = if t.len() < prefix_len { t.len() } else { prefix_len }
+        let n = 0u64
+        while n < lim && first.byte(n) == t.byte(n) {
+            n += 1u64
+        }
+        if n < prefix_len {
+            prefix_len = n
+        }
+        if prefix_len == 0u64 {
+            break
+        }
+    }
+    first[0u64..prefix_len].clone()
+}
+
+/// Applies Tab completion to the edit buffer: asks the evaluator for
+/// candidates at `cursor`, completing a single match inline (with a trailing
+/// space at end-of-line unless the candidate ends with `/`), or inserting
+/// the longest common prefix and listing the candidates below the line when
+/// there are several. Returns the new buffer and cursor.
+priv fn repl_apply_completion(mut ev: vaelshell.engine.Evaluator, prompt: str, buf: Vec<u8>, cursor: u64) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let line = std.text.from_utf8_lossy(buf.clone())
+    let cands = ev.complete_input(line.clone(), cursor)
+    let texts: Vec<str> = []
+    for c in cands.clone() {
+        match c {
+            .Record(m) => match m.lookup("text") {
+                .Some(tv) => texts.push(vaelshell.engine.Value.to_text(tv)),
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    if texts.is_empty() {
+        repl_write_bytes([7u8])
+        return (buf.clone(), cursor)
+    }
+    // Find the start of the word being completed; for `--name=value` the
+    // replaceable part starts after the `=`.
+    let replace_start = cursor
+    while replace_start > 0u64 && buf[replace_start - 1u64] != 32u8 && buf[replace_start - 1u64] != 9u8 {
+        replace_start -= 1u64
+    }
+    let word_start = replace_start
+    let eq_scan = word_start
+    while eq_scan < cursor {
+        if buf[eq_scan] == 61u8 {
+            replace_start = eq_scan + 1u64
+        }
+        eq_scan += 1u64
+    }
+    let eff_prefix_len = cursor - replace_start
+    if texts.len() == 1u64 {
+        let cand = texts[0u64].clone()
+        let new_buf: Vec<u8> = []
+        for i in 0..replace_start {
+            new_buf.push(buf[i])
+        }
+        for b in std.bytes.of_str(cand.clone()) {
+            new_buf.push(b)
+        }
+        for i in cursor..buf.len() {
+            new_buf.push(buf[i])
+        }
+        let new_cursor = replace_start + cand.len()
+        if new_cursor == new_buf.len() && !cand.ends_with("/") {
+            new_buf.push(32u8)
+            new_cursor += 1u64
+        }
+        repl_redraw(prompt.clone(), new_buf.clone(), new_cursor)
+        return (new_buf, new_cursor)
+    }
+    let lcp = repl_common_prefix(texts.clone())
+    let new_buf: Vec<u8> = buf.clone()
+    let new_cursor = cursor
+    if lcp.len() > eff_prefix_len {
+        let built: Vec<u8> = []
+        for i in 0..replace_start {
+            built.push(buf[i])
+        }
+        for b in std.bytes.of_str(lcp.clone()) {
+            built.push(b)
+        }
+        for i in cursor..buf.len() {
+            built.push(buf[i])
+        }
+        new_buf = built
+        new_cursor = replace_start + lcp.len()
+    }
+    repl_write_out("\r\n${std.text.join(texts.clone(), "  ")}\r\n")
+    repl_redraw(prompt.clone(), new_buf.clone(), new_cursor)
+    (new_buf, new_cursor)
+}
+
+/// Reads one edited line in raw terminal mode and returns `(status, line)`
+/// where status is 0 = line submitted, 1 = EOF (Ctrl-D on empty line or
+/// end of input), 2 = cancelled (Ctrl-C), 3 = raw mode unavailable.
+///
+/// The saved terminal state is ALWAYS restored before returning (including
+/// on EOF/Ctrl-C), so commands run in cooked mode. Leftover input bytes and
+/// the escape-sequence state persist in `queue`/`esc_state` across lines so
+/// pasted input spanning lines is not lost.
+priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, history: Vec<str>, mut queue: Vec<u8>, mut esc_state: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let saved_opt = repl_terminal_enter_raw()
+    let saved_state = match saved_opt {
+        .Some(s) => s,
+        .None => return (3u64, ""),
+    }
+    let buf: Vec<u8> = []
+    let cursor = 0u64
+    let hist_idx: Option<u64> = .None
+    let saved_current: Vec<u8> = []
+    let status = 0u64
+    let done = false
+    repl_redraw(prompt.clone(), buf.clone(), cursor)
+    while !done {
+        if queue.is_empty() {
+            let chunk = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 {
+                status = 1u64
+                done = true
+                break
+            }
+            let fresh = std.bytes.Bytes.into_vec(move chunk)
+            for b in fresh {
+                queue.push(b)
+            }
+        }
+        if done {
+            break
+        }
+        let b = queue[0u64]
+        let rest: Vec<u8> = []
+        for i in 1..queue.len() {
+            rest.push(queue[i])
+        }
+        queue = rest
+        if esc_state == 1u64 {
+            // After ESC: expect '[' (CSI) or 'O' (SS3).
+            if b == 91u8 {
+                esc_state = 2u64
+            } else if b == 79u8 {
+                esc_state = 3u64
+            } else {
+                esc_state = 0u64
+            }
+            continue
+        }
+        if esc_state == 2u64 || esc_state == 3u64 {
+            esc_state = 0u64
+            if b == 65u8 {
+                // Up arrow: previous history entry.
+                if !history.is_empty() {
+                    match hist_idx.clone() {
+                        .Some(idx) => {
+                            if idx > 0u64 {
+                                hist_idx = .Some(idx - 1u64)
+                            }
+                        },
+                        .None => {
+                            saved_current = buf.clone()
+                            hist_idx = .Some(history.len() - 1u64)
+                        },
+                    }
+                    if hist_idx is .Some(idx2) {
+                        buf = std.bytes.of_str(history[idx2].clone())
+                        cursor = buf.len()
+                    }
+                }
+            } else if b == 66u8 {
+                // Down arrow: next history entry (or the saved current line).
+                match hist_idx.clone() {
+                    .Some(idx) => {
+                        if idx + 1u64 < history.len() {
+                            hist_idx = .Some(idx + 1u64)
+                            buf = std.bytes.of_str(history[idx + 1u64].clone())
+                        } else {
+                            hist_idx = .None
+                            buf = saved_current.clone()
+                        }
+                        cursor = buf.len()
+                    },
+                    .None => (),
+                }
+            } else if b == 67u8 {
+                if cursor < buf.len() {
+                    cursor += 1u64
+                }
+            } else if b == 68u8 {
+                if cursor > 0u64 {
+                    cursor -= 1u64
+                }
+            }
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+        if b == 27u8 {
+            esc_state = 1u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            repl_write_out("\r\n")
+            status = 0u64
+            done = true
+            break
+        }
+        if b == 9u8 {
+            let (nb, nc) = repl_apply_completion(mut ev, prompt.clone(), buf.clone(), cursor)
+            buf = nb
+            cursor = nc
+            continue
+        }
+        if b == 3u8 {
+            repl_write_out("^C")
+            status = 2u64
+            done = true
+            break
+        }
+        if b == 4u8 {
+            if buf.is_empty() {
+                status = 1u64
+                done = true
+                break
+            }
+            buf = repl_delete_at(buf.clone(), cursor)
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+        if b == 1u8 {
+            cursor = 0u64
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+        if b == 5u8 {
+            cursor = buf.len()
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+        if b == 127u8 || b == 8u8 {
+            let (nb2, nc2) = repl_backspace(buf.clone(), cursor)
+            buf = nb2
+            cursor = nc2
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+        if b >= 32u8 {
+            buf = repl_insert_bytes(buf.clone(), cursor, [b])
+            cursor += 1u64
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+    }
+    let result = std.text.from_utf8_lossy(buf.clone())
+    repl_terminal_restore(saved_state.clone())
+    (status, result)
+}
+
 /// Runs an interactive VaelShell REPL session reading lines from `std.sys.Stdio`.
 ///
 /// On startup it sources the login profile / interactive rc files (see
@@ -103,6 +497,13 @@ pub fn needs_continuation(buf: str) -> bool {
 /// trailing `\`) are buffered behind a `... ` continuation prompt and only
 /// evaluated once complete; every submitted command is appended to the
 /// history file. On clean exit of a login shell, logout files run.
+///
+/// When stdin is a TTY (Unix), lines are instead edited in raw mode (saved
+/// with `stty -g`, restored before each command runs) with Tab completion
+/// (via `Evaluator.complete_input`), arrow-key history navigation, and
+/// Ctrl-A/Ctrl-E/Ctrl-C/Ctrl-D editing. When stdin is not a TTY — piped
+/// input or `Stdio.Capture` in tests — the cooked-line loop below runs
+/// unchanged; any failure to enter raw mode also falls back to it.
 pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let repl_opts = opts.clone()
     repl_opts.stream_stdout = true
@@ -114,6 +515,9 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
     let exit_code = 0u8
     let running = true
     let pending_buf = ""
+    let tty_raw = repl_stdin_is_tty()
+    let raw_queue: Vec<u8> = []
+    let raw_esc = 0u64
 
     while running {
         if pending_buf.is_empty() {
@@ -121,13 +525,37 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(prompt))? } catch { std.sys.IoError { .. } => () }
         }
 
-        let buf = std.bytes.Bytes.new()
-        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 {
+        let lines: Vec<str> = []
+        let raw_eof = false
+        if tty_raw {
+            let prompt_str = if pending_buf.is_empty() { ev.prompt() } else { "... " }
+            let hist = ev.history_snapshot()
+            let (raw_status, raw_line) = repl_read_raw_line(mut ev, prompt_str, hist, mut raw_queue, mut raw_esc)
+            if raw_status == 3u64 {
+                // Raw mode unavailable: fall back to cooked lines from now on.
+                tty_raw = false
+            } else if raw_status == 1u64 {
+                raw_eof = true
+            } else if raw_status == 2u64 {
+                pending_buf = ""
+                repl_write_out("\n")
+                continue
+            } else {
+                lines = [raw_line.clone()]
+            }
+        }
+        if lines.is_empty() && !raw_eof {
+            let buf = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 {
+                break
+            }
+            let chunk = buf.to_str() catch { std.Malformed { .. } => "" }
+            lines = chunk.lines()
+        }
+        if raw_eof {
             break
         }
-        let chunk = buf.to_str() catch { std.Malformed { .. } => "" }
-        let lines = chunk.lines()
         for raw_line in lines {
             if pending_buf.is_empty() {
                 let line = raw_line.trim()

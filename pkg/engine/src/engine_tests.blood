@@ -1711,3 +1711,228 @@ println "OUT2:$(is-undefined($PROJ2_ENV))|$PWD"
         assert out.stdout == "IN:p1|/home/u/work/project1\nOUT:true|/tmp|USER:mine\nP2:p2\nOUT2:true|/tmp\n"
     }
 }
+
+/// Extracts the `text` fields of completion candidate records.
+priv fn completion_candidate_texts(cands: Vec<Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cands {
+        match c {
+            .Record(m) => match m.lookup("text") {
+                .Some(tv) => out.push(Value.to_text(tv)),
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Returns the `kind` field of the first candidate, or "" when absent.
+priv fn completion_first_kind(cands: Vec<Value>) -> str {
+    if cands.is_empty() {
+        return ""
+    }
+    match cands[0u64].clone() {
+        .Record(m) => match m.lookup("kind") {
+            .Some(kv) => Value.to_text(kv),
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+/// Returns the `description` field of the first candidate, or "" when absent.
+priv fn completion_first_description(cands: Vec<Value>) -> str {
+    if cands.is_empty() {
+        return ""
+    }
+    match cands[0u64].clone() {
+        .Record(m) => match m.lookup("description") {
+            .Some(dv) => Value.to_text(dv),
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+test "@tab parameter completion for --env, -e, positional, and flag names" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+fn deploy(
+  @help("target environment")
+  @alias("e")
+  @tab({ |ctx| ["dev", "prod", "stage"] })
+  env: string,
+  @tab(["fast", "slow"])
+  mode: string = "fast",
+  @alias("v")
+  verbose: bool = false
+) string {
+  $mode
+}
+
+fn report(
+  @tab({ |ctx| ["p:$ctx.param"] })
+  topic: string
+) string {
+  $topic
+}
+
+let a = complete-line("deploy --env pr")
+for x in $a { print "A:$($x.text);" }
+println ""
+let b = complete-line("deploy -e st")
+for x in $b { print "B:$($x.text);" }
+println ""
+let c = complete-line("deploy prod f")
+for x in $c { print "C:$($x.text);" }
+println ""
+let d = complete-line("deploy --e")
+for x in $d { print "D:$($x.text):$($x.kind):$($x.description);" }
+println ""
+let e2 = complete-line("deploy -")
+for x in $e2 { print "E:$($x.text);" }
+println ""
+let p = complete-line("report --topic p")
+for x in $p { print "P:$($x.text);" }
+println ""
+let f = complete-line("deploy --env=")
+for x in $f { print "F:$($x.text);" }
+println ""
+println "CALL:$(deploy --env prod)"
+"#, test_opts())?
+        assert out.stdout == "A:prod;\nB:stage;\nC:fast;\nD:--env:parameter:target environment;\nE:--env;E:--mode;E:--verbose;E:-e;E:-v;\nP:p:topic;\nF:dev;F:prod;F:stage;\nCALL:fast\n"
+    }
+}
+
+test "@tab via function reference and zero-arg block, plus direct complete_input API" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let ev = Evaluator.new(test_opts())
+        ev.eval_chunk(r#"
+fn env-names() list[string] { ["qa", "uat", "pre"] }
+fn ship(
+  @tab(env-names)
+  where_name: string
+) string {
+  $where_name
+}
+fn pack(
+  @tab({ ["aa", "ab", "ba"] })
+  item: string
+) string {
+  $item
+}
+"#)?
+        let by_ref = ev.complete_input("ship u", "ship u".len())
+        assert completion_candidate_texts(by_ref.clone()) == ["uat"]
+        let by_block = ev.complete_input("pack a", "pack a".len())
+        assert completion_candidate_texts(by_block.clone()) == ["aa", "ab"]
+        let flags = ev.complete_input("ship --w", "ship --w".len())
+        assert completion_candidate_texts(flags) == ["--where_name"]
+    }
+}
+
+test "register-completer and unregister-completer for external commands and functions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+register-completer "git" { |ctx| ["checkout", "cherry-pick", "commit", "status"] }
+let g = complete-line("git ch")
+for x in $g { print "G:$($x.text);" }
+println ""
+register-completer("mytool", { |ctx| [{ text: "alpha", description: "first", kind: "word" }, { text: "alpine" }] })
+let m = complete-line("mytool al")
+for x in $m { print "M:$($x.text):$($x.description):$($x.kind);" }
+println ""
+fn greet2(name: string) string { "hi $name" }
+register-completer "greet2" { |ctx| ["grace", "greg", "hank"] }
+let fnc = complete-line("greet2 gr")
+for x in $fnc { print "FN:$($x.text);" }
+println ""
+let un1 = unregister-completer "git"
+let un2 = unregister-completer("git")
+let g2 = complete-line("git ch")
+let g2n = $g2 | length
+println "UN:$un1|$un2|$g2n"
+let cl = complete-line "list-" --cursor 5
+for x in $cl { print "CL:$($x.text);" }
+println ""
+"#, test_opts())?
+        assert out.stdout == "G:checkout;G:cherry-pick;\nM:alpha:first:word;M:alpine::;\nFN:grace;FN:greg;\nUN:true|false|0\nCL:list-functions;CL:list-modules;\n"
+    }
+}
+
+test "complete-line covers command position, variables, env keys, and MemFs paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME_ONLY_X", "/x")
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.write_text("/work/apple.txt", "a")?
+        std.sys.write_text("/work/app-note.md", "b")?
+        std.sys.write_text("/work/sub/deep.txt", "c")?
+        let ev = Evaluator.new(test_opts())
+        ev.eval_chunk(r#"
+@help("does things")
+fn myfn(x: string) string { $x }
+let myvar := "hi"
+alias("mycmd", "println")
+"#)?
+        // Command position: user function (with @help), alias, builtins.
+        let fn_cands = ev.complete_input("myf", 3u64)
+        assert completion_candidate_texts(fn_cands.clone()) == ["myfn"]
+        assert completion_first_kind(fn_cands.clone()) == "function"
+        assert completion_first_description(fn_cands.clone()) == "does things"
+        let alias_cands = ev.complete_input("myc", 3u64)
+        assert completion_candidate_texts(alias_cands.clone()) == ["mycmd"]
+        assert completion_first_kind(alias_cands.clone()) == "alias"
+        let builtin_cands = ev.complete_input("list-", 5u64)
+        assert completion_candidate_texts(builtin_cands.clone()) == ["list-functions", "list-modules"]
+        assert completion_first_kind(builtin_cands.clone()) == "builtin"
+        let new_cands = ev.complete_input("reg", 3u64)
+        assert completion_candidate_texts(new_cands.clone()).contains("register-completer")
+        // Variables in scope and reserved globals.
+        let var_cands = ev.complete_input("print $$myv", "print $$myv".len())
+        assert completion_candidate_texts(var_cands.clone()) == ["$$myvar"]
+        let reserved_cands = ev.complete_input("print $$SCRIPT_D", "print $$SCRIPT_D".len())
+        assert completion_candidate_texts(reserved_cands.clone()) == ["$$SCRIPT_DIR"]
+        // $env.<KEY> candidates.
+        let env_cands = ev.complete_input("print $$env.HOME_ONLY_", "print $$env.HOME_ONLY_".len())
+        assert completion_candidate_texts(env_cands.clone()) == ["$$env.HOME_ONLY_X"]
+        // File/directory path completion in MemFs (relative and ./ forms).
+        let path_cands = ev.complete_input("print app", "print app".len())
+        assert completion_candidate_texts(path_cands.clone()) == ["app-note.md", "apple.txt"]
+        assert completion_first_kind(path_cands.clone()) == "file"
+        let dir_cands = ev.complete_input("print sub", "print sub".len())
+        assert completion_candidate_texts(dir_cands.clone()) == ["sub/"]
+        assert completion_first_kind(dir_cands.clone()) == "directory"
+        let dot_cands = ev.complete_input("./app", "./app".len())
+        assert completion_candidate_texts(dot_cands.clone()) == ["./app-note.md", "./apple.txt"]
+        let deep_cands = ev.complete_input("print sub/de", "print sub/de".len())
+        assert completion_candidate_texts(deep_cands.clone()) == ["sub/deep.txt"]
+        // Cursor in the middle of the line only completes up to the cursor.
+        let mid_cands = ev.complete_input("list-xyz", 5u64)
+        assert completion_candidate_texts(mid_cands.clone()) == ["list-functions", "list-modules"]
+    }
+}
+
+test "directory .vshrc registers a completer that unloads on cd out" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/work/proj1")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/home/u/work/proj1/.vshrc", "register-completer \"projtool\" { |ctx| [\"p-one\", \"p-two\"] }\n")?
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/tmp" }
+        let out = eval_source(r#"
+let before = complete-line("projtool p-")
+let bn = $before | length
+println "BEFORE:$bn"
+cd /home/u/work/proj1
+let inside = complete-line("projtool p-")
+for x in $inside { print "IN:$($x.text);" }
+println ""
+cd /tmp
+let after = complete-line("projtool p-")
+let an = $after | length
+println "AFTER:$an"
+"#, opts)?
+        assert out.stdout == "BEFORE:0\nIN:p-one;IN:p-two;\nAFTER:0\n"
+    }
+}

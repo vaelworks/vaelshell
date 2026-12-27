@@ -26,7 +26,8 @@ priv fn startup_home_dir(env_vars: Map<str, str>) -> str {
 
 /// One loaded directory-scoped `.vshrc` layer: the directory it belongs to,
 /// the file that was sourced, and the pre-load values needed to roll its
-/// changes back (env vars, root-scope variables, functions, and aliases).
+/// changes back (env vars, root-scope variables, functions, aliases, and
+/// completers).
 /// A saved entry of `None` means the key did not exist before this layer
 /// loaded, so unloading removes it; `Some(old)` restores the shadowed value.
 pub struct DirRcLayer {
@@ -36,6 +37,7 @@ pub struct DirRcLayer {
     pub saved_vars: Map<str, Option<Slot>>,
     pub saved_funcs: Map<str, Option<FnDef>>,
     pub saved_aliases: Map<str, Option<str>>,
+    pub saved_completers: Map<str, Option<Value>>,
 }
 
 /// Returns every ancestor directory of `cwd` (filesystem root down to `cwd`,
@@ -394,6 +396,7 @@ priv fn dir_rc_param_attr_fp(a: ParamAttr) -> str {
         .Desc(s) => "@desc(${s})",
         .Help(s) => "@help(${s})",
         .Example(s) => "@example(${s})",
+        .Tab(e) => "@tab(${dir_rc_expr_fp(e.clone())})",
     }
 }
 
@@ -600,7 +603,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
 
     // Unload layers that no longer apply, innermost first (LIFO rollback).
     while ev.active_dir_rcs.len() > common {
-        let empty_layer = DirRcLayer { dir: "", file: "", saved_env: Map.new(), saved_vars: Map.new(), saved_funcs: Map.new(), saved_aliases: Map.new() }
+        let empty_layer = DirRcLayer { dir: "", file: "", saved_env: Map.new(), saved_vars: Map.new(), saved_funcs: Map.new(), saved_aliases: Map.new(), saved_completers: Map.new() }
         let layer = ev.active_dir_rcs.pop() catch { NotFound { .. } => empty_layer }
         for k in layer.saved_env.keys_view() {
             match layer.saved_env.lookup(k.clone()) {
@@ -634,6 +637,13 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
                 .None => (),
             }
         }
+        for k in layer.saved_completers.keys_view() {
+            match layer.saved_completers.lookup(k.clone()) {
+                .Some(.Some(old)) => { ev.completers.insert(k.clone(), old.clone()) },
+                .Some(.None) => { let _ = ev.completers.remove(k.clone()) },
+                .None => (),
+            }
+        }
     }
 
     // Load each new layer, outermost first.
@@ -645,6 +655,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
         let before_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
         let before_funcs = ev.funcs.clone()
         let before_aliases = ev.aliases.clone()
+        let before_completers = ev.completers.clone()
 
         ev.source_startup_file(file.clone())
 
@@ -652,6 +663,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
         let after_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
         let after_funcs = ev.funcs.clone()
         let after_aliases = ev.aliases.clone()
+        let after_completers = ev.completers.clone()
 
         let saved_env: Map<str, Option<str>> = Map.new()
         for k in after_env.keys_view() {
@@ -737,6 +749,27 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
             }
         }
 
+        let saved_completers: Map<str, Option<Value>> = Map.new()
+        for k in after_completers.keys_view() {
+            let before_v: Option<Value> = before_completers.lookup(k.clone())
+            let changed = match (before_v.clone(), after_completers.lookup(k.clone())) {
+                (.Some(b), .Some(a)) => !Value.equals(b, a),
+                (.None, .Some(_)) => true,
+                _ => false,
+            }
+            if changed {
+                saved_completers.insert(k.clone(), before_v)
+            }
+        }
+        for k in before_completers.keys_view() {
+            if after_completers.lookup(k.clone()) is .None {
+                match before_completers.lookup(k.clone()) {
+                    .Some(old) => { saved_completers.insert(k.clone(), .Some(old.clone())) },
+                    .None => (),
+                }
+            }
+        }
+
         ev.active_dir_rcs.push(DirRcLayer {
             dir: dir.clone(),
             file: file.clone(),
@@ -744,6 +777,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
             saved_vars: saved_vars,
             saved_funcs: saved_funcs,
             saved_aliases: saved_aliases,
+            saved_completers: saved_completers,
         })
         next += 1u64
     }

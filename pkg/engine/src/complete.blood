@@ -1,0 +1,758 @@
+namespace vaelshell.engine
+
+/// Returns a snapshot of the in-memory interactive history, oldest first.
+/// (Used by the REPL's raw-mode line editor for Up/Down navigation.)
+pub fn Evaluator.history_snapshot(ev: Evaluator) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in ev.history_items {
+        out.push(h.clone())
+    }
+    out
+}
+
+/// Builds one completion candidate record `{ text, description, kind }`.
+priv fn completion_make_candidate(text: str, description: str, kind: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("text", Value.Str(text.clone()))
+    m.insert("description", Value.Str(description.clone()))
+    m.insert("kind", Value.Str(kind.clone()))
+    Value.Record(m)
+}
+
+/// Extracts the `text` field of a candidate record ("" for non-records).
+priv fn completion_candidate_text(v: Value) -> str {
+    match v {
+        .Record(m) => match m.lookup("text") {
+            .Some(tv) => Value.to_text(tv),
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+/// Deduplicates candidates by `text` (keeping the first) and sorts by `text`.
+priv fn completion_sort_dedup(records: Vec<Value>) -> Vec<Value> {
+    let seen: Vec<str> = []
+    let texts: Vec<str> = []
+    let uniq: Vec<Value> = []
+    for r in records {
+        let t = completion_candidate_text(r.clone())
+        if t.is_empty() {
+            continue
+        }
+        if seen.contains(t.clone()) {
+            continue
+        }
+        seen.push(t.clone())
+        texts.push(t.clone())
+        uniq.push(r.clone())
+    }
+    let sorted = sort_strings(texts)
+    let out: Vec<Value> = []
+    for t in sorted {
+        for r in uniq.clone() {
+            if completion_candidate_text(r.clone()) == t {
+                out.push(r.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a completer/@tab handler result into candidate records:
+/// accepts `list[str]`, `list[record]` (`{ text, description?, kind? }`), a
+/// single string, or a single record; filters to candidates whose text starts
+/// with `prefix`, then deduplicates and sorts.
+priv fn completion_normalize_result(v: Value, prefix: str) -> Vec<Value> {
+    let records: Vec<Value> = []
+    let push_item = records
+    match v {
+        .List(xs) => {
+            for x in xs {
+                match x {
+                    .Str(s) => push_item.push(completion_make_candidate(s.clone(), "", "")),
+                    .Record(m) => {
+                        let text = match m.lookup("text") {
+                            .Some(tv) => Value.to_text(tv),
+                            .None => match m.lookup("name") {
+                                .Some(nv) => Value.to_text(nv),
+                                .None => match m.lookup("value") {
+                                    .Some(vv) => Value.to_text(vv),
+                                    .None => "",
+                                },
+                            },
+                        }
+                        if text.is_empty() {
+                            continue
+                        }
+                        let desc = match m.lookup("description") {
+                            .Some(dv) => Value.to_text(dv),
+                            .None => match m.lookup("desc") {
+                                .Some(dv2) => Value.to_text(dv2),
+                                .None => "",
+                            },
+                        }
+                        let kind = match m.lookup("kind") {
+                            .Some(kv) => Value.to_text(kv),
+                            .None => "",
+                        }
+                        push_item.push(completion_make_candidate(text, desc, kind))
+                    },
+                    other => push_item.push(completion_make_candidate(Value.to_text(other.clone()), "", "")),
+                }
+            }
+        },
+        .Str(s) => push_item.push(completion_make_candidate(s.clone(), "", "")),
+        .Record(_) => {
+            let one: Vec<Value> = completion_normalize_result(Value.List([v.clone()]), "")
+            for r in one {
+                push_item.push(r.clone())
+            }
+        },
+        _ => (),
+    }
+    let filtered: Vec<Value> = []
+    for r in push_item.clone() {
+        if completion_candidate_text(r.clone()).starts_with(prefix) {
+            filtered.push(r.clone())
+        }
+    }
+    completion_sort_dedup(filtered)
+}
+
+/// Splits `s` into whitespace-separated words (spaces, tabs, newlines).
+priv fn completion_split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if start is .Some(st) {
+                out.push(s[st..i].clone())
+                start = .None
+            }
+        } else if start.is_none() {
+            start = .Some(i)
+        }
+        i += 1u64
+    }
+    if start is .Some(st) {
+        out.push(s[st..n].clone())
+    }
+    out
+}
+
+/// Returns the byte index of the first occurrence of `needle` in `s`, if any.
+priv fn completion_find_byte(s: str, needle: u8) -> Option<u64> {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Builds the context record passed to completer and `@tab` handlers:
+/// `{ line, words, command, prefix, arg_index, param, cursor }`.
+priv fn completion_build_ctx(line: str, words: Vec<str>, command: str, prefix: str, arg_index: u64, param: str, cursor: u64) -> Value {
+    let word_vals: Vec<Value> = []
+    for w in words {
+        word_vals.push(Value.Str(w.clone()))
+    }
+    let m: Map<str, Value> = Map.new()
+    m.insert("line", Value.Str(line.clone()))
+    m.insert("words", Value.List(word_vals))
+    m.insert("command", Value.Str(command.clone()))
+    m.insert("prefix", Value.Str(prefix.clone()))
+    m.insert("arg_index", Value.Long(arg_index.to_i64()))
+    m.insert("param", Value.Str(param.clone()))
+    m.insert("cursor", Value.Long(cursor.to_i64()))
+    Value.Record(m)
+}
+
+/// Invokes a completer handler value (closure, function reference, or script
+/// string) with the context record, returning its raw result. Errors are
+/// caught and yield `Value.Void`; captured stdout/stderr and any leaked
+/// scopes from a failing handler are discarded/restored.
+priv fn Evaluator.completion_invoke_handler(mut ev: Evaluator, handler: Value, ctx: Value) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let depth = ev.scopes.len()
+    let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
+    let saved_err = std.mem.replace(mut ev.stderr_buf, std.bytes.Bytes.new())
+    let res_opt: Option<Value> = try {
+        let v = match handler.clone() {
+            .ClosureVal { params, body } => {
+                let call_vals: Vec<Value> = []
+                if !params.is_empty() {
+                    call_vals.push(ctx.clone())
+                }
+                ev.invoke_closure(params.clone(), body.clone(), call_vals)?
+            },
+            .FnRef(fname) => {
+                if ev.funcs.lookup(fname.clone()) is .Some(fdef) {
+                    let call_vals: Vec<Value> = []
+                    if !fdef.params.is_empty() {
+                        call_vals.push(ctx.clone())
+                    }
+                    ev.invoke_user_fn(fdef, call_vals.clone(), Map.new(), call_vals, .None)?
+                } else {
+                    fail VshError.RuntimeError { code: 1i64, message: "completion handler references unknown function '${fname}'", trace: [] }
+                }
+            },
+            .Str(script_src) => {
+                ev.push_scope()
+                ev.define_slot("ctx", Slot { kind: .Let, type_hint: .None, value: ctx.clone(), assigned: true })
+                let stmts = parse_program(script_src.clone())?
+                let fl = ev.exec_block_stmts(stmts, false)?
+                ev.pop_scope()
+                match fl {
+                    .Normal(rv) => rv,
+                    .Returning(rv) => rv,
+                    _ => Value.Void,
+                }
+            },
+            other => other,
+        }
+        Option.Some(v)
+    } catch {
+        _ => Option.None,
+    }
+    let _ = std.mem.replace(mut ev.stdout_buf, move saved_out)
+    let _ = std.mem.replace(mut ev.stderr_buf, move saved_err)
+    while ev.scopes.len() > depth {
+        ev.pop_scope()
+    }
+    match res_opt {
+        .Some(v) => v,
+        .None => Value.Void,
+    }
+}
+
+/// Returns the `@tab(...)` expression carried by a parameter, if any.
+priv fn completion_param_tab_expr(p: FnParam) -> Option<Expr> {
+    for a in p.attrs.clone() {
+        match a {
+            .Tab(e) => return .Some(e.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Returns the `@help`/`@desc` text for a parameter (first one wins), or "".
+priv fn completion_param_desc_text(p: FnParam) -> str {
+    for a in p.attrs.clone() {
+        match a {
+            .Help(s) => return s.clone(),
+            .Desc(s) => return s.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+/// Returns the `@alias("...")` short names declared for a parameter.
+priv fn completion_param_aliases(p: FnParam) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in p.attrs.clone() {
+        match a {
+            .Alias(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Returns the `@index(n)` declared for a parameter, or -1 when absent.
+priv fn completion_param_index_value(p: FnParam) -> i64 {
+    for a in p.attrs.clone() {
+        match a {
+            .Index(n) => return n.to_i64(),
+            _ => (),
+        }
+    }
+    -1i64
+}
+
+/// Returns `true` when a parameter is declared with a `bool` type hint.
+priv fn completion_param_is_bool(p: FnParam) -> bool {
+    match p.type_hint.clone() {
+        .Some(.Named(tn)) => tn == "bool",
+        _ => false,
+    }
+}
+
+/// Finds a parameter by its long name (the `--<name>` form).
+priv fn completion_find_param_long(params: Vec<FnParam>, name: str) -> Option<FnParam> {
+    for p in params.clone() {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Finds a parameter by one of its `@alias("...")` short names (`-<alias>`).
+priv fn completion_find_param_short(params: Vec<FnParam>, alias: str) -> Option<FnParam> {
+    for p in params.clone() {
+        for al in completion_param_aliases(p.clone()) {
+            if al == alias {
+                return .Some(p.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the parameter bound to the `pos_count`-th positional argument
+/// (0-based), respecting `@index(n)` first and declaration order otherwise
+/// (mirroring `invoke_user_fn`), with a trailing rest parameter as fallback.
+priv fn completion_positional_param(params: Vec<FnParam>, pos_count: u64) -> Option<FnParam> {
+    let want = pos_count.to_i64()
+    let indexed_before = 0i64
+    let rest_param: Option<FnParam> = .None
+    for p in params.clone() {
+        if p.is_rest {
+            rest_param = .Some(p.clone())
+            continue
+        }
+        let idx = completion_param_index_value(p.clone())
+        if idx >= 0i64 {
+            if idx == want {
+                return .Some(p.clone())
+            }
+            if idx < want {
+                indexed_before += 1i64
+            }
+        }
+    }
+    let remaining = (want - indexed_before).to_u64()
+    let seen = 0u64
+    for p in params.clone() {
+        if p.is_rest {
+            continue
+        }
+        if completion_param_index_value(p.clone()) >= 0i64 {
+            continue
+        }
+        if seen == remaining {
+            return .Some(p.clone())
+        }
+        seen += 1u64
+    }
+    match rest_param {
+        .Some(rp) => .Some(rp),
+        .None => .None,
+    }
+}
+
+/// Counts positional words among the completed words before the current one
+/// (`words[1..arg_index]`), skipping flag values of non-bool parameters.
+priv fn completion_count_positionals(words: Vec<str>, arg_index: u64, params: Vec<FnParam>) -> u64 {
+    let count = 0u64
+    let i = 1u64
+    let lim = if arg_index < words.len() { arg_index } else { words.len() }
+    while i < lim {
+        let w = words[i].clone()
+        if w.starts_with("--") {
+            if w.contains("=") {
+                i += 1u64
+                continue
+            }
+            let pname = w[2u64..w.len()].clone()
+            let consumes = match completion_find_param_long(params.clone(), pname) {
+                .Some(fp) => !completion_param_is_bool(fp),
+                .None => false,
+            }
+            if consumes {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if w.starts_with("-") && w.len() > 1u64 {
+            let aname = w[1u64..w.len()].clone()
+            let consumes = match completion_find_param_short(params.clone(), aname) {
+                .Some(fp) => !completion_param_is_bool(fp),
+                .None => false,
+            }
+            if consumes {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        count += 1u64
+        i += 1u64
+    }
+    count
+}
+
+/// Evaluates a parameter's `@tab(expr)` and invokes the result (closure or
+/// function reference) with `ctx`, normalizing whatever it produces; a plain
+/// list/string/record result is normalized directly.
+priv fn Evaluator.completion_eval_tab(mut ev: Evaluator, expr: Expr, ctx: Value, prefix: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let depth = ev.scopes.len()
+    let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
+    let saved_err = std.mem.replace(mut ev.stderr_buf, std.bytes.Bytes.new())
+    let res_opt: Option<Value> = try {
+        Option.Some(ev.eval_expr(expr.clone(), .None)?)
+    } catch {
+        _ => Option.None,
+    }
+    let _ = std.mem.replace(mut ev.stdout_buf, move saved_out)
+    let _ = std.mem.replace(mut ev.stderr_buf, move saved_err)
+    while ev.scopes.len() > depth {
+        ev.pop_scope()
+    }
+    let v = match res_opt {
+        .Some(x) => x,
+        .None => return [],
+    }
+    match v.clone() {
+        .ClosureVal { .. } => completion_normalize_result(ev.completion_invoke_handler(v.clone(), ctx.clone()), prefix),
+        .FnRef(_) => completion_normalize_result(ev.completion_invoke_handler(v.clone(), ctx.clone()), prefix),
+        .List(_) => completion_normalize_result(v.clone(), prefix),
+        .Str(_) => completion_normalize_result(v.clone(), prefix),
+        .Record(_) => completion_normalize_result(v.clone(), prefix),
+        _ => [],
+    }
+}
+
+/// Returns `true` when `path` is an existing directory.
+priv fn completion_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let _ = std.sys.Fs.list(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Completes file/directory paths matching `prefix` (directories end with
+/// `/`), listing the directory part of `prefix` relative to the evaluator cwd.
+priv fn Evaluator.completion_path_candidates(ev: Evaluator, prefix: str) -> Vec<Value> needs { std.sys.Fs } {
+    let last_slash: Option<u64> = .None
+    let i = 0u64
+    while i < prefix.len() {
+        if prefix.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    let dir_part = match last_slash {
+        .Some(idx) => prefix[0u64..(idx + 1u64)].clone(),
+        .None => "",
+    }
+    let base = match last_slash {
+        .Some(idx) => {
+            if idx + 1u64 >= prefix.len() { "" } else { prefix[(idx + 1u64)..prefix.len()].clone() }
+        },
+        .None => prefix.clone(),
+    }
+    let list_dir = if dir_part.starts_with("~/") {
+        let home = ev.env_vars.lookup("HOME") ?? (ev.env_vars.lookup("USERPROFILE") ?? "")
+        if home.is_empty() {
+            return []
+        }
+        let rest = dir_part[2u64..dir_part.len()].clone()
+        if rest.is_empty() { home.clone() } else { std.path.join(home.clone(), rest) }
+    } else if dir_part.starts_with("/") {
+        dir_part.clone()
+    } else if dir_part.is_empty() {
+        ev.cwd.clone()
+    } else {
+        resolve_path(ev.cwd.clone(), dir_part.clone())
+    }
+    let entries = std.sys.Fs.list(list_dir.clone()) catch { std.sys.IoError { .. } => [] }
+    let out: Vec<Value> = []
+    for e in entries {
+        if !e.name.starts_with(base) {
+            continue
+        }
+        let full = std.path.join(list_dir.clone(), e.name.clone())
+        let is_dir = completion_is_dir(full.clone())
+        let text = if is_dir { "${dir_part}${e.name}/" } else { "${dir_part}${e.name}" }
+        let kind = if is_dir { "directory" } else { "file" }
+        out.push(completion_make_candidate(text, "", kind))
+    }
+    completion_sort_dedup(out)
+}
+
+/// Completes executable files found on `$PATH` matching `prefix`.
+priv fn Evaluator.completion_executable_candidates(ev: Evaluator, prefix: str) -> Vec<Value> needs { std.sys.Fs } {
+    let path_env = ev.env_vars.lookup("PATH") ?? ""
+    if path_env.is_empty() {
+        return []
+    }
+    let out: Vec<Value> = []
+    let is_win = neotales.os.env.Platform.host() == .Windows
+    let path_dirs = if is_win { path_env.split(";") } else { path_env.split(":") }
+    for dir in path_dirs {
+        if dir.is_empty() {
+            continue
+        }
+        let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if !e.name.starts_with(prefix) {
+                continue
+            }
+            let full = std.path.join(dir.clone(), e.name.clone())
+            let exists = std.sys.Fs.exists(full.clone()) catch { std.sys.IoError { .. } => false }
+            if exists && !completion_is_dir(full.clone()) {
+                out.push(completion_make_candidate(e.name.clone(), "", "executable"))
+            }
+        }
+    }
+    completion_sort_dedup(out)
+}
+
+/// Completes `$variable` names: `$env.<KEY>` entries when the prefix starts
+/// with `$env.`, otherwise in-scope variables plus the reserved globals.
+priv fn Evaluator.completion_variable_candidates(ev: Evaluator, prefix: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    if prefix.starts_with("$$env.") {
+        for k in ev.env_vars.keys_view() {
+            let t = "$$env.${k}"
+            if t.starts_with(prefix) {
+                out.push(completion_make_candidate(t, "", "env"))
+            }
+        }
+        return completion_sort_dedup(out)
+    }
+    let reserved: Vec<str> = ["$$env", "$$host", "$$globals", "$$args", "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE"]
+    for r in reserved {
+        if r.starts_with(prefix) {
+            out.push(completion_make_candidate(r.clone(), "reserved global", "variable"))
+        }
+    }
+    for scope in ev.scopes.clone() {
+        for k in scope.keys_view() {
+            let b = std.bytes.Bytes.new()
+            b.push_str("$$")
+            b.push_str(k.clone())
+            let t = b.to_str() catch { std.Malformed { .. } => "" }
+            if !t.is_empty() && t.starts_with(prefix) {
+                out.push(completion_make_candidate(t, "", "variable"))
+            }
+        }
+    }
+    completion_sort_dedup(out)
+}
+
+/// Returns the first `@help` text of a function, or "".
+priv fn completion_fn_help_text(attrs: Vec<FnAttr>) -> str {
+    for a in attrs.clone() {
+        match a {
+            .Help(s) => return s.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+/// Completes command-position candidates matching `prefix`: user functions,
+/// aliases, global builtins, imported `std/*` builtins, and `$PATH` executables.
+priv fn Evaluator.completion_command_candidates(ev: Evaluator, prefix: str) -> Vec<Value> needs { std.sys.Fs } {
+    let out: Vec<Value> = []
+    for k in ev.funcs.keys_view() {
+        if k.starts_with(prefix) {
+            let desc = match ev.funcs.lookup(k.clone()) {
+                .Some(uf) => completion_fn_help_text(uf.attrs.clone()),
+                .None => "",
+            }
+            out.push(completion_make_candidate(k.clone(), desc, "function"))
+        }
+    }
+    for k in ev.aliases.keys_view() {
+        if k.starts_with(prefix) {
+            let desc = ev.aliases.lookup(k.clone()) ?? ""
+            out.push(completion_make_candidate(k.clone(), desc, "alias"))
+        }
+    }
+    for b in global_builtin_functions() {
+        if b.starts_with(prefix) {
+            out.push(completion_make_candidate(b.clone(), format_builtin_help(b.clone()) ?? "", "builtin"))
+        }
+    }
+    for m in all_std_modules() {
+        if ev.imported_std.contains(m.clone()) {
+            for f in std_module_functions(m.clone()) {
+                if f.starts_with(prefix) {
+                    out.push(completion_make_candidate(f.clone(), format_builtin_help(f.clone()) ?? "", "builtin"))
+                }
+            }
+        }
+    }
+    for c in ev.completion_executable_candidates(prefix.clone()) {
+        out.push(c.clone())
+    }
+    completion_sort_dedup(out)
+}
+
+/// Completes candidates for `line` up to `cursor` (a byte offset, clamped to
+/// the line length). Each candidate is a `Value.Record` with `text`,
+/// `description`, and `kind` fields, filtered to the current word prefix,
+/// deduplicated, and sorted by text. Handler/`@tab` errors yield no
+/// candidates from that handler rather than failing completion.
+pub fn Evaluator.complete_input(mut ev: Evaluator, line: str, cursor: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cur = if cursor > line.len() { line.len() } else { cursor }
+    let before = line[0u64..cur].clone()
+    let words = completion_split_words(before.clone())
+    let trailing_ws = !before.is_empty() && (before.byte(before.len() - 1u64) == 32u8 || before.byte(before.len() - 1u64) == 9u8)
+    let prefix = if trailing_ws || words.is_empty() {
+        ""
+    } else {
+        words[words.len() - 1u64].clone()
+    }
+    let arg_index = if trailing_ws {
+        words.len()
+    } else if words.is_empty() {
+        0u64
+    } else {
+        words.len() - 1u64
+    }
+    let command = if words.is_empty() { "" } else { words[0u64].clone() }
+
+    // `$variable` / `$env.KEY` completion takes precedence everywhere.
+    if prefix.starts_with("$$") {
+        return ev.completion_variable_candidates(prefix.clone())
+    }
+
+    // Command position.
+    if arg_index == 0u64 {
+        if prefix.starts_with("./") || prefix.starts_with("../") || prefix.starts_with("/") || prefix.starts_with("~/") {
+            return ev.completion_path_candidates(prefix.clone())
+        }
+        return ev.completion_command_candidates(prefix.clone())
+    }
+
+    // Argument position. Resolve alias targets for completer/function lookup.
+    let eff_command = match ev.aliases.lookup(command.clone()) {
+        .Some(target) => {
+            let parts = completion_split_words(target.clone())
+            if parts.is_empty() { command.clone() } else { parts[0u64].clone() }
+        },
+        .None => command.clone(),
+    }
+    let fdef_opt: Option<FnDef> = ev.funcs.lookup(eff_command.clone())
+    let params: Vec<FnParam> = match fdef_opt.clone() {
+        .Some(fd) => fd.params.clone(),
+        .None => [],
+    }
+
+    // `--name=value` form: the completion prefix is the value part.
+    let effective_prefix = prefix.clone()
+    let eq_param: Option<FnParam> = .None
+    if prefix.starts_with("-") {
+        if completion_find_byte(prefix.clone(), 61u8) is .Some(eq_pos) {
+            effective_prefix = if eq_pos + 1u64 >= prefix.len() { "" } else { prefix[(eq_pos + 1u64)..prefix.len()].clone() }
+            let flag_part = prefix[0u64..eq_pos].clone()
+            if flag_part.starts_with("--") {
+                eq_param = completion_find_param_long(params.clone(), flag_part[2u64..flag_part.len()].clone())
+            } else if flag_part.starts_with("-") && flag_part.len() > 1u64 {
+                eq_param = completion_find_param_short(params.clone(), flag_part[1u64..flag_part.len()].clone())
+            }
+        }
+    }
+
+    // Previous word `--<name>` / `-<alias>` expecting a flag value.
+    let prev_param: Option<FnParam> = .None
+    if arg_index >= 1u64 && arg_index - 1u64 < words.len() {
+        let prev_word = words[arg_index - 1u64].clone()
+        if prev_word.starts_with("--") && prev_word.len() > 2u64 && !prev_word.contains("=") {
+            prev_param = completion_find_param_long(params.clone(), prev_word[2u64..prev_word.len()].clone())
+        } else if prev_word.starts_with("-") && prev_word.len() > 1u64 && !prev_word.starts_with("--") {
+            prev_param = completion_find_param_short(params.clone(), prev_word[1u64..prev_word.len()].clone())
+        }
+    }
+
+    let ctx_param = match eq_param.clone() {
+        .Some(ep) => ep.name.clone(),
+        .None => match prev_param.clone() {
+            .Some(pp) => pp.name.clone(),
+            .None => "",
+        },
+    }
+
+    // 1. Registered completer for this command.
+    let handler_opt: Option<Value> = match ev.completers.lookup(command.clone()) {
+        .Some(h) => .Some(h),
+        .None => ev.completers.lookup(eff_command.clone()),
+    }
+    if handler_opt is .Some(handler) {
+        let ctx = completion_build_ctx(line.clone(), words.clone(), command.clone(), effective_prefix.clone(), arg_index, ctx_param.clone(), cur)
+        let cands = completion_normalize_result(ev.completion_invoke_handler(handler.clone(), ctx), effective_prefix.clone())
+        if !cands.is_empty() {
+            return cands
+        }
+    }
+
+    // 2. User-function parameter completion.
+    if fdef_opt.is_some() {
+        if eq_param.is_some() {
+            if eq_param is .Some(ep) {
+                if completion_param_tab_expr(ep.clone()) is .Some(tab_expr) {
+                    let ctx = completion_build_ctx(line.clone(), words.clone(), command.clone(), effective_prefix.clone(), arg_index, ep.name.clone(), cur)
+                    let cands = ev.completion_eval_tab(tab_expr.clone(), ctx, effective_prefix.clone())
+                    if !cands.is_empty() {
+                        return cands
+                    }
+                }
+            }
+            return ev.completion_path_candidates(effective_prefix.clone())
+        }
+        if prev_param.is_some() {
+            if prev_param is .Some(pp) {
+                if completion_param_tab_expr(pp.clone()) is .Some(tab_expr) {
+                    let ctx = completion_build_ctx(line.clone(), words.clone(), command.clone(), effective_prefix.clone(), arg_index, pp.name.clone(), cur)
+                    let cands = ev.completion_eval_tab(tab_expr.clone(), ctx, effective_prefix.clone())
+                    if !cands.is_empty() {
+                        return cands
+                    }
+                }
+            }
+            return ev.completion_path_candidates(effective_prefix.clone())
+        }
+        if prefix.starts_with("-") {
+            let flag_cands: Vec<Value> = []
+            for p in params.clone() {
+                let long_t = "--${p.name}"
+                if long_t.starts_with(prefix) {
+                    flag_cands.push(completion_make_candidate(long_t, completion_param_desc_text(p.clone()), "parameter"))
+                }
+                for al in completion_param_aliases(p.clone()) {
+                    let short_t = "-${al}"
+                    if short_t.starts_with(prefix) {
+                        flag_cands.push(completion_make_candidate(short_t, completion_param_desc_text(p.clone()), "parameter"))
+                    }
+                }
+            }
+            let sorted_flags = completion_sort_dedup(flag_cands)
+            if !sorted_flags.is_empty() {
+                return sorted_flags
+            }
+            return ev.completion_path_candidates(effective_prefix.clone())
+        }
+        let pos_count = completion_count_positionals(words.clone(), arg_index, params.clone())
+        if completion_positional_param(params.clone(), pos_count) is .Some(pp2) {
+            if completion_param_tab_expr(pp2.clone()) is .Some(tab_expr2) {
+                let ctx = completion_build_ctx(line.clone(), words.clone(), command.clone(), effective_prefix.clone(), arg_index, pp2.name.clone(), cur)
+                let cands = ev.completion_eval_tab(tab_expr2.clone(), ctx, effective_prefix.clone())
+                if !cands.is_empty() {
+                    return cands
+                }
+            }
+        }
+    }
+
+    // 3. Fall back to file/directory path completion.
+    ev.completion_path_candidates(effective_prefix.clone())
+}

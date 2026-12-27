@@ -157,8 +157,10 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
     c.define_var("SCRIPT_DIR", VarInfo { kind: .Let, assigned: true, type_hint: .Some(.Named("string")) })
             for p in params {
                 for a in p.attrs {
-                    if a == .In {
-                        in_count += 1u64
+                    match a {
+                        .In => { in_count += 1u64 },
+                        .Tab(te) => c.check_expr(te.clone(), line, col)?,
+                        _ => (),
                     }
                 }
                 if p.default_expr is .Some(de) {
