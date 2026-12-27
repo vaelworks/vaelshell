@@ -517,7 +517,25 @@ import std/json@^0.1.0                    // validates current vsh engine SemVer
 
 Each startup file runs in the current evaluator with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at it (restored afterwards); errors are reported on stderr and never crash the shell. System-level and user-level files both run when present (system first, then user).
 
-**Scripts stay clean by default:** `vsh <file.vsh>` and `vsh -c ...` load neither profile nor rc unless `--login` or `--rc <file>` is passed explicitly.
+**Scripts stay clean by default (profile/global rc):** `vsh <file.vsh>` and `vsh -c ...` load neither profile nor the global interactive rc unless `--login` or `--rc <file>` is passed explicitly — but directory-scoped `.vshrc` files **do** load for scripts and `-c` by default (see below) unless `--no-rc`, `--no-profile`, or `--clean` is used.
+
+### Directory-scoped `.vshrc` files (direnv-style)
+
+On startup and on every directory change (`cd`, `pushd`, `popd`), `vsh` synchronizes a stack of directory-scoped `.vshrc` layers with the current directory:
+
+- **Discovery:** all ancestor directories of the cwd, from the filesystem root down to the cwd itself, are checked outermost-first; every directory containing a regular `.vshrc` file contributes one layer. The home directory itself is skipped, so `~/.vshrc` remains the user-global interactive rc rather than a project overlay.
+- **Loading:** newly applicable layers are sourced outermost → innermost, on top of any login profile / interactive rc, with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at the `.vshrc` while it runs (errors are reported on stderr without aborting). This applies to the interactive REPL, `vsh <file.vsh>` / `vsh run <file.vsh>`, and `vsh -c ...` alike — a child directory inherits its ancestors' layers, and the innermost layer wins on conflicts.
+- **Unloading:** when a directory (or branch) is left, its layers unload innermost-first (LIFO). Everything the `.vshrc` changed — exported environment variables, variables, functions, and aliases — is rolled back to its pre-load state: keys it added are removed, and keys it shadowed get their previous values back. Moving into a child or sibling subdirectory keeps the common ancestor layers loaded and only loads/unloads the differing tail of the chain.
+- **Opt-out:** directory `.vshrc` loading/unloading is skipped entirely while `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, or `--clean` (both) is active.
+
+```sh
+mkdir -p ~/work/app/sub
+printf 'export APP_ENV := "dev"\nlet app_var := "app"\n' > ~/work/app/.vshrc
+cd ~/work/app/sub   # APP_ENV=dev, $app_var == "app" (ancestor .vshrc loaded)
+cd /tmp             # both unloaded and rolled back
+vsh -c 'println "$APP_ENV"'          # run inside ~/work/app: prints dev
+vsh --clean -c 'println "$APP_ENV"'  # prints undefined
+```
 
 ### CLI flags
 
@@ -525,8 +543,8 @@ Each startup file runs in the current evaluator with `$SCRIPT_FILE`/`$SCRIPT_DIR
 | --- | --- |
 | `-l`, `--login` | Login shell: source profile files (and logout on exit) |
 | `--rc <file>` (also `--rc=<file>`) | Source `<file>` as the rc instead of the vshrc lookup |
-| `--no-rc`, `--norc` | Do not source any rc file |
-| `--no-profile`, `--noprofile` | Do not source profile/logout files |
+| `--no-rc`, `--norc` | Do not source any rc file (also skips directory-scoped `.vshrc` files) |
+| `--no-profile`, `--noprofile` | Do not source profile/logout files (also skips directory-scoped `.vshrc` files) |
 | `--clean` | Shorthand for `--no-rc --no-profile` |
 
 Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty). The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`.

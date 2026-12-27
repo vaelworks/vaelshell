@@ -88,6 +88,7 @@ pub struct Evaluator {
     priv host_prompt: str,
     priv host_name: str,
     priv dir_stack: Vec<str>,
+    priv active_dir_rcs: Vec<DirRcLayer>,
     priv cwd: str,
     last_code: i64,
     priv root_val: Value,
@@ -233,6 +234,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         host_prompt: "vsh> ",
         host_name: hname.clone(),
         dir_stack: [],
+        active_dir_rcs: [],
         cwd: initial_cwd,
         last_code: 0i64,
         root_val: Value.Undefined,
@@ -3781,6 +3783,11 @@ priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, 
     ev.cwd = target.clone()
     ev.env_vars.insert("PWD", target.clone())
     ev.env_vars.insert("CWD", target.clone())
+
+    // Synchronize directory-scoped .vshrc layers with the new cwd (covers
+    // cd, pushd, and popd, which all funnel through this function), so
+    // post-cd hooks observe the synced environment.
+    ev.sync_dir_rcs()
 
     // 2. Run post-cd hooks in registration order
     let post_snap = ev.cd_hooks.clone()

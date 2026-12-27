@@ -24,6 +24,56 @@ priv fn startup_home_dir(env_vars: Map<str, str>) -> str {
     "."
 }
 
+/// One loaded directory-scoped `.vshrc` layer: the directory it belongs to,
+/// the file that was sourced, and the pre-load values needed to roll its
+/// changes back (env vars, root-scope variables, functions, and aliases).
+/// A saved entry of `None` means the key did not exist before this layer
+/// loaded, so unloading removes it; `Some(old)` restores the shadowed value.
+pub struct DirRcLayer {
+    pub dir: str,
+    pub file: str,
+    pub saved_env: Map<str, Option<str>>,
+    pub saved_vars: Map<str, Option<Slot>>,
+    pub saved_funcs: Map<str, Option<FnDef>>,
+    pub saved_aliases: Map<str, Option<str>>,
+}
+
+/// Returns every ancestor directory of `cwd` (filesystem root down to `cwd`,
+/// outermost first) that contains a regular `.vshrc` file.
+///
+/// `cwd` and `home_dir` are normalized before walking; `home_dir` itself is
+/// skipped so `~/.vshrc` stays the user-global interactive rc rather than a
+/// directory-scoped overlay.
+pub fn find_dir_vshrc_chain(cwd: str, home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let norm_cwd = std.path.normalize(cwd.clone())
+    let norm_home = std.path.normalize(home_dir.clone())
+    let rev: Vec<str> = []
+    let cur = norm_cwd.clone()
+    while true {
+        if cur != norm_home {
+            let candidate = std.path.join(cur.clone(), ".vshrc")
+            if check_is_file(cur.clone(), candidate) {
+                rev.push(cur.clone())
+            }
+        }
+        if cur.is_empty() || cur == "/" || cur == "." {
+            break
+        }
+        let parent = std.path.parent(cur.clone()) catch { NotFound { .. } => "" }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent.clone()
+    }
+    let out: Vec<str> = []
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push(rev[idx].clone())
+    }
+    out
+}
+
 /// Resolves the VaelShell configuration directory.
 ///
 /// Priority: `$VSH_CONFIG_DIR` (if non-empty), then `$XDG_CONFIG_HOME/vsh`
@@ -223,6 +273,482 @@ priv fn Evaluator.source_startup_file(mut ev: Evaluator, path: str) needs { std.
     ev.restore_script_location(prev_file, prev_dir)
 }
 
+/// Structural fingerprint of an optional type hint, for `FnDef` diffing.
+priv fn dir_rc_type_fp(t: Option<TypeHint>) -> str {
+    match t {
+        .Some(th) => TypeHint.display(th),
+        .None => "",
+    }
+}
+
+/// Structural fingerprint of an optional expression, for `FnDef` diffing.
+priv fn dir_rc_opt_expr_fp(e: Option<Expr>) -> str {
+    match e {
+        .Some(x) => dir_rc_expr_fp(x),
+        .None => "",
+    }
+}
+
+/// Structural fingerprint of an optional boxed expression, for `FnDef` diffing.
+priv fn dir_rc_opt_box_expr_fp(e: Option<Box<Expr>>) -> str {
+    match e {
+        .Some(b) => dir_rc_expr_fp(b.get()),
+        .None => "",
+    }
+}
+
+/// Structural fingerprint of a list of expressions, for `FnDef` diffing.
+priv fn dir_rc_exprs_fp(xs: Vec<Expr>) -> str {
+    let parts: Vec<str> = []
+    for x in xs {
+        parts.push(dir_rc_expr_fp(x))
+    }
+    std.text.join(parts, ",")
+}
+
+/// Structural fingerprint of a statement list, for `FnDef` diffing.
+priv fn dir_rc_stmts_fp(xs: Vec<Stmt>) -> str {
+    let parts: Vec<str> = []
+    for x in xs {
+        parts.push(dir_rc_stmt_fp(x))
+    }
+    std.text.join(parts, ";")
+}
+
+/// Structural fingerprint of a call argument, for `FnDef` diffing.
+priv fn dir_rc_call_arg_fp(a: CallArg) -> str {
+    match a {
+        .Positional(e) => dir_rc_expr_fp(e),
+        .Named { name, value } => "${name}=${dir_rc_expr_fp(value)}",
+    }
+}
+
+/// Structural fingerprint of a command argument, for `FnDef` diffing.
+priv fn dir_rc_cmd_arg_fp(a: CmdArg) -> str {
+    match a {
+        .Positional(e) => dir_rc_expr_fp(e),
+        .LongOpt { name, value } => "--${name}=${dir_rc_opt_expr_fp(value)}",
+        .ShortFlag { flag } => "-${flag}",
+    }
+}
+
+/// Structural fingerprint of a redirection kind, for `FnDef` diffing.
+priv fn dir_rc_redir_kind_fp(k: RedirKind) -> str {
+    match k {
+        .StdoutTrunc => "out>",
+        .StdoutAppend => "out>>",
+        .StdinFile => "in<",
+        .StderrTrunc => "err>",
+        .StderrAppend => "err>>",
+        .BothTrunc => "both>",
+        .BothAppend => "both>>",
+        .StderrToStdout => "2>&1",
+        .StdoutToStderr => ">&2",
+        .HereString => "<<<",
+    }
+}
+
+/// Structural fingerprint of an assignment target, for `FnDef` diffing.
+priv fn dir_rc_target_fp(t: AssignTarget) -> str {
+    match t {
+        .Ident(n) => n.clone(),
+        .EnvField(k) => "env.${k}",
+        .HostField(k) => "host.${k}",
+        .GlobalField(k) => "globals.${k}",
+        .Index { name, index } => "${name}[${dir_rc_expr_fp(index)}]",
+    }
+}
+
+/// Structural fingerprint of a declaration kind, for `FnDef` diffing.
+priv fn dir_rc_decl_kind_fp(k: DeclKind) -> str {
+    match k {
+        .Var => "var",
+        .Let => "let",
+        .Const => "const",
+    }
+}
+
+/// Structural fingerprint of an assignment operator, for `FnDef` diffing.
+priv fn dir_rc_assign_op_fp(op: AssignOp) -> str {
+    match op {
+        .Set => "=",
+        .AddAssign => "+=",
+        .SubAssign => "-=",
+    }
+}
+
+/// Structural fingerprint of a function attribute, for `FnDef` diffing.
+priv fn dir_rc_fn_attr_fp(a: FnAttr) -> str {
+    match a {
+        .Help(s) => "@help(${s})",
+        .Example(s) => "@example(${s})",
+    }
+}
+
+/// Structural fingerprint of a parameter attribute, for `FnDef` diffing.
+priv fn dir_rc_param_attr_fp(a: ParamAttr) -> str {
+    match a {
+        .Alias(s) => "@alias(${s})",
+        .Index(n) => "@index(${Value.to_text(Value.Long(n.to_i64()))})",
+        .In => "@in",
+        .Desc(s) => "@desc(${s})",
+        .Help(s) => "@help(${s})",
+        .Example(s) => "@example(${s})",
+    }
+}
+
+/// Structural fingerprint of a parameter list, for `FnDef` diffing.
+priv fn dir_rc_params_fp(params: Vec<FnParam>) -> str {
+    let parts: Vec<str> = []
+    for p in params {
+        let attrs: Vec<str> = []
+        for a in p.attrs {
+            attrs.push(dir_rc_param_attr_fp(a))
+        }
+        parts.push("${p.name}:${dir_rc_type_fp(p.type_hint.clone())}:${Value.to_text(Value.Bool(p.is_rest))}:${std.text.join(attrs, " ")}=${dir_rc_opt_expr_fp(p.default_expr.clone())}")
+    }
+    std.text.join(parts, ",")
+}
+
+/// Structural fingerprint of an `FnDef` (name, signature, and body), used to
+/// decide whether a directory `.vshrc` added or changed a function.
+priv fn dir_rc_fn_fp(def: FnDef) -> str {
+    let attrs: Vec<str> = []
+    for a in def.attrs {
+        attrs.push(dir_rc_fn_attr_fp(a.clone()))
+    }
+    "${def.name}|${def.module_id}|${dir_rc_type_fp(def.return_type.clone())}|${std.text.join(attrs.clone(), " ")}|${dir_rc_params_fp(def.params.clone())}|${dir_rc_stmts_fp(def.body.clone())}"
+}
+
+/// Structural fingerprint of an expression, for `FnDef` diffing. Source
+/// positions are ignored; literals, names, operators, and nesting are kept.
+priv fn dir_rc_expr_fp(e: Expr) -> str {
+    match e {
+        .StrLit(s) => "str:${s}",
+        .InterpStr(s) => "interp:${s}",
+        .LongLit(n) => "long:${Value.to_text(Value.Long(n))}",
+        .DoubleLit(f) => "double:${Value.to_text(Value.Double(f))}",
+        .BoolLit(b) => "bool:${Value.to_text(Value.Bool(b))}",
+        .DurationLit(n) => "dur:${Value.to_text(Value.Long(n))}",
+        .NullLit => "null",
+        .UndefinedLit => "undef",
+        .Ident(n) => "id:${n}",
+        .DollarIdent(n) => "$$id:${n}",
+        .EnvField(k) => "env:${k}",
+        .RootPath(segs) => "root:${std.text.join(segs.clone(), ".")}",
+        .FieldAccess { target, field } => "(${dir_rc_expr_fp(target.get())}.${field})",
+        .IndexAccess { target, index } => "(${dir_rc_expr_fp(target.get())}[${dir_rc_expr_fp(index.get())}])",
+        .SliceAccess { target, start, end } => "(${dir_rc_expr_fp(target.get())}[${dir_rc_opt_box_expr_fp(start)}:${dir_rc_opt_box_expr_fp(end)}])",
+        .RangeExpr { start, end, inclusive } => "(${dir_rc_expr_fp(start.get())}..${if inclusive { "=" } else { "" }}${dir_rc_expr_fp(end.get())})",
+        .ListLit(items) => "[${dir_rc_exprs_fp(items)}]",
+        .RecordLit(entries) => {
+            let parts: Vec<str> = []
+            for ent in entries {
+                match ent {
+                    .Field { key, value } => parts.push("${key}=${dir_rc_expr_fp(value)}"),
+                    .Spread(se) => parts.push("...${dir_rc_expr_fp(se)}"),
+                }
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        .Unary { op, operand } => "(${op}${dir_rc_expr_fp(operand.get())})",
+        .Binary { op, left, right } => "(${dir_rc_expr_fp(left.get())} ${op} ${dir_rc_expr_fp(right.get())})",
+        .Call { name, args, builtin_only } => {
+            let parts: Vec<str> = []
+            for a in args {
+                parts.push(dir_rc_call_arg_fp(a))
+            }
+            "call:${name}[${std.text.join(parts, ",")}](builtin=${Value.to_text(Value.Bool(builtin_only))})"
+        },
+        .MethodCall { target, method, args } => {
+            let parts: Vec<str> = []
+            for a in args {
+                parts.push(dir_rc_call_arg_fp(a))
+            }
+            "(${dir_rc_expr_fp(target.get())}.${method}(${std.text.join(parts, ",")}))"
+        },
+        .Command { env_overrides, name, args, redirects, builtin_only } => {
+            let arg_parts: Vec<str> = []
+            for a in args {
+                arg_parts.push(dir_rc_cmd_arg_fp(a))
+            }
+            let redir_parts: Vec<str> = []
+            for r in redirects {
+                redir_parts.push("${dir_rc_redir_kind_fp(r.kind.clone())}${dir_rc_opt_expr_fp(r.target.clone())}")
+            }
+            let env_parts: Vec<str> = []
+            for pair in env_overrides {
+                env_parts.push("${pair.0}=${pair.1}")
+            }
+            "cmd:${std.text.join(env_parts.clone(), " ")}:${name}(${std.text.join(arg_parts.clone(), " ")})[${std.text.join(redir_parts.clone(), " ")}](builtin=${Value.to_text(Value.Bool(builtin_only))})"
+        },
+        .Pipeline(stages) => "pipe(${dir_rc_exprs_fp(stages)})",
+        .Chain { op, left, right } => "(${dir_rc_expr_fp(left.get())} ${op} ${dir_rc_expr_fp(right.get())})",
+        .TryResult(body) => "try{${dir_rc_stmts_fp(body)}}",
+        .BlockExpr(body) => "{${dir_rc_stmts_fp(body)}}",
+        .ClosureExpr { params, body } => "closure(${std.text.join(params.clone(), ",")}){${dir_rc_stmts_fp(body)}}",
+        .Ternary { cond, then_expr, else_expr } => "(${dir_rc_expr_fp(cond.get())} ? ${dir_rc_expr_fp(then_expr.get())} : ${dir_rc_expr_fp(else_expr.get())})",
+        .MatchExpr { subject, arms } => {
+            let parts: Vec<str> = []
+            for arm in arms {
+                parts.push("${dir_rc_exprs_fp(arm.patterns.clone())}=>${dir_rc_expr_fp(arm.body.clone())}")
+            }
+            "match(${dir_rc_expr_fp(subject.get())}){${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+/// Structural fingerprint of a statement, for `FnDef` diffing. Source
+/// positions are ignored; names, literals, and nested bodies are kept.
+priv fn dir_rc_stmt_fp(stmt: Stmt) -> str {
+    match stmt {
+        .VarDecl { kind, name, type_hint, init, .. } => "${dir_rc_decl_kind_fp(kind)} ${name}:${dir_rc_type_fp(type_hint)}=${dir_rc_opt_expr_fp(init)};",
+        .DestructureDecl { kind, fields, init, .. } => "${dir_rc_decl_kind_fp(kind)} {${std.text.join(fields.clone(), ",")}}=${dir_rc_expr_fp(init)};",
+        .Assign { target, op, value, .. } => "${dir_rc_target_fp(target)} ${dir_rc_assign_op_fp(op)} ${dir_rc_expr_fp(value)};",
+        .ExportStmt { name, value, .. } => "export ${name}=${dir_rc_expr_fp(value)};",
+        .ExportDecl { decl, .. } => "export(${dir_rc_stmt_fp(decl.get())});",
+        .UnsetStmt { name, .. } => "unset ${name};",
+        .Typedef { name, fields, .. } => {
+            let parts: Vec<str> = []
+            for pair in fields {
+                parts.push("${pair.0}:${TypeHint.display(pair.1.clone())}")
+            }
+            "typedef ${name}{${std.text.join(parts, ",")}};"
+        },
+        .FnDecl { name, attrs, type_params, params, return_type, body, .. } => {
+            let attr_parts: Vec<str> = []
+            for a in attrs {
+                attr_parts.push(dir_rc_fn_attr_fp(a))
+            }
+            "fn ${name}<${std.text.join(type_params.clone(), ",")}>(${dir_rc_params_fp(params)}) -> ${dir_rc_type_fp(return_type)} [${std.text.join(attr_parts.clone(), " ")}] {${dir_rc_stmts_fp(body)}}"
+        },
+        .IfStmt { cond, then_body, else_ifs, else_body, .. } => {
+            let parts: Vec<str> = []
+            for pair in else_ifs {
+                parts.push("elif(${dir_rc_expr_fp(pair.0.clone())}){${dir_rc_stmts_fp(pair.1.clone())}}")
+            }
+            let else_fp = match else_body {
+                .Some(eb) => "else{${dir_rc_stmts_fp(eb)}}",
+                .None => "",
+            }
+            "if(${dir_rc_expr_fp(cond)}){${dir_rc_stmts_fp(then_body)}}${std.text.join(parts.clone(), "")}${else_fp}"
+        },
+        .SwitchStmt { subject, arms, default_body, .. } => {
+            let parts: Vec<str> = []
+            for arm in arms {
+                parts.push("case(${dir_rc_exprs_fp(arm.labels.clone())}){${dir_rc_stmts_fp(arm.body.clone())}}")
+            }
+            let default_fp = match default_body {
+                .Some(db) => "default{${dir_rc_stmts_fp(db)}}",
+                .None => "",
+            }
+            "switch(${dir_rc_expr_fp(subject)}){${std.text.join(parts.clone(), "")}${default_fp}}"
+        },
+        .ForStmt { index_var, item_var, iter, body, .. } => {
+            let idx_name = match index_var.clone() {
+                .Some(n) => n.clone(),
+                .None => "",
+            }
+            "for(${idx_name},${item_var} in ${dir_rc_expr_fp(iter)}){${dir_rc_stmts_fp(body)}}"
+        },
+        .WhileStmt { cond, body, .. } => "while(${dir_rc_expr_fp(cond)}){${dir_rc_stmts_fp(body)}}",
+        .TryCatchStmt { try_body, catch_var, catch_body, .. } => {
+            let var_name = match catch_var.clone() {
+                .Some(n) => n.clone(),
+                .None => "",
+            }
+            "try{${dir_rc_stmts_fp(try_body)}}catch(${var_name}){${dir_rc_stmts_fp(catch_body)}}"
+        },
+        .ReturnStmt { value, .. } => "return ${dir_rc_opt_expr_fp(value)};",
+        .BreakStmt { .. } => "break;",
+        .ContinueStmt { .. } => "continue;",
+        .FallthroughStmt { .. } => "fallthrough;",
+        .BlockStmt { body, .. } => "{${dir_rc_stmts_fp(body)}}",
+        .ImportStmt { path, version, names, .. } => "import ${path}@${version}(${std.text.join(names.clone(), ",")});",
+        .ModuleManifest { manifest, .. } => "module(${dir_rc_expr_fp(manifest)});",
+        .SourceStmt { path, .. } => "source(${dir_rc_expr_fp(path)});",
+        .ExprStmt { expr, .. } => "${dir_rc_expr_fp(expr)};",
+    }
+}
+
+/// Whether two root-scope slots are structurally equal (for diffing).
+priv fn dir_rc_slot_equal(a: Slot, b: Slot) -> bool {
+    a.kind == b.kind && a.type_hint == b.type_hint && Value.equals(a.value.clone(), b.value.clone()) && a.assigned == b.assigned
+}
+
+/// Synchronizes the loaded directory-scoped `.vshrc` layers with `cwd`.
+///
+/// Computes the desired ancestor chain (see [`find_dir_vshrc_chain`]), then:
+/// unloads no-longer-applicable layers innermost-first (LIFO), restoring the
+/// env vars, root-scope variables, functions, and aliases each layer saved
+/// before it loaded; then loads each new layer outermost-first, sourcing
+/// `<dir>/.vshrc` (with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at it, errors
+/// reported without aborting) and recording a diff of what it changed.
+///
+/// No-op while `no_rc` or `no_profile` is set (covers `--no-rc`,
+/// `--no-profile`, and `--clean`).
+pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if ev.no_rc || ev.no_profile {
+        return
+    }
+    let desired_dirs = find_dir_vshrc_chain(ev.cwd.clone(), startup_home_dir(ev.env_vars.clone()))
+
+    let common = 0u64
+    while common < ev.active_dir_rcs.len() && common < desired_dirs.len() && ev.active_dir_rcs[common].dir == desired_dirs[common] {
+        common += 1u64
+    }
+
+    // Unload layers that no longer apply, innermost first (LIFO rollback).
+    while ev.active_dir_rcs.len() > common {
+        let empty_layer = DirRcLayer { dir: "", file: "", saved_env: Map.new(), saved_vars: Map.new(), saved_funcs: Map.new(), saved_aliases: Map.new() }
+        let layer = ev.active_dir_rcs.pop() catch { NotFound { .. } => empty_layer }
+        for k in layer.saved_env.keys_view() {
+            match layer.saved_env.lookup(k.clone()) {
+                .Some(.Some(old)) => { ev.env_vars.insert(k.clone(), old.clone()) },
+                .Some(.None) => { let _ = ev.env_vars.remove(k.clone()) },
+                .None => (),
+            }
+        }
+        if ev.scopes.len() > 0u64 {
+            let root0 = ev.scopes[0u64].clone()
+            for k in layer.saved_vars.keys_view() {
+                match layer.saved_vars.lookup(k.clone()) {
+                    .Some(.Some(old)) => { root0.insert(k.clone(), old.clone()) },
+                    .Some(.None) => { let _ = root0.remove(k.clone()) },
+                    .None => (),
+                }
+            }
+            ev.scopes[0u64] = root0
+        }
+        for k in layer.saved_funcs.keys_view() {
+            match layer.saved_funcs.lookup(k.clone()) {
+                .Some(.Some(old)) => { ev.funcs.insert(k.clone(), old.clone()) },
+                .Some(.None) => { let _ = ev.funcs.remove(k.clone()) },
+                .None => (),
+            }
+        }
+        for k in layer.saved_aliases.keys_view() {
+            match layer.saved_aliases.lookup(k.clone()) {
+                .Some(.Some(old)) => { ev.aliases.insert(k.clone(), old.clone()) },
+                .Some(.None) => { let _ = ev.aliases.remove(k.clone()) },
+                .None => (),
+            }
+        }
+    }
+
+    // Load each new layer, outermost first.
+    let next = common
+    while next < desired_dirs.len() {
+        let dir = desired_dirs[next].clone()
+        let file = std.path.join(dir.clone(), ".vshrc")
+        let before_env = ev.env_vars.clone()
+        let before_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
+        let before_funcs = ev.funcs.clone()
+        let before_aliases = ev.aliases.clone()
+
+        ev.source_startup_file(file.clone())
+
+        let after_env = ev.env_vars.clone()
+        let after_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
+        let after_funcs = ev.funcs.clone()
+        let after_aliases = ev.aliases.clone()
+
+        let saved_env: Map<str, Option<str>> = Map.new()
+        for k in after_env.keys_view() {
+            let before_v: Option<str> = before_env.lookup(k.clone())
+            let changed = match (before_v.clone(), after_env.lookup(k.clone())) {
+                (.Some(b), .Some(a)) => b != a,
+                (.None, .Some(_)) => true,
+                _ => false,
+            }
+            if changed {
+                saved_env.insert(k.clone(), before_v)
+            }
+        }
+        for k in before_env.keys_view() {
+            if after_env.lookup(k.clone()) is .None {
+                match before_env.lookup(k.clone()) {
+                    .Some(old) => { saved_env.insert(k.clone(), .Some(old.clone())) },
+                    .None => (),
+                }
+            }
+        }
+
+        let saved_vars: Map<str, Option<Slot>> = Map.new()
+        for k in after_vars.keys_view() {
+            let before_v: Option<Slot> = before_vars.lookup(k.clone())
+            let changed = match (before_v.clone(), after_vars.lookup(k.clone())) {
+                (.Some(b), .Some(a)) => !dir_rc_slot_equal(b, a),
+                (.None, .Some(_)) => true,
+                _ => false,
+            }
+            if changed {
+                saved_vars.insert(k.clone(), before_v)
+            }
+        }
+        for k in before_vars.keys_view() {
+            if after_vars.lookup(k.clone()) is .None {
+                match before_vars.lookup(k.clone()) {
+                    .Some(old) => { saved_vars.insert(k.clone(), .Some(old.clone())) },
+                    .None => (),
+                }
+            }
+        }
+
+        let saved_funcs: Map<str, Option<FnDef>> = Map.new()
+        for k in after_funcs.keys_view() {
+            let before_v: Option<FnDef> = before_funcs.lookup(k.clone())
+            let changed = match (before_v.clone(), after_funcs.lookup(k.clone())) {
+                (.Some(b), .Some(a)) => dir_rc_fn_fp(b) != dir_rc_fn_fp(a),
+                (.None, .Some(_)) => true,
+                _ => false,
+            }
+            if changed {
+                saved_funcs.insert(k.clone(), before_v)
+            }
+        }
+        for k in before_funcs.keys_view() {
+            if after_funcs.lookup(k.clone()) is .None {
+                match before_funcs.lookup(k.clone()) {
+                    .Some(old) => { saved_funcs.insert(k.clone(), .Some(old.clone())) },
+                    .None => (),
+                }
+            }
+        }
+
+        let saved_aliases: Map<str, Option<str>> = Map.new()
+        for k in after_aliases.keys_view() {
+            let before_v: Option<str> = before_aliases.lookup(k.clone())
+            let changed = match (before_v.clone(), after_aliases.lookup(k.clone())) {
+                (.Some(b), .Some(a)) => b != a,
+                (.None, .Some(_)) => true,
+                _ => false,
+            }
+            if changed {
+                saved_aliases.insert(k.clone(), before_v)
+            }
+        }
+        for k in before_aliases.keys_view() {
+            if after_aliases.lookup(k.clone()) is .None {
+                match before_aliases.lookup(k.clone()) {
+                    .Some(old) => { saved_aliases.insert(k.clone(), .Some(old.clone())) },
+                    .None => (),
+                }
+            }
+        }
+
+        ev.active_dir_rcs.push(DirRcLayer {
+            dir: dir.clone(),
+            file: file.clone(),
+            saved_env: saved_env,
+            saved_vars: saved_vars,
+            saved_funcs: saved_funcs,
+            saved_aliases: saved_aliases,
+        })
+        next += 1u64
+    }
+}
+
 /// Runs the login profile and interactive rc startup files for this evaluator.
 ///
 /// - Login profile (only when `is_login && !no_profile`): first existing
@@ -235,6 +761,13 @@ priv fn Evaluator.source_startup_file(mut ev: Evaluator, path: str) needs { std.
 ///
 /// Scripts are clean by default: neither file loads unless the matching
 /// flags are set. Errors in a startup file are reported and never abort.
+///
+/// Finally, directory-scoped `.vshrc` files for `cwd` and its ancestors are
+/// synchronized (see [`Evaluator.sync_dir_rcs`]) so project overlays layer on
+/// top of any profile/global rc; this is skipped when `no_rc || no_profile`.
+/// Because `run_startup_files` also runs for scripts, `vsh -c`, and the REPL,
+/// all of those load directory `.vshrc` files unless `--no-rc`,
+/// `--no-profile`, or `--clean` is used.
 pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let config_dir = ev.config_dir.clone()
     let sys_dir = system_config_dir_for(ev.env_vars.clone())
@@ -286,6 +819,8 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
             }
         }
     }
+
+    ev.sync_dir_rcs()
 }
 
 /// Runs the logout file for a login shell on clean exit: first existing of

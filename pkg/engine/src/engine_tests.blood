@@ -1605,3 +1605,109 @@ test "history load and append roundtrip" {
         assert saved2 == "first-entry\n"
     }
 }
+
+/// Creates the shared directory-scoped `.vshrc` fixture under `/home/u`:
+/// a global `~/.vshrc` (never a dir overlay), `project1` + `project1/child`
+/// layers, and a sibling `project2` layer, all shadowing `SHARED_ENV`,
+/// `shared_var`, `shared-fn`, and `sharedalias`.
+priv fn write_dir_rc_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/u/work/project1/child")?
+    std.sys.Fs.make_dir_all("/home/u/work/project2")?
+    std.sys.Fs.make_dir_all("/tmp")?
+    std.sys.write_text("/home/u/.vshrc", "export HOME_RC := \"home\"\nlet home_rc_var := \"home-var\"\n")?
+    std.sys.write_text("/home/u/work/project1/.vshrc", "export PROJ1_ENV := \"p1\"\nexport SHARED_ENV := \"from-p1\"\nlet proj1_var := \"p1-var\"\nvar shared_var := \"from-p1-var\"\nfn proj1-fn() string { \"p1-fn\" }\nfn shared-fn() string { \"p1-shared-fn\" }\nalias(\"p1alias\", \"println\")\nalias(\"sharedalias\", \"println\")\n")?
+    std.sys.write_text("/home/u/work/project1/child/.vshrc", "export CHILD_ENV := \"child\"\nexport SHARED_ENV := \"from-child\"\nvar shared_var := \"from-child-var\"\nlet child_var := \"child-var\"\nfn child-fn() string { \"child-fn\" }\nfn shared-fn() string { \"child-shared-fn\" }\n")?
+    std.sys.write_text("/home/u/work/project2/.vshrc", "export PROJ2_ENV := \"p2\"\nexport SHARED_ENV := \"from-p2\"\nlet proj2_var := \"p2-var\"\nvar shared_var := \"from-p2-var\"\nfn proj2-fn() string { \"p2-fn\" }\nfn shared-fn() string { \"p2-shared-fn\" }\nalias(\"sharedalias\", \"print\")\n")?
+}
+
+test "find_dir_vshrc_chain ancestor discovery skips HOME and startup loads ancestors for scripts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        write_dir_rc_fixture()?
+        std.sys.Env.Test.set("HOME", "/home/u")
+
+        // Ancestor chain is outermost -> innermost; ~/.vshrc is NOT a layer.
+        let chain_child = find_dir_vshrc_chain("/home/u/work/project1/child", "/home/u")
+        assert chain_child.len() == 2u64
+        assert chain_child[0u64] == "/home/u/work/project1"
+        assert chain_child[1u64] == "/home/u/work/project1/child"
+        let chain_p2 = find_dir_vshrc_chain("/home/u/work/project2", "/home/u")
+        assert chain_p2.len() == 1u64
+        assert chain_p2[0u64] == "/home/u/work/project2"
+        assert find_dir_vshrc_chain("/tmp", "/home/u").len() == 0u64
+        assert find_dir_vshrc_chain("/home/u", "/home/u").len() == 0u64
+
+        // Scripts / -c (eval_source -> run_startup_files) in a child directory
+        // automatically load ancestor .vshrc layers, innermost shadowing outer.
+        let child_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/project1/child" }
+        let out = eval_source(r#"
+println "$PROJ1_ENV|$CHILD_ENV|$SHARED_ENV|$proj1_var|$child_var|$(proj1-fn())|$(child-fn())|$(shared-fn())|$(is-undefined($HOME_RC))|$(is-undefined($home_rc_var))"
+"#, child_opts)?
+        assert out.stdout == "p1|child|from-child|p1-var|child-var|p1-fn|child-fn|child-shared-fn|true|true\n"
+
+        // --no-rc and --no-profile (and thus --clean) skip directory layers.
+        let norc_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/project1/child", no_rc: true }
+        let out_norc = eval_source("println \"$$(is-undefined($$PROJ1_ENV))|$$(is-undefined($$CHILD_ENV))\"\n", norc_opts)?
+        assert out_norc.stdout == "true|true\n"
+        let noprof_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/project1/child", no_profile: true }
+        let out_noprof = eval_source("println \"$$(is-undefined($$PROJ1_ENV))|$$(is-undefined($$CHILD_ENV))\"\n", noprof_opts)?
+        assert out_noprof.stdout == "true|true\n"
+
+        // A persistent evaluator also layers on top of the global rc path:
+        // interactive startup in project2 loads ~/.vshrc once as the global
+        // interactive rc, then project2/.vshrc as the directory overlay
+        // (the eval_source checks above prove ~/.vshrc is not re-loaded as
+        // an overlay for clean scripts).
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/project2", is_interactive: true })
+        ev.run_startup_files()
+        let out_ev = ev.eval_chunk("println \"$$PROJ2_ENV|$$HOME_RC\"\n")?
+        assert out_ev.stdout == "p2|home\n"
+    }
+}
+
+test "directory .vshrc loads on cd into child and LIFO-unloads restoring shadowed values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        write_dir_rc_fixture()?
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/tmp" }
+        let out = eval_source(r#"
+export SHARED_ENV := "orig-env"
+var shared_var := "orig-var"
+fn shared-fn() string { "orig-fn" }
+alias("sharedalias", "print")
+cd /home/u/work/project1
+println "P1:$PROJ1_ENV|$SHARED_ENV|$proj1_var|$shared_var|$(proj1-fn())|$(shared-fn())"
+p1alias "alias-p1"
+cd child
+println "CH:$CHILD_ENV|$SHARED_ENV|$shared_var|$(shared-fn())|$(child-fn())|$proj1_var"
+cd /home/u/work/project2
+println "P2:$PROJ2_ENV|$SHARED_ENV|$shared_var|$(shared-fn())|$(is-undefined($PROJ1_ENV))|$(is-undefined($proj1_var))|$(is-undefined($CHILD_ENV))|$(is-undefined($child_var))"
+sharedalias "p2-alias-no-newline"
+cd /tmp
+println "|ORIG:$SHARED_ENV|$shared_var|$(shared-fn())|$(is-undefined($PROJ2_ENV))|$(is-undefined($proj2_var))"
+sharedalias "orig-alias-no-newline"
+let gone_alias = try { p1alias "x" }
+println "|ALIAS_GONE:$(gone_alias.is_ok())|$(is-null(get-function("proj1-fn")))|$(is-null(get-function("proj2-fn")))"
+"#, opts)?
+        assert out.stdout == "P1:p1|from-p1|p1-var|from-p1-var|p1-fn|p1-shared-fn\nalias-p1\nCH:child|from-child|from-child-var|child-shared-fn|child-fn|p1-var\nP2:p2|from-p2|from-p2-var|p2-shared-fn|true|true|true|true\np2-alias-no-newline|ORIG:orig-env|orig-var|orig-fn|true|true\norig-alias-no-newline|ALIAS_GONE:true|true|true\n"
+    }
+}
+
+test "pushd and popd load and unload directory .vshrc layers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        write_dir_rc_fixture()?
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/tmp" }
+        let out = eval_source(r#"
+pushd /home/u/work/project1
+let user_var := "mine"
+println "IN:$PROJ1_ENV|$PWD"
+popd
+println "OUT:$(is-undefined($PROJ1_ENV))|$PWD|USER:$user_var"
+pushd /home/u/work/project2
+println "P2:$PROJ2_ENV"
+popd
+println "OUT2:$(is-undefined($PROJ2_ENV))|$PWD"
+"#, opts)?
+        assert out.stdout == "IN:p1|/home/u/work/project1\nOUT:true|/tmp|USER:mine\nP2:p2\nOUT2:true|/tmp\n"
+    }
+}

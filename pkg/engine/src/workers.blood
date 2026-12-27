@@ -106,6 +106,7 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         host_prompt: ev.host_prompt.clone(),
         host_name: ev.host_name.clone(),
         dir_stack: ev.dir_stack.clone(),
+        active_dir_rcs: [],
         cwd: ev.cwd.clone(),
         last_code: 0i64,
         root_val: ev.root_val.clone(),
