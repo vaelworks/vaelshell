@@ -225,6 +225,51 @@ pub fn repl_reverse_search(history: Vec<str>, query: str, start: u64) -> Option<
     .None
 }
 
+/// Returns the index of the previous (older) history entry at or before
+/// `current_idx` that starts with `prefix`, scanning toward older entries.
+///
+/// `current_idx` is the index currently being browsed (`None` when not yet
+/// browsing history, in which case the scan starts at the newest entry).
+/// An empty `prefix` matches every entry, giving plain Up-arrow behaviour.
+/// Returns `None` when no older entry matches.
+pub fn history_prev_match(history: Vec<str>, current_idx: Option<u64>, prefix: str) -> Option<u64> {
+    if history.is_empty() {
+        return .None
+    }
+    let idx = match current_idx.clone() {
+        .Some(cur) => if cur > history.len() { history.len() } else { cur },
+        .None => history.len(),
+    }
+    while idx > 0u64 {
+        idx -= 1u64
+        if history[idx].starts_with(prefix.clone()) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+/// Returns the index of the next (newer) history entry after `current_idx`
+/// that starts with `prefix`, scanning toward newer entries.
+///
+/// `current_idx` is the index currently being browsed (`None` when not yet
+/// browsing history). An empty `prefix` matches every entry, giving plain
+/// Down-arrow behaviour. Returns `None` when no newer entry matches —
+/// the caller then returns to the saved prefix line being edited.
+pub fn history_next_match(history: Vec<str>, current_idx: Option<u64>, prefix: str) -> Option<u64> {
+    let idx = match current_idx.clone() {
+        .Some(cur) => cur + 1u64,
+        .None => 0u64,
+    }
+    while idx < history.len() {
+        if history[idx].starts_with(prefix.clone()) {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
 /// Returns the inline history-autosuggestion suffix for `buf`: when `buf` is
 /// non-empty, the newest history entry that starts with `buf` (and is longer
 /// than `buf`), minus the `buf` prefix; otherwise `""`.
@@ -1025,6 +1070,7 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
     let buf: Vec<u8> = []
     let cursor = 0u64
     let hist_idx: Option<u64> = .None
+    let history_prefix = ""
     let saved_current: Vec<u8> = []
     let search_query = ""
     let search_active = false
@@ -1137,20 +1183,19 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                     continue
                 }
                 if !history.is_empty() {
-                    match hist_idx.clone() {
-                        .Some(idx) => {
-                            if idx > 0u64 {
-                                hist_idx = .Some(idx - 1u64)
-                            }
-                        },
-                        .None => {
-                            saved_current = buf.clone()
-                            hist_idx = .Some(history.len() - 1u64)
-                        },
+                    if hist_idx.is_none() {
+                        // First Up press: capture the typed prefix so repeated
+                        // Up/Down step only through entries starting with it.
+                        saved_current = buf.clone()
+                        history_prefix = std.text.from_utf8_lossy(buf.clone())
                     }
-                    if hist_idx is .Some(idx2) {
-                        buf = std.bytes.of_str(history[idx2].clone())
-                        cursor = buf.len()
+                    match history_prev_match(history.clone(), hist_idx.clone(), history_prefix.clone()) {
+                        .Some(prev_idx) => {
+                            hist_idx = .Some(prev_idx)
+                            buf = std.bytes.of_str(history[prev_idx].clone())
+                            cursor = buf.len()
+                        },
+                        .None => (),
                     }
                 }
             } else if b == 66u8 {
@@ -1163,12 +1208,18 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                 }
                 match hist_idx.clone() {
                     .Some(idx) => {
-                        if idx + 1u64 < history.len() {
-                            hist_idx = .Some(idx + 1u64)
-                            buf = std.bytes.of_str(history[idx + 1u64].clone())
-                        } else {
-                            hist_idx = .None
-                            buf = saved_current.clone()
+                        match history_next_match(history.clone(), .Some(idx), history_prefix.clone()) {
+                            .Some(next_idx) => {
+                                hist_idx = .Some(next_idx)
+                                buf = std.bytes.of_str(history[next_idx].clone())
+                            },
+                            .None => {
+                                // Past the newest match: return to the saved
+                                // prefix line and end prefix-filtered browsing.
+                                hist_idx = .None
+                                history_prefix = ""
+                                buf = saved_current.clone()
+                            },
                         }
                         cursor = buf.len()
                     },
@@ -1187,6 +1238,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                 } else if cursor == buf.len() {
                     let hint_now = find_history_hint(history.clone(), std.text.from_utf8_lossy(buf.clone()))
                     if !hint_now.is_empty() {
+                        hist_idx = .None
+                        history_prefix = ""
                         buf = std.bytes.of_str("${std.text.from_utf8_lossy(buf.clone())}${hint_now}")
                         cursor = buf.len()
                     } else {
@@ -1232,7 +1285,10 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                 }
                 cursor = buf.len()
             } else if b == 126u8 && params == "3" {
-                // Delete key: remove the character at the cursor.
+                // Delete key: remove the character at the cursor (editing
+                // resets history browsing / the history prefix).
+                hist_idx = .None
+                history_prefix = ""
                 if menu_active {
                     repl_clear_menu_lines(menu_displayed)
                     menu_displayed = 0u64
@@ -1253,6 +1309,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
         if paste_mode {
             // Bracketed paste content: inserted verbatim (Enter/Tab do not
             // submit or complete); CR/LF both become a newline byte.
+            hist_idx = .None
+            history_prefix = ""
             if b == 13u8 || b == 10u8 {
                 buf = repl_insert_bytes(buf.clone(), cursor, [10u8])
                 cursor += 1u64
@@ -1294,6 +1352,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                 }
                 buf = built
                 cursor = new_cursor
+                hist_idx = .None
+                history_prefix = ""
                 repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
                 continue
             }
@@ -1317,6 +1377,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
             let (nb, nc, mopen, mtexts, mdescs, mrs, mie) = repl_apply_completion(mut ev, buf.clone(), cursor)
             buf = nb
             cursor = nc
+            hist_idx = .None
+            history_prefix = ""
             if mopen {
                 menu_active = true
                 menu_texts = mtexts.clone()
@@ -1344,6 +1406,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                 break
             }
             buf = repl_delete_at(buf.clone(), cursor)
+            hist_idx = .None
+            history_prefix = ""
             repl_redraw(prompt.clone(), buf.clone(), cursor, repl_current_hint(history.clone(), buf.clone(), cursor), rprompt_str.clone(), term_cols, known_cmds.clone(), color_enabled)
             continue
         }
@@ -1358,6 +1422,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
             if cursor == buf.len() {
                 let hint_now = find_history_hint(history.clone(), std.text.from_utf8_lossy(buf.clone()))
                 if !hint_now.is_empty() {
+                    hist_idx = .None
+                    history_prefix = ""
                     buf = std.bytes.of_str("${std.text.from_utf8_lossy(buf.clone())}${hint_now}")
                     cursor = buf.len()
                 }
@@ -1370,6 +1436,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
         if b == 23u8 {
             // Ctrl-W: delete previous word.
             search_active = false
+            hist_idx = .None
+            history_prefix = ""
             let (ns, nc2) = delete_prev_word(std.text.from_utf8_lossy(buf.clone()), cursor)
             buf = std.bytes.of_str(ns.clone())
             cursor = nc2
@@ -1379,6 +1447,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
         if b == 21u8 {
             // Ctrl-U: delete from start of line to cursor.
             search_active = false
+            hist_idx = .None
+            history_prefix = ""
             let (ns, nc2) = delete_to_line_start(std.text.from_utf8_lossy(buf.clone()), cursor)
             buf = std.bytes.of_str(ns.clone())
             cursor = nc2
@@ -1388,6 +1458,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
         if b == 11u8 {
             // Ctrl-K: delete from cursor to end of line.
             search_active = false
+            hist_idx = .None
+            history_prefix = ""
             let (ns, nc2) = delete_to_line_end(std.text.from_utf8_lossy(buf.clone()), cursor)
             buf = std.bytes.of_str(ns.clone())
             cursor = nc2
@@ -1411,6 +1483,7 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                         if hist_idx.is_none() {
                             saved_current = buf.clone()
                         }
+                        history_prefix = ""
                         hist_idx = .Some(found)
                         buf = std.bytes.of_str(history[found].clone())
                         cursor = buf.len()
@@ -1422,6 +1495,10 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
             continue
         }
         search_active = false
+        // Any remaining editing keypress (backspace / printable insert below)
+        // resets history navigation and the captured history prefix.
+        hist_idx = .None
+        history_prefix = ""
         if b == 127u8 || b == 8u8 {
             let (nb2, nc2) = repl_backspace(buf.clone(), cursor)
             buf = nb2

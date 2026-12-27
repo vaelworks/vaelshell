@@ -143,6 +143,9 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         timeout_ms: ev.timeout_ms,
         defer_frames: [],
         on_exit_handlers: [],
+        call_stack: [],
+        current_line: 0u64,
+        current_script_file: ev.current_script_file.clone(),
     }
 }
 

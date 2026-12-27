@@ -378,3 +378,34 @@ test "repl cooked session exposes $host.rprompt and $host.transient_prompt" {
     }
 }
 
+test "history_prev_match and history_next_match filter by typed prefix" {
+    let history: Vec<str> = ["git status", "ls -la", "git add .", "git commit -m x", "echo hi"]
+    // Prefix-filtered Up: from not-browsing (None) the newest "git " entry,
+    // then strictly older matches.
+    assert history_prev_match(history.clone(), Option.None, "git ") == Option.Some(3u64)
+    assert history_prev_match(history.clone(), Option.Some(3u64), "git ") == Option.Some(2u64)
+    assert history_prev_match(history.clone(), Option.Some(2u64), "git ") == Option.Some(0u64)
+    assert history_prev_match(history.clone(), Option.Some(0u64), "git ") == Option.None
+    // Prefix-filtered Down: newer matches only; None past the newest match
+    // (the raw-mode caller then restores the saved prefix line).
+    assert history_next_match(history.clone(), Option.Some(0u64), "git ") == Option.Some(2u64)
+    assert history_next_match(history.clone(), Option.Some(2u64), "git ") == Option.Some(3u64)
+    assert history_next_match(history.clone(), Option.Some(3u64), "git ") == Option.None
+    assert history_next_match(history.clone(), Option.None, "git ") == Option.Some(0u64)
+    // Empty prefix: plain Up/Down through every entry, as before.
+    assert history_prev_match(history.clone(), Option.None, "") == Option.Some(4u64)
+    assert history_prev_match(history.clone(), Option.Some(4u64), "") == Option.Some(3u64)
+    assert history_prev_match(history.clone(), Option.Some(0u64), "") == Option.None
+    assert history_next_match(history.clone(), Option.Some(3u64), "") == Option.Some(4u64)
+    assert history_next_match(history.clone(), Option.Some(4u64), "") == Option.None
+    assert history_next_match(history.clone(), Option.None, "") == Option.Some(0u64)
+    // No match at all, and empty history.
+    assert history_prev_match(history.clone(), Option.None, "svn ") == Option.None
+    assert history_next_match(history.clone(), Option.Some(0u64), "svn ") == Option.None
+    assert history_prev_match([], Option.None, "git ") == Option.None
+    assert history_next_match([], Option.None, "") == Option.None
+    // A prefix matching the newest entry exactly still finds it first.
+    assert history_prev_match(history.clone(), Option.None, "echo hi") == Option.Some(4u64)
+    assert history_prev_match(history.clone(), Option.Some(4u64), "echo hi") == Option.None
+}
+

@@ -676,6 +676,11 @@ priv fn emit_vsh_error_src(json_flag: bool, kind: str, code: i64, line: u64, col
             write_err("${snippet}\n")
         }
     }
+    if kind == "runtime" && !trace.is_empty() {
+        for frame in trace.clone() {
+            write_err("  ${frame}\n")
+        }
+    }
     if kind == "runtime" && (message.contains("undefined function") || message.contains("command not found") || message.contains("unknown builtin")) {
         let bad_name = vaelshell.engine.extract_quoted_name(message.clone())
         if !bad_name.is_empty() {

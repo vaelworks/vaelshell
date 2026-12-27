@@ -200,3 +200,27 @@ test "cli sandbox flags readonly-fs allow-dir dry-run and VSH_CLEAN" {
         assert rc_out.contains("from-rc")
     }
 }
+
+test "cli runtime errors print stack trace in text and json modes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let src = "fn inner() { fail \"boom\" }\nfn outer() { inner() }\nouter()\n"
+
+        // Text mode: each trace frame is printed indented under the message.
+        let code = run_cli(["-c", src.clone()])
+        assert code != 0u8
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err.contains("runtime error (1): boom")
+        assert err.contains("  at fn inner")
+        assert err.contains("  at fn outer")
+
+        // JSON mode: the trace array is real and innermost-first.
+        let code2 = run_cli(["--error-format=json", "-c", src.clone()])
+        assert code2 != 0u8
+        let err2 = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err2.contains("\"kind\":\"runtime\"")
+        assert err2.contains("\"message\":\"boom\"")
+        assert err2.contains("\"trace\":[\"at fn inner")
+        assert err2.contains("at fn outer")
+        assert !err2.contains("\"trace\":[]")
+    }
+}

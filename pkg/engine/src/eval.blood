@@ -150,6 +150,9 @@ pub struct Evaluator {
     pub timeout_ms: i64,
     priv defer_frames: Vec<Vec<Value>>,
     priv on_exit_handlers: Vec<Value>,
+    priv call_stack: Vec<str>,
+    priv current_line: u64,
+    priv current_script_file: str,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -318,10 +321,14 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         timeout_ms: opts.timeout_ms,
         defer_frames: [],
         on_exit_handlers: [],
+        call_stack: [],
+        current_line: 0u64,
+        current_script_file: "",
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.host_rprompt.clone(), ev.host_transient_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
     let sfile = if !opts.script_file.is_empty() { ev.resolve_user_path(opts.script_file) } else { "" }
+    ev.current_script_file = sfile.clone()
     let sdir = if !sfile.is_empty() {
         std.path.parent(sfile) catch { NotFound { .. } => ev.cwd.clone() }
     } else {
@@ -348,6 +355,68 @@ pub fn Evaluator.rprompt(ev: Evaluator) -> str {
 /// when non-empty in raw TTY mode, submitted lines are rewritten with it.
 pub fn Evaluator.transient_prompt(ev: Evaluator) -> str {
     ev.host_transient_prompt.clone()
+}
+
+/// Formats one runtime stack frame for `fn_name` at source line `call_line`
+/// in the current script file (`"<eval>"` when no script file is active):
+/// `"at fn <name> (<file>:<line>)"`, or `"at <file>:<line>"` when `fn_name`
+/// is empty (top-level / `source` frames).
+pub fn Evaluator.format_frame(ev: Evaluator, fn_name: str, call_line: u64) -> str {
+    let file = if ev.current_script_file.is_empty() {
+        match ev.lookup_var("SCRIPT_FILE") {
+            .Str(s) => if s.is_empty() { "<eval>" } else { s.clone() },
+            _ => "<eval>",
+        }
+    } else {
+        ev.current_script_file.clone()
+    }
+    if fn_name.is_empty() {
+        "at ${file}:${call_line}"
+    } else {
+        "at fn ${fn_name} (${file}:${call_line})"
+    }
+}
+
+/// Returns `err` with a runtime stack trace attached: when `err` is a
+/// `RuntimeError` whose `trace` is still empty, the trace is built from the
+/// evaluator's call stack in innermost-first order (plus a top-level
+/// `file:line` frame when the stack is empty but a current script location
+/// is known). Any other error, or a `RuntimeError` that already carries a
+/// trace, is returned unchanged.
+pub fn Evaluator.attach_trace(ev: Evaluator, err: VshError) -> VshError {
+    match err.clone() {
+        .RuntimeError { code, message, trace } => {
+            if !trace.is_empty() {
+                return .RuntimeError { code: code, message: message.clone(), trace: trace.clone() }
+            }
+            let out: Vec<str> = []
+            let idx = ev.call_stack.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                out.push(ev.call_stack[idx].clone())
+            }
+            if out.is_empty() && (ev.current_line > 0u64 || !ev.current_script_file.is_empty()) {
+                out.push(ev.format_frame("", ev.current_line))
+            }
+            .RuntimeError { code: code, message: message.clone(), trace: out }
+        },
+        other => other,
+    }
+}
+
+/// Pushes a formatted frame for `fn_name` at the evaluator's current line
+/// onto the call stack (see [`Evaluator.format_frame`]).
+priv fn Evaluator.push_call_frame(mut ev: Evaluator, fn_name: str) {
+    let frame = ev.format_frame(fn_name.clone(), ev.current_line)
+    ev.call_stack.push(frame)
+}
+
+/// Pops the innermost call-stack frame, if any (pairs with
+/// [`Evaluator.push_call_frame`]; called on success and error paths alike).
+priv fn Evaluator.pop_call_frame(mut ev: Evaluator) {
+    if !ev.call_stack.is_empty() {
+        let _: str = try { ev.call_stack.pop()? } catch { NotFound { .. } => "" }
+    }
 }
 
 /// Builds the value returned by the `history` builtin.
@@ -410,7 +479,7 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
         VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
         VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
         VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
-        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(ev.attach_trace(VshError.RuntimeError { code: code, message: message, trace: trace })),
         VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
     }
     ev.run_on_exit_handlers()
@@ -458,7 +527,7 @@ fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput n
         VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
         VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
         VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
-        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(ev.attach_trace(VshError.RuntimeError { code: code, message: message, trace: trace })),
     }
     // Script-level on-exit handlers run LIFO on every exit path (including error unwind).
     ev.run_on_exit_handlers()
@@ -730,7 +799,7 @@ fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bo
         VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
         VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
         VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
-        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(ev.attach_trace(VshError.RuntimeError { code: code, message: message, trace: trace })),
         VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
     }
     // Deferred blocks run LIFO on every exit path (normal, return/break, and error unwind).
@@ -748,7 +817,39 @@ fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bo
     }
 }
 
+/// Returns the 1-based source line recorded on `stmt` (every statement
+/// variant carries `line`/`col`); used to keep `Evaluator.current_line`
+/// pointing at the statement being executed for runtime stack traces.
+priv fn stmt_line(stmt: Stmt) -> u64 {
+    match stmt {
+        .VarDecl { line, .. } => line,
+        .DestructureDecl { line, .. } => line,
+        .Assign { line, .. } => line,
+        .ExportStmt { line, .. } => line,
+        .ExportDecl { line, .. } => line,
+        .UnsetStmt { line, .. } => line,
+        .Typedef { line, .. } => line,
+        .FnDecl { line, .. } => line,
+        .IfStmt { line, .. } => line,
+        .SwitchStmt { line, .. } => line,
+        .ForStmt { line, .. } => line,
+        .WhileStmt { line, .. } => line,
+        .TryCatchStmt { line, .. } => line,
+        .ReturnStmt { line, .. } => line,
+        .BreakStmt { line, .. } => line,
+        .ContinueStmt { line, .. } => line,
+        .FallthroughStmt { line, .. } => line,
+        .BlockStmt { line, .. } => line,
+        .ImportStmt { line, .. } => line,
+        .DeferStmt { line, .. } => line,
+        .ModuleManifest { line, .. } => line,
+        .SourceStmt { line, .. } => line,
+        .ExprStmt { line, .. } => line,
+    }
+}
+
 priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
+    ev.current_line = stmt_line(stmt.clone())
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
             if init is .Some(expr) {
@@ -1095,7 +1196,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let v = ev.eval_expr(manifest, .None)?
             .Normal(v)
         },
-        .ImportStmt { path, version, names, .. } => {
+        .ImportStmt { path, version, names, line: imp_line, .. } => {
             if all_os_modules().contains(path.clone()) && path != "std/keychain" {
                 if !version.is_empty() && !semver_satisfies_range(engine_semver(), version)? {
                     fail .RuntimeError {
@@ -1219,9 +1320,26 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let stmts = parse_program(src)?
             let prev_file = ev.lookup_var("SCRIPT_FILE")
             let prev_dir = ev.lookup_var("SCRIPT_DIR")
-            ev.set_script_location(found_path)
-            let (imp_fns, imp_vars) = ev.import_module_stmts(stmts, [], [], names)?
+            // Push a top-level frame for the `import` call site (formatted in
+            // the caller's file) for the duration of the module load.
+            ev.current_line = imp_line
+            ev.push_call_frame("")
+            ev.set_script_location(found_path.clone())
+            let imp_fns: Vec<str> = []
+            let imp_vars: Vec<str> = []
+            let imp_err: Option<VshError> = try {
+                let (fns2, vars2) = ev.import_module_stmts(stmts, [], [], names)?
+                imp_fns = fns2
+                imp_vars = vars2
+                Option.None
+            } catch {
+                e => Option.Some(ev.attach_trace(e)),
+            }
+            ev.pop_call_frame()
             ev.restore_script_location(prev_file, prev_dir)
+            if imp_err is .Some(ie) {
+                fail ie
+            }
             ev.loaded_modules.insert(path.clone(), LoadedModule {
                 name: path.clone(),
                 version: version.clone(),
@@ -1232,7 +1350,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             })
             .Normal(Value.Void)
         },
-        .SourceStmt { path, .. } => {
+        .SourceStmt { path, line: src_line, .. } => {
             let p_str = Value.to_text(ev.eval_expr(path, .None)?)
             ev.sandbox_check_read(p_str.clone())?
             let resolved = ev.resolve_user_path(p_str)
@@ -1243,9 +1361,23 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let stmts = parse_program(src)?
             let prev_file = ev.lookup_var("SCRIPT_FILE")
             let prev_dir = ev.lookup_var("SCRIPT_DIR")
-            ev.set_script_location(resolved)
-            let _ = ev.exec_block_stmts(stmts, false)?
+            // Push a top-level frame for the `source` call site (formatted in
+            // the caller's file) for the duration of the sourced file.
+            let src_frame_line = src_line
+            ev.current_line = src_frame_line
+            ev.push_call_frame("")
+            ev.set_script_location(resolved.clone())
+            let src_err: Option<VshError> = try {
+                let _ = ev.exec_block_stmts(stmts, false)?
+                Option.None
+            } catch {
+                e => Option.Some(ev.attach_trace(e)),
+            }
+            ev.pop_call_frame()
             ev.restore_script_location(prev_file, prev_dir)
+            if src_err is .Some(se) {
+                fail se
+            }
             .Normal(Value.Void)
         },
         .ExprStmt { expr, .. } => {
@@ -3792,7 +3924,37 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
     fail .RuntimeError { code: 127i64, message: "undefined function '${name}'", trace: [] }
 }
 
+/// Invokes a user-defined function with a runtime call-stack frame pushed
+/// for the duration of the call: the frame (formatted at the caller's
+/// current line) is popped on success and on error alike, and a runtime
+/// error escaping the call gets the live stack attached as its trace
+/// before the frame is popped. Covers both call-style (`f(...)`) and
+/// command-style (`f args`) dispatch, which both funnel through here.
 fn Evaluator.invoke_user_fn(
+    mut ev: Evaluator,
+    fdef: FnDef,
+    positional: Vec<Value>,
+    named: Map<str, Value>,
+    raw_args: Vec<Value>,
+    piped_in: Option<Value>,
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
+    let fname = fdef.name.clone()
+    ev.push_call_frame(fname.clone())
+    let result_val = Value.Void
+    let call_err: Option<VshError> = try {
+        result_val = ev.invoke_user_fn_inner(fdef, positional.clone(), named.clone(), raw_args.clone(), piped_in.clone())?
+        Option.None
+    } catch {
+        e => Option.Some(ev.attach_trace(e)),
+    }
+    ev.pop_call_frame()
+    if call_err is .Some(ce) {
+        fail ce
+    }
+    result_val
+}
+
+priv fn Evaluator.invoke_user_fn_inner(
     mut ev: Evaluator,
     fdef: FnDef,
     positional: Vec<Value>,
@@ -4872,7 +5034,26 @@ priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
     }
 }
 
+/// Invokes a closure/block value with a `"<closure>"` runtime call-stack
+/// frame pushed for the duration (popped on success and error alike; an
+/// escaping runtime error gets the live stack attached as its trace first).
 fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
+    ev.push_call_frame("<closure>")
+    let result_val = Value.Void
+    let call_err: Option<VshError> = try {
+        result_val = ev.invoke_closure_inner(params.clone(), body.clone(), call_vals.clone())?
+        Option.None
+    } catch {
+        e => Option.Some(ev.attach_trace(e)),
+    }
+    ev.pop_call_frame()
+    if call_err is .Some(ce) {
+        fail ce
+    }
+    result_val
+}
+
+priv fn Evaluator.invoke_closure_inner(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
     ev.push_scope()
     for i in 0..params.len() {
         let v = if i < call_vals.len() { call_vals[i].clone() } else { Value.Undefined }
@@ -6555,12 +6736,15 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     }
     let _ = ev.loading_modules.insert(canon_dir.clone())
 
+    // Push a top-level frame for the `import` call site for the load duration.
+    ev.push_call_frame("")
     let load_err: Option<VshError> = try {
         ev.import_module_manifest_inner(mdir, mfile, fallback_name, selected)?
         Option.None
     } catch {
-        e => Option.Some(e),
+        e => Option.Some(ev.attach_trace(e)),
     }
+    ev.pop_call_frame()
     let _ = ev.loading_modules.remove(canon_dir)
     if load_err is .Some(err) {
         fail err
@@ -7470,6 +7654,7 @@ priv fn eval_datetime_op(op: str, vals: Vec<Value>) -> Value fails { VshError } 
 
 fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
     let norm = std.path.normalize(file_path)
+    ev.current_script_file = norm.clone()
     let dir = std.path.parent(norm) catch { NotFound { .. } => ev.cwd.clone() }
     let root_m = ev.scopes[0u64].clone()
     root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(norm), assigned: true })
@@ -7478,6 +7663,10 @@ fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
 }
 
 fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_dir: Value) {
+    ev.current_script_file = match prev_file.clone() {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
     let root_m = ev.scopes[0u64].clone()
     root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_file.clone(), assigned: true })
     root_m.insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_dir.clone(), assigned: true })

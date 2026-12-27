@@ -3361,3 +3361,85 @@ test "$host.rprompt and $host.transient_prompt defaults and assignment" {
         assert ev.rprompt() == "R> "
     }
 }
+
+test "runtime stack trace nested calls innermost-first in catch and JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        // Call-style nesting: outer() -> inner() -> fail "boom". The catch
+        // block prints $err.trace frame by frame; frames must be innermost
+        // first (inner before outer). A second identical try/catch proves
+        // frames were popped on the error path (no leaked stack entries).
+        let out = eval_source(r#"
+fn inner() { fail "boom" }
+fn outer() { inner() }
+try { outer() } catch (e) {
+  println "MSG:$e.message"
+  for f in $e.trace { println "FRAME:$f" }
+}
+try { outer() } catch (e) {
+  for f in $e.trace { println "AGAIN:$f" }
+}
+fn cmdinner() { fail "cmd-boom" }
+fn cmdouter() { cmdinner }
+try { cmdouter } catch (e2) {
+  for f in $e2.trace { println "CFRAME:$f" }
+}
+println "done"
+"#, test_opts())?
+        assert out.stdout.contains("MSG:boom\n")
+        assert out.stdout.contains("at fn inner")
+        assert out.stdout.contains("at fn outer")
+        assert out.stdout.contains("at fn cmdinner")
+        assert out.stdout.contains("at fn cmdouter")
+        assert out.stdout.contains("done\n")
+        let lines = out.stdout.lines()
+        let inner_pos: Option<u64> = .None
+        let outer_pos: Option<u64> = .None
+        let cmdinner_pos: Option<u64> = .None
+        let cmdouter_pos: Option<u64> = .None
+        let again_inner_count = 0u64
+        for i in 0..lines.len() {
+            if lines[i].contains("FRAME:at fn inner") && inner_pos.is_none() {
+                inner_pos = .Some(i)
+            }
+            if lines[i].contains("FRAME:at fn outer") && outer_pos.is_none() {
+                outer_pos = .Some(i)
+            }
+            if lines[i].contains("CFRAME:at fn cmdinner") && cmdinner_pos.is_none() {
+                cmdinner_pos = .Some(i)
+            }
+            if lines[i].contains("CFRAME:at fn cmdouter") && cmdouter_pos.is_none() {
+                cmdouter_pos = .Some(i)
+            }
+            if lines[i].contains("AGAIN:at fn inner") {
+                again_inner_count += 1u64
+            }
+        }
+        assert inner_pos.is_some()
+        assert outer_pos.is_some()
+        assert cmdinner_pos.is_some()
+        assert cmdouter_pos.is_some()
+        let ip = inner_pos ?? 999u64
+        let op2 = outer_pos ?? 999u64
+        assert ip < op2
+        let cip = cmdinner_pos ?? 999u64
+        let cop = cmdouter_pos ?? 999u64
+        assert cip < cop
+        // Exactly one inner frame per failing call: the stack was popped
+        // after the first error unwound through both frames.
+        assert again_inner_count == 1u64
+
+        // The same runtime error, serialized via --error-format=json
+        // helpers, carries the real non-empty trace array (innermost first).
+        let json = try {
+            let _ = eval_source("fn inner2() { fail \"boom\" }\nfn outer2() { inner2() }\nouter2()\n", test_opts())?
+            ""
+        } catch {
+            e => VshError.error_json(e),
+        }
+        assert json.contains("\"kind\":\"runtime\"")
+        assert json.contains("\"message\":\"boom\"")
+        assert json.contains("\"trace\":[\"at fn inner2")
+        assert json.contains("at fn outer2")
+        assert !json.contains("\"trace\":[]")
+    }
+}
