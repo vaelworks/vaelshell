@@ -527,7 +527,7 @@ priv fn Evaluator.completion_variable_candidates(ev: Evaluator, prefix: str) -> 
         }
         return completion_sort_dedup(out)
     }
-    let reserved: Vec<str> = ["$$env", "$$host", "$$globals", "$$args", "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE"]
+    let reserved: Vec<str> = ["$$env", "$$host", "$$globals", "$$args", "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE", "$$IS_INTERACTIVE"]
     for r in reserved {
         if r.starts_with(prefix) {
             out.push(completion_make_candidate(r.clone(), "reserved global", "variable"))

@@ -1618,6 +1618,11 @@ priv fn write_dir_rc_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("/home/u/work/project1/.vshrc", "export PROJ1_ENV := \"p1\"\nexport SHARED_ENV := \"from-p1\"\nlet proj1_var := \"p1-var\"\nvar shared_var := \"from-p1-var\"\nfn proj1-fn() string { \"p1-fn\" }\nfn shared-fn() string { \"p1-shared-fn\" }\nalias(\"p1alias\", \"println\")\nalias(\"sharedalias\", \"println\")\n")?
     std.sys.write_text("/home/u/work/project1/child/.vshrc", "export CHILD_ENV := \"child\"\nexport SHARED_ENV := \"from-child\"\nvar shared_var := \"from-child-var\"\nlet child_var := \"child-var\"\nfn child-fn() string { \"child-fn\" }\nfn shared-fn() string { \"child-shared-fn\" }\n")?
     std.sys.write_text("/home/u/work/project2/.vshrc", "export PROJ2_ENV := \"p2\"\nexport SHARED_ENV := \"from-p2\"\nlet proj2_var := \"p2-var\"\nvar shared_var := \"from-p2-var\"\nfn proj2-fn() string { \"p2-fn\" }\nfn shared-fn() string { \"p2-shared-fn\" }\nalias(\"sharedalias\", \"print\")\n")?
+    // Directory .vshrc files are untrusted by default: pre-trust the fixture
+    // layers (state dir for HOME=/home/u) so they load in these tests.
+    let _ = trust_vshrc_file("/home/u/.local/state/vsh", "/home/u/work/project1/.vshrc")
+    let _ = trust_vshrc_file("/home/u/.local/state/vsh", "/home/u/work/project1/child/.vshrc")
+    let _ = trust_vshrc_file("/home/u/.local/state/vsh", "/home/u/work/project2/.vshrc")
 }
 
 test "find_dir_vshrc_chain ancestor discovery skips HOME and startup loads ancestors for scripts" {
@@ -1919,6 +1924,7 @@ test "directory .vshrc registers a completer that unloads on cd out" {
         std.sys.Fs.make_dir_all("/home/u/work/proj1")?
         std.sys.Fs.make_dir_all("/tmp")?
         std.sys.write_text("/home/u/work/proj1/.vshrc", "register-completer \"projtool\" { |ctx| [\"p-one\", \"p-two\"] }\n")?
+        let _ = trust_vshrc_file("/home/u/.local/state/vsh", "/home/u/work/proj1/.vshrc")
         let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/tmp" }
         let out = eval_source(r#"
 let before = complete-line("projtool p-")
@@ -1934,5 +1940,284 @@ let an = $after | length
 println "AFTER:$an"
 "#, opts)?
         assert out.stdout == "BEFORE:0\nIN:p-one;IN:p-two;\nAFTER:0\n"
+    }
+}
+
+test "sha256_hex matches known vectors" {
+    assert sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "$IS_INTERACTIVE mirrors effective interactive state" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let ev1 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_interactive: true })
+        let o1 = ev1.eval_chunk("println \"$$IS_INTERACTIVE|$$host.IS_INTERACTIVE\"\n")?
+        assert o1.stdout == "true|true\n"
+
+        let ev2 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        let o2 = ev2.eval_chunk("println \"$$IS_INTERACTIVE|$$host.IS_INTERACTIVE\"\n")?
+        assert o2.stdout == "false|false\n"
+
+        // Non-interactive suppresses interactivity even when interactive was requested.
+        let ev3 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_interactive: true, non_interactive: true })
+        let o3 = ev3.eval_chunk("println \"$$IS_INTERACTIVE|$$host.IS_INTERACTIVE\"\n")?
+        assert o3.stdout == "false|false\n"
+
+        check_source("println \"$$IS_INTERACTIVE\"\n")?
+    }
+}
+
+test "untrusted directory .vshrc is skipped in non-interactive mode with notice" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/work/proj")?
+        std.sys.write_text("/home/u/work/proj/.vshrc", "export PROJ_ENV := \"loaded\"\n")?
+
+        // Scripts (non-interactive) never prompt and never load untrusted dir rc.
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj" }
+        let out = eval_source(r#"println "$(is-undefined($PROJ_ENV))""#, opts)?
+        assert out.stdout == "true\n"
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err.contains("skipping untrusted .vshrc at /home/u/work/proj/.vshrc")
+        assert err.contains("(run 'vsh trust <path>' or pass --allow-dir-rc)")
+
+        // Interactive + non-interactive flag: still skipped, no prompt bytes consumed.
+        std.sys.Stdio.Capture.feed_text("t\n")
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj", is_interactive: true, non_interactive: true })
+        ev.run_startup_files()
+        let o2 = ev.eval_chunk("println \"$$(is-undefined($$PROJ_ENV))\"\n")?
+        assert o2.stdout == "true\n"
+        assert std.sys.Stdio.Capture.stdin_left() == 2u64
+
+        // --allow-dir-rc loads it without trust.
+        let opts3 = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj", allow_dir_rc: true }
+        let out3 = eval_source("println \"$$PROJ_ENV\"\n", opts3)?
+        assert out3.stdout == "loaded\n"
+    }
+}
+
+test "modified directory .vshrc invalidates trust until re-trusted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/work/proj")?
+        std.sys.write_text("/home/u/work/proj/.vshrc", "export PROJ_ENV := \"v1\"\n")?
+        assert trust_vshrc_file("/home/u/.local/state/vsh", "/home/u/work/proj/.vshrc")
+
+        let opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj" }
+        let out1 = eval_source("println \"$$PROJ_ENV\"\n", opts)?
+        assert out1.stdout == "v1\n"
+
+        // Any modification changes the SHA-256 and invalidates trust.
+        std.sys.write_text("/home/u/work/proj/.vshrc", "export PROJ_ENV := \"v2\"\n")?
+        let out2 = eval_source("println \"$$(is-undefined($$PROJ_ENV))\"\n", opts)?
+        assert out2.stdout == "true\n"
+
+        assert trust_vshrc_file("/home/u/.local/state/vsh", "/home/u/work/proj/.vshrc")
+        let out3 = eval_source("println \"$$PROJ_ENV\"\n", opts)?
+        assert out3.stdout == "v2\n"
+    }
+}
+
+test "trust store persists entries and untrust removes them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/work/proj")?
+        std.sys.write_text("/home/u/work/proj/.vshrc", "export PROJ_ENV := \"x\"\n")?
+        let state_dir = "/home/u/.local/state/vsh"
+        let path = "/home/u/work/proj/.vshrc"
+
+        assert !load_trusted_rcs(state_dir).contains(path)
+        assert trust_vshrc_file(state_dir, path)
+        let entries = load_trusted_rcs(state_dir)
+        assert entries.contains(path)
+        let expected_hash = sha256_hex(std.bytes.of_str("export PROJ_ENV := \"x\"\n"))
+        assert entries.lookup(path) == .Some(expected_hash.clone())
+
+        let raw = std.sys.Fs.read_text(trusted_rc_store_path(state_dir))?
+        assert raw.contains(path)
+        assert raw.contains(expected_hash)
+
+        assert untrust_vshrc_file(state_dir, path)
+        assert !load_trusted_rcs(state_dir).contains(path)
+    }
+}
+
+test "interactive trust prompt t/o/d/view/EOF via Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let state_dir = "/home/u/.local/state/vsh"
+
+        // [t]rust: loads and persists.
+        std.sys.Fs.make_dir_all("/home/u/work/proj-t")?
+        std.sys.write_text("/home/u/work/proj-t/.vshrc", "export P_T := \"t-loaded\"\n")?
+        std.sys.Stdio.Capture.feed_text("t\n")
+        let ev_t = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj-t", is_interactive: true })
+        ev_t.run_startup_files()
+        let o_t = ev_t.eval_chunk("println \"$$P_T\"\n")?
+        assert o_t.stdout == "t-loaded\n"
+        assert load_trusted_rcs(state_dir).contains("/home/u/work/proj-t/.vshrc")
+        let cap_t = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert cap_t.contains("Untrusted .vshrc at /home/u/work/proj-t/.vshrc")
+
+        // [o]nce: loads for this session only, nothing persisted.
+        std.sys.Fs.make_dir_all("/home/u/work/proj-o")?
+        std.sys.write_text("/home/u/work/proj-o/.vshrc", "export P_O := \"o-loaded\"\n")?
+        std.sys.Stdio.Capture.feed_text("o\n")
+        let ev_o = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj-o", is_interactive: true })
+        ev_o.run_startup_files()
+        let o_o = ev_o.eval_chunk("println \"$$P_O\"\n")?
+        assert o_o.stdout == "o-loaded\n"
+        assert !load_trusted_rcs(state_dir).contains("/home/u/work/proj-o/.vshrc")
+
+        // [d]eny: skipped, and a second sync in the same session does not re-prompt.
+        std.sys.Fs.make_dir_all("/home/u/work/proj-d")?
+        std.sys.write_text("/home/u/work/proj-d/.vshrc", "export P_D := \"d-loaded\"\n")?
+        std.sys.Stdio.Capture.feed_text("d\n")
+        let ev_d = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj-d", is_interactive: true })
+        ev_d.run_startup_files()
+        let o_d = ev_d.eval_chunk("println \"$$(is-undefined($$P_D))\"\n")?
+        assert o_d.stdout == "true\n"
+        assert std.sys.Stdio.Capture.stdin_left() == 0u64
+
+        // [v]iew prints the file and re-prompts; then [o]nce loads it.
+        std.sys.Fs.make_dir_all("/home/u/work/proj-v")?
+        std.sys.write_text("/home/u/work/proj-v/.vshrc", "export P_V := \"v-loaded\"\n")?
+        std.sys.Stdio.Capture.feed_text("v\no\n")
+        let ev_v = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj-v", is_interactive: true })
+        ev_v.run_startup_files()
+        let o_v = ev_v.eval_chunk("println \"$$P_V\"\n")?
+        assert o_v.stdout == "v-loaded\n"
+        let cap_v = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert cap_v.contains("export P_V")
+
+        // EOF at the prompt denies.
+        std.sys.Fs.make_dir_all("/home/u/work/proj-e")?
+        std.sys.write_text("/home/u/work/proj-e/.vshrc", "export P_E := \"e-loaded\"\n")?
+        let ev_e = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/proj-e", is_interactive: true })
+        ev_e.run_startup_files()
+        let o_e = ev_e.eval_chunk("println \"$$(is-undefined($$P_E))\"\n")?
+        assert o_e.stdout == "true\n"
+    }
+}
+
+test "secret clear zeroizes the variable in place (method and builtin)" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+var sec1 = secret("top-secret-1")
+let cleared1 = sec1.clear()
+println "M:$(unprotect $sec1)|$(length($sec1))"
+var sec2 = secret("top-secret-2")
+clear-all $sec2
+println "B:$(unprotect $sec2)|$(length($sec2))"
+"#, test_opts())?
+        assert out.stdout == "M:|0\nB:|0\n"
+    }
+}
+
+test "pkg spec validation rejects unsafe urls names subpaths and versions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        assert is_safe_git_url("https://github.com/owner/repo.git")
+        assert is_safe_git_url("git@github.com:owner/repo.git")
+        assert !is_safe_git_url("-oProxyCommand=touch_x")
+        assert !is_safe_git_url("ext::sh -c id")
+        assert !is_safe_git_url("file:///etc/passwd")
+        assert !is_safe_git_url("")
+
+        assert is_valid_pkg_name("mod1")
+        assert !is_valid_pkg_name("../evil")
+        assert !is_valid_pkg_name("-evil")
+        assert !is_valid_pkg_name("a/b")
+
+        assert is_valid_pkg_subpath("lib/mod1")
+        assert is_valid_pkg_subpath("")
+        assert !is_valid_pkg_subpath("../escape")
+        assert !is_valid_pkg_subpath("a/../../b")
+        assert !is_valid_pkg_subpath("/abs/path")
+
+        assert is_valid_pkg_version("v1.2.0")
+        assert !is_valid_pkg_version("-exec=evil")
+        assert !is_valid_pkg_version("../../evil")
+
+        let bad_url = try {
+            let _s = parse_pkg_spec("ext::sh -c id", "", "")?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert bad_url
+
+        let bad_sub = try {
+            let _s2 = parse_pkg_spec("gh:owner/repo", "../escape", "")?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert bad_sub
+
+        let bad_name = try {
+            let _s3 = parse_pkg_spec("gh:owner/repo", "", "../evil")?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert bad_name
+
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let code = run_pkg_cli(["remove", "../evil"])
+        assert code == 2u8
+    }
+}
+
+test "winreg key and type validation rejects unsafe inputs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        assert is_valid_reg_key("HKEY_CURRENT_USER\\Software\\App")
+        assert !is_valid_reg_key("/remote")
+        assert !is_valid_reg_key("-t")
+        assert !is_valid_reg_key("\\remote\\HKLM")
+        assert !is_valid_reg_key("")
+
+        assert is_valid_reg_type("REG_DWORD")
+        assert is_valid_reg_type("reg_sz")
+        assert is_valid_reg_type("REG_MULTI_SZ")
+        assert !is_valid_reg_type("REG_EVIL")
+        assert !is_valid_reg_type("")
+
+        let bad_key = try {
+            let _r = eval_winreg_op("reg-get", [Value.Str("/evil")], .None, .None, .None)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("unsafe registry key"),
+            _ => false,
+        }
+        assert bad_key
+
+        let bad_type = try {
+            let _r2 = eval_winreg_op("reg-set", [Value.Str("HKEY_CURRENT_USER\\Software\\App")], .Some("val"), .Some("REG_EVIL"), .Some(Value.Str("v")))?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("unsupported registry value type"),
+            _ => false,
+        }
+        assert bad_type
+    }
+}
+
+test "parse-yaml handles 500 records quickly (perf regression)" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let out = eval_source(r#"
+import std/yaml
+var src := ""
+for i in 0..500 {
+  $src += "- id: $i\n  name: user$i\n  value: $i\n"
+}
+let docs = parse-yaml($src)
+println "$(length($docs)):$($docs[0].name):$($docs[499].name):$($docs[499].value)"
+"#, test_opts())?
+        assert out.stdout == "500:user0:user499:499\n"
     }
 }

@@ -146,6 +146,46 @@ pub fn parse_reg_query_output(stdout: str) -> Value {
     Value.Record(out)
 }
 
+/// Returns `true` when `key` is a safe local registry key path for `reg.exe`:
+/// non-empty and not starting with `/`, `-`, or `\` (the latter two would be
+/// parsed as switches or a UNC remote-registry path by `reg.exe`).
+pub fn is_valid_reg_key(key: str) -> bool {
+    let k = key.trim()
+    if k.is_empty() {
+        return false
+    }
+    if k.starts_with("/") || k.starts_with("-") || k.starts_with("\\") {
+        return false
+    }
+    if has_nul_byte(k) {
+        return false
+    }
+    true
+}
+
+/// Returns `true` when `reg_type` is on the `reg.exe /t` allowlist
+/// (`REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_DWORD`, `REG_QWORD`,
+/// `REG_BINARY`, `REG_NONE`); comparison is ASCII case-insensitive.
+pub fn is_valid_reg_type(reg_type: str) -> bool {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..reg_type.len() {
+        let b = reg_type.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let t = buf.to_str() catch { std.Malformed { .. } => "" }
+    t == "REG_SZ"
+        || t == "REG_EXPAND_SZ"
+        || t == "REG_MULTI_SZ"
+        || t == "REG_DWORD"
+        || t == "REG_QWORD"
+        || t == "REG_BINARY"
+        || t == "REG_NONE"
+}
+
 priv fn run_reg_cmd(op: str, reg_args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process } fails { VshError } {
     let cmd = neotales.exec.Command.new("reg").args(reg_args)
     try {
@@ -171,14 +211,25 @@ pub fn eval_winreg_op(
     type_opt: Option<str>,
     value_opt: Option<Value>,
 ) -> Value needs { std.sys.Process } fails { VshError } {
-    if neotales.os.env.Platform.host() != .Windows {
-        fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} is only supported on Windows", trace: [] }
-    }
-
     if vals.is_empty() {
         fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} requires a registry key path", trace: [] }
     }
     let key = Value.to_text(vals[0u64].clone())
+
+    if !is_valid_reg_key(key.clone()) {
+        fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: unsafe registry key path (must be a local key not starting with '/', '-', or '\\')", trace: [] }
+    }
+    if op == "reg-set" {
+        if type_opt is .Some(t) {
+            if !t.is_empty() && !is_valid_reg_type(t.clone()) {
+                fail .RuntimeError { code: 1i64, message: "std/winreg: reg-set: unsupported registry value type (allowlist: REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_DWORD, REG_QWORD, REG_BINARY, REG_NONE)", trace: [] }
+            }
+        }
+    }
+
+    if neotales.os.env.Platform.host() != .Windows {
+        fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} is only supported on Windows", trace: [] }
+    }
 
     if op == "reg-get" {
         let vname = if name_opt is .Some(n) {

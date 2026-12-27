@@ -95,7 +95,7 @@ test "repl loads directory-scoped .vshrc at startup and unloads it on cd out" {
         std.sys.Fs.make_dir_all("/tmp")?
         std.sys.write_text("/home/u/work/project1/.vshrc", "export PROJ1_ENV := \"p1\"\nlet proj1_var := \"p1-var\"\nfn proj1-fn() string { \"p1-fn\" }\n")?
         std.sys.Stdio.Capture.feed_text("println \"$$PROJ1_ENV-$$proj1_var-$$(proj1-fn())\"\ncd /tmp\nprintln \"$$PROJ1_ENV\"\nexit\n")
-        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/project1", script_args: [], is_interactive: true }
+        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/home/u/work/project1", script_args: [], is_interactive: true, allow_dir_rc: true }
         let code = run_repl(opts)
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }

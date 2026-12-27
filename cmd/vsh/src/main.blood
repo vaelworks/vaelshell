@@ -24,6 +24,18 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         return run_test_cli(rest)
     }
 
+    if !args.is_empty() && args[0] == "trust" {
+        let rest: Vec<str> = []
+        for idx in 1..args.len() { rest.push(args[idx].clone()) }
+        return run_trust_cli(rest, false)
+    }
+
+    if !args.is_empty() && args[0] == "untrust" {
+        let rest: Vec<str> = []
+        for idx in 1..args.len() { rest.push(args[idx].clone()) }
+        return run_trust_cli(rest, true)
+    }
+
     let opts = vaelshell.engine.RunOptions.default()
     let mode = ""
     let target = ""
@@ -32,7 +44,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>]\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly; directory-scoped\n.vshrc files still load unless --no-rc, --no-profile, or --clean is used.\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -67,6 +79,17 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         if a == "--clean" {
             opts.no_rc = true
             opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--noninteractive" || a == "--non-interactive" {
+            opts.is_interactive = false
+            opts.non_interactive = true
+            i += 1u64
+            continue
+        }
+        if a == "--allow-dir-rc" {
+            opts.allow_dir_rc = true
             i += 1u64
             continue
         }
@@ -127,7 +150,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     }
 
     if mode.is_empty() {
-        opts.is_interactive = true
+        if !opts.non_interactive {
+            opts.is_interactive = true
+        }
         return vaelshell.repl.run_repl(opts)
     }
 
@@ -220,6 +245,66 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     1u8
 }
 
+/// Handles `vsh trust [path]`, `vsh trust list`, and `vsh untrust [path]`:
+/// records or removes the SHA-256 fingerprint of a directory `.vshrc` in
+/// `<state_dir>/trusted.json` (path defaults to `./.vshrc`; a directory
+/// argument gets `/.vshrc` appended when that file exists).
+priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let env_map: Map<str, str> = Map.new()
+    for p in neotales.os.env.vars_lossy() {
+        env_map.insert(p.0.clone(), p.1.clone())
+    }
+    let state_dir = vaelshell.engine.resolve_state_dir(env_map.clone())
+    let cwd = env_map.lookup("PWD") ?? "."
+
+    if !args.is_empty() && (args[0u64] == "--help" || args[0u64] == "-h") {
+        write_out("Usage:\n  vsh trust [path]       Trust a directory .vshrc (default ./.vshrc) by SHA-256 fingerprint\n  vsh trust list         List trusted .vshrc paths and hashes\n  vsh untrust [path]     Remove a directory .vshrc from the trusted store\n\nTrusted entries live in <state_dir>/trusted.json and let that exact file\ncontent load automatically; any modification invalidates the trust.\n")
+        return 0u8
+    }
+
+    if !untrust && !args.is_empty() && args[0u64] == "list" {
+        let entries = vaelshell.engine.load_trusted_rcs(state_dir)
+        let paths: Vec<str> = []
+        for k in entries.keys_view() {
+            paths.push(k.clone())
+        }
+        let sorted = vaelshell.engine.sort_strings(paths)
+        for p in sorted {
+            let h = entries.lookup(p.clone()) ?? ""
+            write_out("${p}  ${h}\n")
+        }
+        return 0u8
+    }
+
+    let raw_path = if args.is_empty() { "./.vshrc" } else { args[0u64].clone() }
+    let path = raw_path.clone()
+    if !path.ends_with(".vshrc") {
+        let joined = std.path.join(path.clone(), ".vshrc")
+        let joined_exists = std.sys.Fs.exists(joined.clone()) catch { std.sys.IoError { .. } => false }
+        if joined_exists {
+            path = joined
+        }
+    }
+    let canon = vaelshell.engine.canonical_rc_path(cwd.clone(), path.clone())
+
+    if untrust {
+        let ok = vaelshell.engine.untrust_vshrc_file(state_dir, canon.clone())
+        if ok {
+            write_out("untrusted ${canon}\n")
+            return 0u8
+        }
+        write_err("vsh untrust: failed to update trusted store\n")
+        return 1u8
+    }
+    let ok = vaelshell.engine.trust_vshrc_file(state_dir, canon.clone())
+    if ok {
+        write_out("trusted ${canon}\n")
+        return 0u8
+    }
+    write_err("vsh trust: cannot read '${canon}'\n")
+    1u8
+}
+
 priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let opts = opts_in.clone()
     let line_parts: Vec<str> = []
@@ -229,7 +314,7 @@ priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -
     while i < args.len() {
         let a = args[i].clone()
         if a == "--help" || a == "-h" {
-            write_out("Usage: vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile|--login|--rc <file>]\n\nPrint completion candidates for <line> (one candidate text per line, or a JSON array with --json), after loading startup and directory .vshrc files unless suppressed.\n")
+            write_out("Usage: vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile|--login|--rc <file>|--allow-dir-rc|--noninteractive]\n\nPrint completion candidates for <line> (one candidate text per line, or a JSON array with --json), after loading startup and trusted directory .vshrc files unless suppressed. Completion never prompts: untrusted directory .vshrc files are skipped unless --allow-dir-rc is passed.\n")
             return 0u8
         }
         if a == "--json" {
@@ -268,6 +353,17 @@ priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -
         if a == "--clean" {
             opts.no_rc = true
             opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--noninteractive" || a == "--non-interactive" {
+            opts.is_interactive = false
+            opts.non_interactive = true
+            i += 1u64
+            continue
+        }
+        if a == "--allow-dir-rc" {
+            opts.allow_dir_rc = true
             i += 1u64
             continue
         }
@@ -315,6 +411,9 @@ priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -
     let line = std.text.join(line_parts, " ")
     let cursor = cursor_opt ?? line.len()
     opts.is_interactive = true
+    // Completion must never block on a trust prompt: untrusted directory
+    // .vshrc files are skipped (trusted ones and --allow-dir-rc still load).
+    opts.non_interactive = true
     let ev = vaelshell.engine.Evaluator.new(opts)
     ev.run_startup_files()
     let cands = ev.complete_input(line.clone(), cursor)

@@ -210,53 +210,162 @@ pub fn parse_yaml_value(text: str) -> Value fails { VshError } {
     Value.Null
 }
 
+/// Converts the YAML node subtree rooted at `id` into a `Value`.
+///
+/// Iterative post-order walk with an explicit stack and per-node results
+/// keyed by tape index: every node is visited once and `doc` stays a single
+/// borrowed local (no recursive helper passing the `Doc` by value), which
+/// keeps conversion linear in the node count. The previous recursive
+/// conversion re-cloned the document at every nesting level and took
+/// exponential time on sequences of mappings past ~30 records.
 priv fn yaml_node_to_vsh(doc: yaml.Doc, id: yaml.NodeId) -> Value {
-    match doc.kind(id) {
-        .Doc => {
-            if doc.first_child(id) is .Some(ch) {
-                return yaml_node_to_vsh(doc, ch)
-            }
-            Value.Null
-        },
-        .Alias => {
-            if doc.resolve(id) is .Some(target) {
-                return yaml_node_to_vsh(doc, target)
-            }
-            Value.Null
-        },
-        .Scalar => {
-            if doc.is_null(id) { return Value.Null }
-            if doc.as_bool(id) is .Some(b) { return Value.Bool(b) }
-            if doc.as_i64(id) is .Some(n) { return Value.Long(n) }
-            if doc.as_f64(id) is .Some(f) { return Value.Double(f) }
-            if doc.as_str(id) is .Some(s) { return Value.Str(s) }
-            Value.Null
-        },
-        .Seq => {
-            let items: Vec<Value> = []
-            let cur = doc.first_child(id)
-            while cur is .Some(cid) {
-                items.push(yaml_node_to_vsh(doc, cid))
-                cur = doc.next_sibling(cid)
-            }
-            Value.List(items)
-        },
-        .Map => {
-            let m: Map<str, Value> = Map.new()
-            let cur = doc.first_child(id)
-            while cur is .Some(kid) {
-                let k = doc.as_str(kid) ?? ""
-                let v_opt = doc.next_sibling(kid)
-                if v_opt is .Some(vid) {
-                    m.insert(move k, yaml_node_to_vsh(doc, vid))
-                    cur = doc.next_sibling(vid)
-                } else {
-                    cur = .None
-                }
-            }
-            Value.Record(m)
-        },
+    let count = doc.node_count()
+    let root_idx = id.idx.to_u64()
+    if count == 0u64 || root_idx >= count {
+        return Value.Null
     }
+    let results: Vec<Value> = []
+    let done: Vec<bool> = []
+    for _ in 0..count {
+        results.push(Value.Null)
+        done.push(false)
+    }
+
+    // Stack entries are (tape index, expanded); an expanded entry combines
+    // the already-computed results of its direct children.
+    let stack: Vec<(u64, bool)> = []
+    stack.push((root_idx, false))
+    while !stack.is_empty() {
+        let popped: Option<(u64, bool)> = try {
+            Option.Some(stack.pop()?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let Some((idx, expanded)) = popped else { break }
+        if idx >= count || done[idx] {
+            continue
+        }
+        let nid = yaml.NodeId { idx: idx.to_u32() }
+
+        match doc.kind(nid) {
+            .Scalar => {
+                let v = if doc.is_null(nid) {
+                    Value.Null
+                } else if doc.as_bool(nid) is .Some(b) {
+                    Value.Bool(b)
+                } else if doc.as_i64(nid) is .Some(n) {
+                    Value.Long(n)
+                } else if doc.as_f64(nid) is .Some(f) {
+                    Value.Double(f)
+                } else if doc.as_str(nid) is .Some(s) {
+                    Value.Str(s)
+                } else {
+                    Value.Null
+                }
+                results[idx] = v
+                done[idx] = true
+            },
+            .Alias => {
+                match doc.resolve(nid) {
+                    .Some(target) => {
+                        let tidx = target.idx.to_u64()
+                        if tidx < count && done[tidx] {
+                            results[idx] = results[tidx].clone()
+                            done[idx] = true
+                        } else if expanded {
+                            results[idx] = Value.Null
+                            done[idx] = true
+                        } else if tidx < count && tidx != idx {
+                            stack.push((idx, true))
+                            stack.push((tidx, false))
+                        } else {
+                            results[idx] = Value.Null
+                            done[idx] = true
+                        }
+                    },
+                    .None => {
+                        results[idx] = Value.Null
+                        done[idx] = true
+                    },
+                }
+            },
+            .Doc => {
+                if !expanded {
+                    stack.push((idx, true))
+                    if doc.first_child(nid) is .Some(ch) {
+                        let cidx = ch.idx.to_u64()
+                        if cidx < count {
+                            stack.push((cidx, false))
+                        }
+                    }
+                } else {
+                    if doc.first_child(nid) is .Some(ch) {
+                        let cidx = ch.idx.to_u64()
+                        if cidx < count && done[cidx] {
+                            results[idx] = results[cidx].clone()
+                        }
+                    }
+                    done[idx] = true
+                }
+            },
+            .Seq => {
+                if !expanded {
+                    stack.push((idx, true))
+                    let cur = doc.first_child(nid)
+                    while cur is .Some(cid) {
+                        let cidx = cid.idx.to_u64()
+                        if cidx < count {
+                            stack.push((cidx, false))
+                        }
+                        cur = doc.next_child(nid, cid)
+                    }
+                } else {
+                    let items: Vec<Value> = []
+                    let cur = doc.first_child(nid)
+                    while cur is .Some(cid) {
+                        let cidx = cid.idx.to_u64()
+                        if cidx < count {
+                            items.push(results[cidx].clone())
+                        }
+                        cur = doc.next_child(nid, cid)
+                    }
+                    results[idx] = Value.List(items)
+                    done[idx] = true
+                }
+            },
+            .Map => {
+                if !expanded {
+                    stack.push((idx, true))
+                    let cur = doc.first_child(nid)
+                    while cur is .Some(cid) {
+                        let cidx = cid.idx.to_u64()
+                        if cidx < count {
+                            stack.push((cidx, false))
+                        }
+                        cur = doc.next_child(nid, cid)
+                    }
+                } else {
+                    let m: Map<str, Value> = Map.new()
+                    let cur = doc.first_child(nid)
+                    while cur is .Some(kid) {
+                        let k = doc.as_str(kid) ?? ""
+                        let v_opt = doc.next_child(nid, kid)
+                        if v_opt is .Some(vid) {
+                            let vidx = vid.idx.to_u64()
+                            let vv = if vidx < count { results[vidx].clone() } else { Value.Null }
+                            m.insert(move k, vv)
+                            cur = doc.next_child(nid, vid)
+                        } else {
+                            cur = .None
+                        }
+                    }
+                    results[idx] = Value.Record(m)
+                    done[idx] = true
+                }
+            },
+        }
+    }
+    results[root_idx].clone()
 }
 
 pub fn stringify_yaml_value(v: Value) -> str {

@@ -561,7 +561,7 @@ import std/json@^0.1.0                    // validates current vsh engine SemVer
 
 Each startup file runs in the current evaluator with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at it (restored afterwards); errors are reported on stderr and never crash the shell. System-level and user-level files both run when present (system first, then user).
 
-**Scripts stay clean by default (profile/global rc):** `vsh <file.vsh>` and `vsh -c ...` load neither profile nor the global interactive rc unless `--login` or `--rc <file>` is passed explicitly — but directory-scoped `.vshrc` files **do** load for scripts and `-c` by default (see below) unless `--no-rc`, `--no-profile`, or `--clean` is used.
+**Scripts stay clean by default (profile/global rc):** `vsh <file.vsh>` and `vsh -c ...` load neither profile nor the global interactive rc unless `--login` or `--rc <file>` is passed explicitly. Directory-scoped `.vshrc` files are considered for scripts and `-c` too, but only load when trusted (see the trust policy below) unless `--no-rc`, `--no-profile`, or `--clean` is used.
 
 ### Directory-scoped `.vshrc` files (direnv-style)
 
@@ -571,15 +571,30 @@ On startup and on every directory change (`cd`, `pushd`, `popd`), `vsh` synchron
 - **Loading:** newly applicable layers are sourced outermost → innermost, on top of any login profile / interactive rc, with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at the `.vshrc` while it runs (errors are reported on stderr without aborting). This applies to the interactive REPL, `vsh <file.vsh>` / `vsh run <file.vsh>`, and `vsh -c ...` alike — a child directory inherits its ancestors' layers, and the innermost layer wins on conflicts.
 - **Unloading:** when a directory (or branch) is left, its layers unload innermost-first (LIFO). Everything the `.vshrc` changed — exported environment variables, variables, functions, aliases, and completers registered with `register-completer` — is rolled back to its pre-load state: keys it added are removed, and keys it shadowed get their previous values back. Moving into a child or sibling subdirectory keeps the common ancestor layers loaded and only loads/unloads the differing tail of the chain. A project `.vshrc` can thus register project-specific CLI/function completers that cleanly unload on `cd` out.
 - **Opt-out:** directory `.vshrc` loading/unloading is skipped entirely while `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, or `--clean` (both) is active.
+- **Trust:** before a directory `.vshrc` is sourced, its SHA-256 (pure-Blood `sha256_hex`) must be trusted — see below. Untrusted layers are recorded as empty layers (nothing sourced, nothing to roll back) so the layer stack stays consistent.
 
 ```sh
 mkdir -p ~/work/app/sub
 printf 'export APP_ENV := "dev"\nlet app_var := "app"\n' > ~/work/app/.vshrc
-cd ~/work/app/sub   # APP_ENV=dev, $app_var == "app" (ancestor .vshrc loaded)
+cd ~/work/app/sub   # APP_ENV=dev, $app_var == "app" (ancestor .vshrc loaded; interactive prompt on first use)
 cd /tmp             # both unloaded and rolled back
-vsh -c 'println "$APP_ENV"'          # run inside ~/work/app: prints dev
+vsh trust ~/work/app
+vsh -c 'println "$APP_ENV"'          # run inside ~/work/app: prints dev (trusted)
 vsh --clean -c 'println "$APP_ENV"'  # prints undefined
 ```
+
+### Directory `.vshrc` trust store
+
+System config (`/etc/vsh/*`, `%ProgramData%/vsh/*`) and user config (`$VSH_CONFIG_DIR/*`, `$XDG_CONFIG_HOME/vsh/*`, `~/.config/vsh/*`, `~/.vshrc`, `~/.profile.vsh`, `~/.logout.vsh`) are **always trusted** and never prompt. A project `<dir>/.vshrc` loads only when one of these applies, checked in order:
+
+1. `<state_dir>/trusted.json` maps the file's canonical path to its current SHA-256 hex digest (any modification invalidates the entry until re-trusted).
+2. `--allow-dir-rc` was passed (`RunOptions.allow_dir_rc`).
+3. The user already answered `[o]nce`/`[t]rust` for this path in this session.
+4. The user already denied this path in this session → skip silently.
+5. Interactive (`$IS_INTERACTIVE`, i.e. `is_interactive && !non_interactive`): prompt `Untrusted .vshrc at <path>. [t]rust / [o]nce / [v]iew / [d]eny?` on stdout and read one line from stdin (byte-wise, so piped REPL input after the answer is preserved): `v`/`view` prints the file and re-prompts; `t`/`trust` persists path → SHA-256 to `trusted.json` and loads; `o`/`once` loads for this session only; anything else (including EOF) denies for this session.
+6. Non-interactive (`vsh -c`, `vsh run`, `vsh complete`, CI, agents): never block on a prompt — skip the file and print one notice line to stderr: `vsh: skipping untrusted .vshrc at <path> (run 'vsh trust <path>' or pass --allow-dir-rc)`.
+
+Manage the store with `vsh trust [path]` (defaults to `./.vshrc`; a directory argument gets `/.vshrc` appended), `vsh trust list`, and `vsh untrust [path]`. The store is a plain JSON object mapping canonical paths to hex digests under `$host.STATE_DIR`, so it can be inspected or edited by hand.
 
 ### CLI flags
 
@@ -590,8 +605,11 @@ vsh --clean -c 'println "$APP_ENV"'  # prints undefined
 | `--no-rc`, `--norc` | Do not source any rc file (also skips directory-scoped `.vshrc` files) |
 | `--no-profile`, `--noprofile` | Do not source profile/logout files (also skips directory-scoped `.vshrc` files) |
 | `--clean` | Shorthand for `--no-rc --no-profile` |
+| `--noninteractive`, `--non-interactive` | Never prompt: forces non-interactive mode (`$IS_INTERACTIVE` false) and skips untrusted directory `.vshrc` files even on a TTY |
+| `--allow-dir-rc` | Load directory `.vshrc` files without trust for this run |
+| `trust` / `untrust` | `vsh trust [path]`, `vsh trust list`, `vsh untrust [path]` — manage the SHA-256 trust store (see above) |
 
-Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty). The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`.
+Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `non_interactive`, `allow_dir_rc`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty). The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`. The effective interactive state is also exposed as the top-level read-only `$IS_INTERACTIVE` variable (bool), mirroring `$host.IS_INTERACTIVE`.
 
 ### `vsh complete` (shell completion integration)
 
@@ -643,4 +661,4 @@ vsh --login script.vsh # script that explicitly opts into profile loading
 - [ ] **Code signing & signed-only execution policy:**
   - Sign individual `.vsh` scripts and `module.vshm` module bundles (verifying `module.vshm` + all listed `files`).
   - Enforce a signed-only execution policy (e.g. `AllSigned` / `--require-signed` / system policy config) that refuses to run or `import`/`source` any unsigned or tampered script/module.
-  - Trusted public-key / keyring management (`vsh trust ...` / `vsh sign ...`), backed by audited cryptography (do not rely on Blood's pre-alpha unaudited `std.crypto`).
+  - Trusted public-key / keyring management (`vsh sign ...`), backed by audited cryptography (do not rely on Blood's pre-alpha unaudited `std.crypto`). (The SHA-256 `.vshrc` trust store in §10 is implemented as a stop-gap, not code signing.)

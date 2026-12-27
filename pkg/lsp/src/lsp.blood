@@ -241,7 +241,16 @@ priv fn find_header_end(buf: Vec<u8>) -> Option<u64> {
     .None
 }
 
-priv fn parse_content_length(header_block: str) -> Option<u64> {
+/// Maximum accepted LSP `Content-Length` (16 MiB). Larger, negative, or
+/// overflowing values are rejected cleanly instead of risking OOM or
+/// `u64` overflow in the framing arithmetic.
+pub const MAX_CONTENT_LENGTH: u64 = 16777216u64
+
+/// Parses the `Content-Length` header from an LSP header block, returning
+/// `Some(n)` only when `n` parses as a `u64` within
+/// [[MAX_CONTENT_LENGTH]]; negative, overflowing, malformed, and oversized
+/// values all yield `None` (the header is then discarded).
+pub fn parse_content_length(header_block: str) -> Option<u64> {
     let lines = header_block.split("\n")
     for raw_line in lines {
         let line = raw_line.trim()
@@ -254,7 +263,15 @@ priv fn parse_content_length(header_block: str) -> Option<u64> {
                 std.Malformed { .. } => Option.None,
                 std.Overflow { .. } => Option.None,
             }
-            return parsed
+            match parsed {
+                .Some(n) => {
+                    if n > MAX_CONTENT_LENGTH {
+                        return .None
+                    }
+                    return .Some(n)
+                },
+                .None => return .None,
+            }
         }
     }
     .None
@@ -445,7 +462,7 @@ priv fn build_completion_items(doc_src: str) -> Vec<vaelshell.engine.Value> {
 
     let globals = [
         "$$env", "$$host", "$$globals", "$$args",
-        "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE",
+        "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE", "$$IS_INTERACTIVE",
     ]
     for g in globals {
         items.push(make_completion_item(g.clone(), 6i64, "reserved global"))

@@ -125,6 +125,230 @@ pub fn resolve_history_file(env_vars: Map<str, str>) -> str {
     std.path.join(resolve_state_dir(env_vars.clone()), "history")
 }
 
+/// Returns the trusted directory `.vshrc` store path (`<state_dir>/trusted.json`).
+pub fn trusted_rc_store_path(state_dir: str) -> str {
+    std.path.join(state_dir.clone(), "trusted.json")
+}
+
+/// Resolves `path` against `cwd` (when relative) and normalizes it, giving
+/// the canonical key used in the trusted `.vshrc` store.
+pub fn canonical_rc_path(cwd: str, path: str) -> str {
+    let p = path.clone()
+    let is_abs = p.starts_with("/") || (p.len() >= 2u64 && p.byte(1u64) == 58u8)
+    if is_abs {
+        return std.path.normalize(p)
+    }
+    if cwd.is_empty() || cwd == "." {
+        return std.path.normalize(p)
+    }
+    std.path.normalize(std.path.join(cwd.clone(), p))
+}
+
+/// Loads the trusted directory `.vshrc` entries (canonical path -> SHA-256
+/// hex digest) from `<state_dir>/trusted.json`, creating no state when the
+/// store is missing or malformed (an empty map is returned then).
+pub fn load_trusted_rcs(state_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let empty: Map<str, str> = Map.new()
+    let path = trusted_rc_store_path(state_dir)
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => Option.None,
+    }
+    let Some(text) = text_opt else { return empty }
+    if text.trim().is_empty() {
+        return empty
+    }
+    let val_opt: Option<Value> = try {
+        Option.Some(parse_json_value(text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match val_opt {
+        .Some(.Record(m)) => {
+            let out: Map<str, str> = Map.new()
+            for k in m.keys_view() {
+                match m.lookup(k.clone()) {
+                    .Some(.Str(v)) => {
+                        out.insert(k.clone(), v.clone())
+                    },
+                    _ => (),
+                }
+            }
+            out
+        },
+        _ => empty,
+    }
+}
+
+/// Persists trusted `.vshrc` entries (canonical path -> SHA-256 hex) to
+/// `<state_dir>/trusted.json`, creating the state directory when needed.
+/// Returns `true` on success.
+pub fn save_trusted_rcs(state_dir: str, entries: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if !state_dir.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(state_dir.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        if !made {
+            return false
+        }
+    }
+    let m: Map<str, Value> = Map.new()
+    for k in entries.keys_view() {
+        match entries.lookup(k.clone()) {
+            .Some(v) => {
+                m.insert(k.clone(), Value.Str(v.clone()))
+            },
+            .None => (),
+        }
+    }
+    let text = stringify_json_value(Value.Record(m))
+    try {
+        std.sys.write_text(trusted_rc_store_path(state_dir), text)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Hashes the file at `canonical_path` (SHA-256) and records it in the trust
+/// store under `<state_dir>/trusted.json`. Returns `false` when the file
+/// cannot be read or the store cannot be written.
+pub fn trust_vshrc_file(state_dir: str, canonical_path: str) -> bool needs { std.sys.Fs } {
+    let canon = std.path.normalize(canonical_path.clone())
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(canon.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let Some(bytes) = bytes_opt else { return false }
+    let hash = sha256_hex(bytes)
+    let entries = load_trusted_rcs(state_dir.clone())
+    entries.insert(canon, hash)
+    save_trusted_rcs(state_dir, entries)
+}
+
+/// Removes any trust entry for `canonical_path` from the trust store under
+/// `<state_dir>/trusted.json`. Returns `false` only when the store cannot
+/// be written.
+pub fn untrust_vshrc_file(state_dir: str, canonical_path: str) -> bool needs { std.sys.Fs } {
+    let canon = std.path.normalize(canonical_path.clone())
+    let entries = load_trusted_rcs(state_dir.clone())
+    let _ = entries.remove(canon)
+    save_trusted_rcs(state_dir, entries)
+}
+
+/// Lowercases ASCII letters in `s` (for trust-prompt answer matching).
+priv fn trust_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Reads one line from stdin byte-by-byte via `read_in_max(..., 1)` so any
+/// piped input following the answer (e.g. REPL lines) is never consumed.
+/// Returns the trimmed line, or `""` at EOF.
+priv fn read_trust_prompt_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n: u64 = try {
+            std.sys.Stdio.read_in_max(mut buf, 1u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let view = buf.view_of()
+        if view[view.len - 1u64] == 10u8 {
+            break
+        }
+    }
+    let raw = buf.to_str() catch { std.Malformed { .. } => "" }
+    raw.trim()
+}
+
+/// Decides whether the directory `.vshrc` at `file` may be loaded, applying
+/// the trust policy in order: persistent SHA-256 trust store hit,
+/// `--allow-dir-rc`, this session's prior trust answer, this session's prior
+/// denial, an interactive `[t]rust/[o]nce/[v]iew/[d]eny` prompt, and finally
+/// (non-interactive) a one-line skip notice on stderr. System and user
+/// config files never pass through here; they are always trusted.
+priv fn Evaluator.dir_rc_is_trusted(mut ev: Evaluator, file: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let canon = std.path.normalize(file.clone())
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(canon.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let Some(bytes) = bytes_opt else { return false }
+    let hash = sha256_hex(bytes.clone())
+
+    let trusted = load_trusted_rcs(ev.state_dir.clone())
+    match trusted.lookup(canon.clone()) {
+        .Some(h) => {
+            if h == hash {
+                return true
+            }
+        },
+        .None => (),
+    }
+    if ev.allow_dir_rc {
+        return true
+    }
+    if ev.session_trusted_rcs.contains(canon.clone()) {
+        return true
+    }
+    if ev.session_denied_rcs.contains(canon.clone()) {
+        return false
+    }
+
+    if ev.is_interactive && !ev.non_interactive {
+        let contents = std.text.from_utf8_lossy(bytes.clone())
+        while true {
+            let _ = try {
+                std.sys.Stdio.write_out(std.bytes.of_str("Untrusted .vshrc at ${canon}. [t]rust / [o]nce / [v]iew / [d]eny? "))?
+            } catch {
+                _ => (),
+            }
+            let answer = trust_ascii_lower(read_trust_prompt_line())
+            if answer == "v" || answer == "view" {
+                let _ = try {
+                    std.sys.Stdio.write_out(std.bytes.of_str("${contents}\n"))?
+                } catch {
+                    _ => (),
+                }
+                continue
+            }
+            if answer == "t" || answer == "trust" {
+                let entries = load_trusted_rcs(ev.state_dir.clone())
+                entries.insert(canon.clone(), hash.clone())
+                let _ = save_trusted_rcs(ev.state_dir.clone(), entries)
+                return true
+            }
+            if answer == "o" || answer == "once" {
+                ev.session_trusted_rcs.insert(canon.clone())
+                return true
+            }
+            ev.session_denied_rcs.insert(canon.clone())
+            return false
+        }
+    }
+
+    std.sys.Stdio.eprintln("vsh: skipping untrusted .vshrc at ${canon} (run 'vsh trust <path>' or pass --allow-dir-rc)")
+    false
+}
+
 /// Resolves the system-wide VaelShell configuration directory.
 ///
 /// On Windows this is `%ProgramData%/vsh` (defaulting to `C:/ProgramData/vsh`
@@ -651,6 +875,22 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
     while next < desired_dirs.len() {
         let dir = desired_dirs[next].clone()
         let file = std.path.join(dir.clone(), ".vshrc")
+        if !ev.dir_rc_is_trusted(file.clone()) {
+            // Untrusted directory `.vshrc`: record an empty layer so the
+            // active/desired prefix correspondence is preserved, but source
+            // nothing (and roll back nothing on unload).
+            ev.active_dir_rcs.push(DirRcLayer {
+                dir: dir.clone(),
+                file: file.clone(),
+                saved_env: Map.new(),
+                saved_vars: Map.new(),
+                saved_funcs: Map.new(),
+                saved_aliases: Map.new(),
+                saved_completers: Map.new(),
+            })
+            next += 1u64
+            continue
+        }
         let before_env = ev.env_vars.clone()
         let before_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
         let before_funcs = ev.funcs.clone()

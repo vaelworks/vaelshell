@@ -10,6 +10,8 @@ pub struct RunOptions {
     pub stream_stdout: bool = false,
     pub is_login: bool = false,
     pub is_interactive: bool = false,
+    pub non_interactive: bool = false,
+    pub allow_dir_rc: bool = false,
     pub no_rc: bool = false,
     pub no_profile: bool = false,
     pub custom_rc: str = "",
@@ -26,6 +28,8 @@ pub fn RunOptions.default() -> RunOptions {
         stream_stdout: false,
         is_login: false,
         is_interactive: false,
+        non_interactive: false,
+        allow_dir_rc: false,
         no_rc: false,
         no_profile: false,
         custom_rc: "",
@@ -105,6 +109,10 @@ pub struct Evaluator {
     pub tests: Vec<RegisteredTest>,
     pub is_login: bool,
     pub is_interactive: bool,
+    pub non_interactive: bool,
+    pub allow_dir_rc: bool,
+    priv session_trusted_rcs: Set<str>,
+    priv session_denied_rcs: Set<str>,
     pub no_rc: bool,
     pub no_profile: bool,
     pub custom_rc: str,
@@ -252,6 +260,10 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         tests: [],
         is_login: opts.is_login,
         is_interactive: opts.is_interactive,
+        non_interactive: opts.non_interactive,
+        allow_dir_rc: opts.allow_dir_rc,
+        session_trusted_rcs: Set.new(),
+        session_denied_rcs: Set.new(),
         no_rc: opts.no_rc,
         no_profile: opts.no_profile,
         custom_rc: opts.custom_rc.clone(),
@@ -259,7 +271,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         state_dir: st_dir,
         history_file: hist_file,
     }
-    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive), assigned: true })
+    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
     let sfile = if !opts.script_file.is_empty() { ev.resolve_user_path(opts.script_file) } else { "" }
     let sdir = if !sfile.is_empty() {
@@ -267,6 +279,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
     } else {
         ev.cwd.clone()
     }
+    ev.define_slot("IS_INTERACTIVE", Slot { kind: .Let, type_hint: .Some(.Named("bool")), value: Value.Bool(ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(sfile), assigned: true })
     ev.define_slot("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(sdir), assigned: true })
     ev.sync_globals_slot()
@@ -455,6 +468,39 @@ priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, val: Value) fails { V
         }
     }
     fail .RuntimeError { code: 1i64, message: "undeclared variable '${name}'", trace: [] }
+}
+
+/// Zeroizes the variable `name` in place: for a `Secret` slot the bytes held
+/// by the slot itself are overwritten with zeroes and cleared before the
+/// (now empty) secret is stored back, so no surviving copy of the secret
+/// bytes remains reachable through the variable. Returns the cleared value,
+/// or the current value unchanged when `name` is not a declared variable.
+priv fn Evaluator.clear_var_in_place(mut ev: Evaluator, name: str) -> Value fails { VshError } {
+    let idx = ev.scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if ev.scopes[idx].lookup(name) is .Some(slot) {
+            if slot.kind == .Const {
+                fail .RuntimeError { code: 1i64, message: "cannot clear const '${name}'", trace: [] }
+            }
+            let cleared = match slot.value.clone() {
+                .Secret { bytes, is_string } => {
+                    let raw = bytes
+                    for i in 0..raw.len() {
+                        raw[i] = 0u8
+                    }
+                    raw.clear()
+                    Value.Secret { bytes: raw, is_string: is_string }
+                },
+                other => clear_value(other),
+            }
+            let m = ev.scopes[idx].clone()
+            m.insert(name.clone(), Slot { kind: slot.kind, type_hint: slot.type_hint, value: cleared.clone(), assigned: true })
+            ev.scopes[idx] = m
+            return cleared
+        }
+    }
+    ev.lookup_var(name)
 }
 
 fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
@@ -1109,6 +1155,13 @@ fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -
             ev.eval_fn_call_expr(name, args, piped_in, builtin_only)?
         },
         .MethodCall { target, method, args } => {
+            if method == "clear" || method == "clear-all" {
+                match target.get() {
+                    .Ident(vname) => return ev.clear_var_in_place(vname)?,
+                    .DollarIdent(vname) => return ev.clear_var_in_place(vname)?,
+                    _ => (),
+                }
+            }
             let recv = ev.eval_expr(target.get(), .None)?
             ev.eval_method_call(recv, method, args)?
         },
@@ -2853,14 +2906,10 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         if !args.is_empty() {
             match args[0].clone() {
                 .Positional(.Ident(vname)) => {
-                    let cleared = clear_value(ev.lookup_var(vname))
-                    ev.assign_var(vname, cleared.clone())?
-                    return cleared
+                    return ev.clear_var_in_place(vname)?
                 },
                 .Positional(.DollarIdent(vname)) => {
-                    let cleared = clear_value(ev.lookup_var(vname))
-                    ev.assign_var(vname, cleared.clone())?
-                    return cleared
+                    return ev.clear_var_in_place(vname)?
                 },
                 .Positional(e) => return clear_value(ev.eval_expr(e, .None)?),
                 .Named { value, .. } => return clear_value(ev.eval_expr(value, .None)?),
@@ -5099,8 +5148,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     if name == "clear" || name == "clear-all" {
         if !var_names.is_empty() {
             if var_names[0].clone() is .Some(vn) {
-                let cleared = clear_value(ev.lookup_var(vn))
-                ev.assign_var(vn, cleared.clone())?
+                let cleared = ev.clear_var_in_place(vn)?
                 return .Some(cleared)
             }
         }

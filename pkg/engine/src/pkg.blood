@@ -127,11 +127,108 @@ pub fn parse_manifest_deps(manifest_val: Value) -> Vec<ModuleDep> fails { VshErr
     out
 }
 
+/// Returns `true` when `url` is safe to pass to `git clone`: non-empty, no
+/// leading `-` (option injection), no `ext::` transport (arbitrary command
+/// execution), no `file://` scheme (local-clone smuggling; local path
+/// dependencies use the `path` dep type instead), and no whitespace or
+/// control characters anywhere.
+pub fn is_safe_git_url(url: str) -> bool {
+    let u = url.trim()
+    if u.is_empty() {
+        return false
+    }
+    if u.starts_with("-") {
+        return false
+    }
+    if u.starts_with("ext::") {
+        return false
+    }
+    if u.starts_with("file://") {
+        return false
+    }
+    for i in 0..u.len() {
+        if u.byte(i) <= 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `name` is a safe module directory name: a single
+/// non-empty path segment that is not `.`/`..`, does not start with `-`,
+/// `/`, or `\`, and contains no path separators or `..`.
+pub fn is_valid_pkg_name(name: str) -> bool {
+    let n = name.trim()
+    if n.is_empty() || n == "." || n == ".." {
+        return false
+    }
+    if n.starts_with("-") || n.starts_with("/") || n.starts_with("\\") {
+        return false
+    }
+    if n.contains("/") || n.contains("\\") {
+        return false
+    }
+    if n.contains("..") {
+        return false
+    }
+    true
+}
+
+/// Returns `true` when `subpath` is a safe relative subpath inside a cloned
+/// repository: empty (whole repo) is allowed; absolute paths, drive-letter
+/// paths, empty segments, and `..` segments are rejected.
+pub fn is_valid_pkg_subpath(subpath: str) -> bool {
+    let s = subpath.trim()
+    if s.is_empty() {
+        return true
+    }
+    if s.starts_with("/") || s.starts_with("\\") {
+        return false
+    }
+    if s.len() >= 2u64 && s.byte(1u64) == 58u8 {
+        return false
+    }
+    let parts = s.split("/")
+    for part in parts {
+        let seg = part.trim()
+        if seg.is_empty() || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `version` is safe to use as a `--branch` argument and
+/// as part of a versioned module directory name (`name@version`): empty
+/// (unpinned) is allowed; leading `-`, path separators, and whitespace are
+/// rejected.
+pub fn is_valid_pkg_version(version: str) -> bool {
+    let v = version.trim()
+    if v.is_empty() {
+        return true
+    }
+    if v.starts_with("-") {
+        return false
+    }
+    if v.contains("/") || v.contains("\\") {
+        return false
+    }
+    for i in 0..v.len() {
+        if v.byte(i) <= 32u8 {
+            return false
+        }
+    }
+    true
+}
+
 /// Parses specs like `gh:owner/repo@v1.0.0`, `github:owner/repo@dev`, or full git URLs.
 pub fn parse_pkg_spec(raw: str, subpath: str, name_override: str) -> PkgSpec fails { VshError } {
     let s = raw.trim()
     if s.is_empty() {
         fail .RuntimeError { code: 1i64, message: "pkg spec cannot be empty", trace: [] }
+    }
+    if !is_valid_pkg_subpath(subpath.clone()) {
+        fail .RuntimeError { code: 1i64, message: "pkg spec: unsafe --path subpath (must be relative and contain no '..' segments)", trace: [] }
     }
 
     // Split optional @version (after the last '@' that isn't part of git@host:)
@@ -169,6 +266,16 @@ pub fn parse_pkg_spec(raw: str, subpath: str, name_override: str) -> PkgSpec fai
         } else {
             last
         }
+    }
+
+    if !is_safe_git_url(url.clone()) {
+        fail .RuntimeError { code: 1i64, message: "pkg spec: unsafe or unsupported git url (leading '-', 'ext::', and 'file://' are rejected)", trace: [] }
+    }
+    if !is_valid_pkg_version(version.clone()) {
+        fail .RuntimeError { code: 1i64, message: "pkg spec: unsafe version (leading '-', path separators, and whitespace are rejected)", trace: [] }
+    }
+    if !is_valid_pkg_name(derived_name.clone()) {
+        fail .RuntimeError { code: 1i64, message: "pkg spec: unsafe module name", trace: [] }
     }
 
     PkgSpec {
@@ -258,6 +365,11 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             names
         }
         for name in targets {
+            if !is_valid_pkg_name(name.clone()) {
+                let skip_line = "skipped ${name} (unsafe module name)\n"
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(skip_line))? } catch { std.sys.IoError { .. } => () }
+                continue
+            }
             let mpath = std.path.join(mod_dir, name)
             let ok = try {
                 let out = neotales.exec.Command.new("git").args(["-C", mpath.clone(), "pull", "--ff-only"]).output()?
@@ -294,20 +406,16 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             std.sys.Stdio.eprintln("vsh pkg remove: requires a module name")
             return 2u8
         }
+        if !is_valid_pkg_name(args[1u64].clone()) {
+            std.sys.Stdio.eprintln("vsh pkg remove: unsafe module name")
+            return 2u8
+        }
         let target = std.path.join(mod_dir, args[1u64])
-        let rm_cmd = neotales.exec.Command.new("rm").args(["-rf", target.clone()])
         let ok = try {
-            let out = rm_cmd.output()?
-            out.code == 0i32
+            std.sys.Fs.remove_tree(target.clone())?
+            true
         } catch {
-            neotales.exec.ExecError.NotFound { .. } => false,
-            neotales.exec.ExecError.SpawnFailed { .. } => false,
-            neotales.exec.ExecError.NonZeroExit { .. } => false,
-            neotales.exec.ExecError.Timeout { .. } => false,
-            neotales.exec.ExecError.InvalidCommand { .. } => false,
-            neotales.exec.ExecError.IoError { .. } => false,
-            neotales.exec.ExecError.EmptyPipeline => false,
-            neotales.exec.ExecError.Utf8Error { .. } => false,
+            _ => false,
         }
         if !ok {
             std.sys.Stdio.eprintln("vsh pkg remove: failed to remove '${target}'")
@@ -366,6 +474,7 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             git_args.push("--branch")
             git_args.push(spec.version.clone())
         }
+        git_args.push("--")
         git_args.push(spec.url.clone())
         git_args.push(clone_target.clone())
 
@@ -391,7 +500,12 @@ pub fn run_pkg_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             let src_sub = std.path.join(clone_target, spec.subpath)
             let _ = try {
                 let _ = neotales.exec.Command.new("cp").args(["-r", src_sub, dest.clone()]).output()?
-                let _ = neotales.exec.Command.new("rm").args(["-rf", clone_target]).output()?
+                let _rt: bool = try {
+                    std.sys.Fs.remove_tree(clone_target.clone())?
+                    true
+                } catch {
+                    _ => false,
+                }
                 ()
             } catch {
                 neotales.exec.ExecError.NotFound { .. } => (),
@@ -492,6 +606,18 @@ pub fn install_manifest_deps(
             if dep.name.is_empty() || dep.url.is_empty() {
                 fail .RuntimeError { code: 1i64, message: "git dependency requires 'url' or 'repo'", trace: [] }
             }
+            if !is_safe_git_url(dep.url.clone()) {
+                fail .RuntimeError { code: 1i64, message: "git dependency '${dep.name}': unsafe or unsupported url", trace: [] }
+            }
+            if !is_valid_pkg_name(dep.name.clone()) {
+                fail .RuntimeError { code: 1i64, message: "git dependency: unsafe module name", trace: [] }
+            }
+            if !dep.path.is_empty() && !is_valid_pkg_subpath(dep.path.clone()) {
+                fail .RuntimeError { code: 1i64, message: "git dependency '${dep.name}': unsafe subpath", trace: [] }
+            }
+            if !dep.version.is_empty() && !is_valid_pkg_version(dep.version.clone()) {
+                fail .RuntimeError { code: 1i64, message: "git dependency '${dep.name}': unsafe version", trace: [] }
+            }
             // Check if a matching version is already installed
             let existing = find_matching_versioned_dir(mod_dir, dep.name, dep.version)?
             if existing is .Some(ex_dir) {
@@ -514,6 +640,7 @@ pub fn install_manifest_deps(
                 git_args.push("--branch")
                 git_args.push(dep.version.clone())
             }
+            git_args.push("--")
             git_args.push(dep.url.clone())
             git_args.push(clone_target.clone())
 
@@ -538,7 +665,12 @@ pub fn install_manifest_deps(
                 let src_sub = std.path.join(clone_target, dep.path)
                 let _ = try {
                     let _ = neotales.exec.Command.new("cp").args(["-r", src_sub, dest.clone()]).output()?
-                    let _ = neotales.exec.Command.new("rm").args(["-rf", clone_target]).output()?
+                    let _rt: bool = try {
+                        std.sys.Fs.remove_tree(clone_target.clone())?
+                        true
+                    } catch {
+                        _ => false,
+                    }
                     ()
                 } catch {
                     neotales.exec.ExecError.NotFound { .. } => (),
