@@ -4,9 +4,9 @@ Package {
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vaelshell.posix", caps: [.Clock, .Fs, .Process] }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.1", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
-        Dep { name: "neotales.os.env", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.1", path: "lib/os/env" }, caps: [.Env], allow_ffi: true }
-        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.1", path: "lib/dotenv" }, caps: [.Env, .Fs, .Random] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "neotales.os.env", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/os/env" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/dotenv" }, caps: [.Env, .Fs, .Random] }
         Dep { name: "toml", source: .Blood }
         Dep { name: "yaml", source: .Blood }
     ]
