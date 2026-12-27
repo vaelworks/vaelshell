@@ -3009,3 +3009,228 @@ test "timeout builtin runs its block with a parsed duration" {
         assert out.stdout == "done\n"
     }
 }
+
+test "std/fs glob list-dir stat-file mktemp and tree ops" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work/sub/deep")?
+        std.sys.write_text("/work/a.txt", "hello")?
+        std.sys.write_text("/work/b.md", "md")?
+        std.sys.write_text("/work/sub/c.txt", "see")?
+        std.sys.write_text("/work/sub/deep/d.txt", "deep")?
+        let out = eval_source(r#"
+import std/fs
+let g1 = glob("/work/**/*.txt")
+let g2 = glob("*.txt", --dir "/work")
+let g3 = glob("/work/sub/*.txt")
+let entries = list-dir("/work")
+let st = stat-file("/work/a.txt")
+let missing = stat-file("/work/nope.txt")
+let tmp = mktemp(--prefix "t-")
+let tmpd = mktemp(--dir)
+mkdir-p("/work/new/nested")
+cp-r("/work/sub", "/work/new/nested/copy")
+let copied = read-file("/work/new/nested/copy/deep/d.txt")
+mv-path("/work/new/nested/copy/c.txt", "/work/new/nested/moved-c.txt")
+let moved_ok = is-file("/work/new/nested/moved-c.txt")
+let gone = is-file("/work/new/nested/copy/c.txt")
+rm-rf("/work/new")
+let removed = is-dir("/work/new")
+println "$(len($g1))|$(len($g2))|$(g3[0])|$(len($entries))|$(entries[0].name)|$(entries[0].is_file)|$(entries[0].size)|$(st.exists)|$(st.size)|$(st.is_file)|$(missing)|$(is-file($tmp))|$(is-dir($tmpd))|$copied|$moved_ok|$gone|$removed"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "3|1|/work/sub/c.txt|3|a.txt|true|5|true|5|true|null|true|true|[deep]|true|false|false\n"
+    }
+}
+
+test "std/fs mutating ops honor readonly-fs and dry-run" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work")?
+        let ro_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", readonly_fs: true }
+        let blocked = try {
+            eval_source("import std/fs\nmkdir-p(\"/work/nope\")\n", ro_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("read-only"),
+            _ => false,
+        }
+        assert blocked
+        assert !std.sys.Fs.exists("/work/nope")?
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("import std/fs\nmkdir-p(\"/work/drydir\")\nprintln \"done\"\n", dry_opts)?
+        assert dry_out.stdout == "done\n"
+        assert dry_out.stderr.contains("[dry-run] mkdir-p")
+        assert !std.sys.Fs.exists("/work/drydir")?
+    }
+}
+
+test "heredocs interpolated literal tab-stripped and command stdin" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let src_buf = std.bytes.Bytes.new()
+        src_buf.push_str("let name = \"world\"\n")
+        src_buf.push_str("let body = <<EOF\nhello $$name\nsecond\nEOF\n")
+        src_buf.push_str("let lit = <<'EOF'\nhello $$name\nEOF\n")
+        src_buf.push_str("let stripped = <<-EOF\n\t\tdeep\n\tshallow\n\tEOF\n")
+        src_buf.push_str("import std/json\n")
+        src_buf.push_str("let obj = parse-json <<JSON\n{\"a\": 7}\nJSON\n")
+        src_buf.push_str("println \"body=[$$body] lit=[$$lit] stripped=[$$stripped] json=$$(obj.a)\"\n")
+        let src = src_buf.to_str() catch { std.Malformed { .. } => "" }
+        let out = eval_source(src, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "body=[hello world\nsecond\n] lit=[hello $$name\n] stripped=[deep\nshallow\n] json=7\n"
+    }
+}
+
+test "collection builtins map reduce sort-by unique keys values reverse flatten take skip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let out = eval_source(r#"
+let xs = [1, 2, 3, 4]
+let m1 = map($xs, { |x| $x * 2 })
+let m2 = $xs | map { |x| $x + 100 }
+let r1 = reduce($xs, 0, { |acc, x| $acc + $x })
+let r2 = $xs | reduce 10 { |acc, x| $acc + $x }
+let recs = [{ name: "b", age: 2 }, { name: "a", age: 5 }, { name: "c", age: 1 }]
+let byfield = sort-by($recs, "age")
+let byfield_desc = $recs | sort-by "name" --desc
+let byblock = sort-by($recs, { |r| $r.age })
+let prims = sort-by([3, 1, 2])
+let prims_desc = [3, 1, 2] | sort-by --desc
+let u = unique([1, 1, 2, { a: 1 }, { a: 1 }, "x", "x"])
+let rec = { b: 2, a: 1 }
+let ks = keys($rec)
+let vs = values($rec)
+let rev_list = reverse([1, 2, 3])
+let rev_str = reverse("abc")
+let flat = flatten([[1, [2, 3]], 4])
+let tk = take($xs, 2)
+let sk = $xs | skip 3
+println "$m1|$m2|$r1|$r2|$(byfield[0].name)|$(byfield_desc[0].name)|$(byblock[2].name)|$prims|$prims_desc|$(len($u))|$ks|$vs|$rev_list|$rev_str|$flat|$tk|$sk"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "[2, 4, 6, 8]|[101, 102, 103, 104]|10|20|c|c|a|[1, 2, 3]|[3, 2, 1]|4|[b, a]|[2, 1]|[3, 2, 1]|cba|[1, 2, 3, 4]|[1, 2]|[4]\n"
+    }
+}
+
+test "defer runs LIFO on normal exit and error unwind, on-exit runs at script exit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Fs.make_dir_all("/work")?
+        let out = eval_source(r#"
+var log := ""
+fn work() string {
+  defer { log = log + "d1;" }
+  defer { log = log + "d2;" }
+  log = log + "body;"
+  return "ret"
+}
+let r = work()
+println "normal=[$log] r=$r"
+fn boom() string {
+  defer { log = log + "boom;" }
+  fail "kaboom"
+}
+try {
+  boom()
+} catch (e) {
+  log = log + "caught;"
+}
+println "error=[$log]"
+{
+  defer { log = log + "block;" }
+  log = log + "inblock;"
+}
+println "block=[$log]"
+on-exit { write-file("/work/exit1.txt", "one") }
+on-exit { write-file("/work/exit2.txt", "two") }
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "normal=[body;d2;d1;] r=ret\nerror=[body;d2;d1;boom;caught;]\nblock=[body;d2;d1;boom;caught;inblock;block;]\n"
+        assert std.sys.Fs.read_text("/work/exit1.txt")? == "one"
+        assert std.sys.Fs.read_text("/work/exit2.txt")? == "two"
+    }
+}
+
+test "std/regex match find find-all replace split and invalid patterns" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let out = eval_source(r#"
+import std/regex
+let m1 = regex-match("^a+$", "aaa")
+let m2 = regex-match("^a+$", "aab")
+let f1 = regex-find("[0-9]+", "ab123cd45")
+let f2 = regex-find("zzz", "abc")
+let all = regex-find-all("[^0-9]+", "a1bc22def")
+let rep1 = regex-replace("[0-9]+", "a1b22c333", "X")
+let rep_all = regex-replace("[0-9]+", "a1b22c333", "X", --all)
+let parts = regex-split(",\\s*", "a, b,c")
+let alt = regex-find("cat|dog", "hotdog")
+let grp = regex-find("(ab)+", "xxababyy")
+let evil = regex-match("(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+let piped = "id=42;" | regex-find "[0-9]+"
+println "$m1|$m2|$f1|$f2|$all|$rep1|$rep_all|$parts|$alt|$grp|$evil|$piped"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "true|false|123|null|[a, bc, def]|aXb22c333|aXbXcX|[a, b, c]|dog|abab|false|42\n"
+        let bad = try {
+            eval_source("import std/regex\nlet x = regex-match(\"(\", \"abc\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("invalid pattern"),
+            _ => false,
+        }
+        assert bad
+    }
+}
+
+test "std/http URL validation dry-run and no-exec safety" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        let bad = try {
+            eval_source("import std/http\nlet r = http-get(\"ftp://example.com\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("must start with http://"),
+            _ => false,
+        }
+        assert bad
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("import std/http\nlet r = http-get(\"https://example.com\", --headers { \"X-Test\": \"1\" })\nprintln \"status=$(r.status) ok=$(r.ok)\"\n", dry_opts)?
+        assert dry_out.stdout == "status=0 ok=false\n"
+        assert dry_out.stderr.contains("[dry-run] curl")
+        assert dry_out.stderr.contains("-- https://example.com")
+        let noexec_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+        let blocked = try {
+            eval_source("import std/http\nlet r = http-get(\"https://example.com\")\n", noexec_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("external command execution is disabled"),
+            _ => false,
+        }
+        assert blocked
+        // Pure curl-argument construction: `--` guards the URL against injection.
+        let curl_args = http_curl_args("POST", "https://example.com/x", Option.Some("body"), [("X-A", "b")], Option.Some("application/json"), 2500i64)
+        assert curl_args.contains("--")
+        assert curl_args.contains("https://example.com/x")
+        assert curl_args.contains("--max-time")
+        assert curl_args.contains("2.5")
+    }
+}
+
+test "did-you-mean, edit distance, and source caret helpers" {
+    assert edit_distance("println", "printlnx") == 1u64
+    assert edit_distance("abc", "abc") == 0u64
+    assert edit_distance("abc", "xyz") == 3u64
+    let sugg = suggest_names("printlnx", ["println", "eprintln", "print", "unrelated"])
+    assert sugg.len() == 2u64
+    assert sugg[0] == "println"
+    assert sugg[1] == "eprintln"
+    assert did_you_mean_suffix("zzzzzz", ["println"]) == ""
+    assert extract_quoted_name("undefined function 'foo-bar'") == "foo-bar"
+    let snippet = format_source_caret("let x = \nlet y = 2\n", 1u64, 9u64)
+    assert snippet == "let x = \n        ^"
+    assert source_line_at("a\nb\nc", 2u64) == "b"
+    assert all_std_modules().contains("fs")
+    assert all_std_modules().contains("regex")
+    assert all_std_modules().contains("http")
+    assert std_module_functions("fs").contains("glob")
+    assert std_module_functions("regex").contains("regex-find")
+    assert std_module_functions("http").contains("http-get")
+    assert global_builtin_functions().contains("map")
+    assert global_builtin_functions().contains("on-exit")
+}

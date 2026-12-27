@@ -92,7 +92,137 @@ pub fn needs_continuation(buf: str) -> bool {
     if quote != 0u8 {
         return true
     }
+    if heredoc_incomplete(buf.clone()) {
+        return true
+    }
     brace_depth > 0i64 || bracket_depth > 0i64 || paren_depth > 0i64
+}
+
+/// Returns `true` when `buf` opens a heredoc (`<<EOF` / `<<-EOF` / `<<'EOF'`)
+/// whose closing delimiter line has not appeared yet.
+priv fn heredoc_incomplete(buf: str) -> bool {
+    let pending: Vec<str> = []
+    for line in buf.split("\n") {
+        if !pending.is_empty() {
+            let t = line.clone()
+            let cut = 0u64
+            while cut < t.len() && (t.byte(cut) == 9u8 || t.byte(cut) == 32u8) {
+                cut += 1u64
+            }
+            if cut > 0u64 {
+                t = t[cut..t.len()].clone()
+            }
+            while !t.is_empty() && (t.byte(t.len() - 1u64) == 13u8 || t.byte(t.len() - 1u64) == 32u8 || t.byte(t.len() - 1u64) == 9u8) {
+                t = t[0u64..(t.len() - 1u64)].clone()
+            }
+            let kept: Vec<str> = []
+            let matched = false
+            for d in pending.clone() {
+                if !matched && t == d {
+                    matched = true
+                } else {
+                    kept.push(d.clone())
+                }
+            }
+            pending = kept
+            continue
+        }
+        // Look for `<<[-]['"]?DELIM` outside the closing-delimiter handling above.
+        let n = line.len()
+        let i = 0u64
+        while i + 1u64 < n {
+            if line.byte(i) == 60u8 && line.byte(i + 1u64) == 60u8 && !(i + 2u64 < n && line.byte(i + 2u64) == 60u8) {
+                let j = i + 2u64
+                if j < n && line.byte(j) == 45u8 {
+                    j += 1u64
+                }
+                while j < n && (line.byte(j) == 32u8 || line.byte(j) == 9u8) {
+                    j += 1u64
+                }
+                let quote = 0u8
+                if j < n && (line.byte(j) == 39u8 || line.byte(j) == 34u8) {
+                    quote = line.byte(j)
+                    j += 1u64
+                }
+                let dstart = j
+                while j < n && ((line.byte(j) >= 65u8 && line.byte(j) <= 90u8) || (line.byte(j) >= 97u8 && line.byte(j) <= 122u8) || (line.byte(j) >= 48u8 && line.byte(j) <= 57u8) || line.byte(j) == 95u8) {
+                    j += 1u64
+                }
+                if j > dstart && (quote == 0u8 || (j < n && line.byte(j) == quote)) {
+                    pending.push(line[dstart..j].clone())
+                }
+                break
+            }
+            i += 1u64
+        }
+    }
+    !pending.is_empty()
+}
+
+/// Returns the byte offset of the codepoint boundary before `cursor` in `buf`
+/// (one UTF-8 codepoint left; `cursor` itself at 0 or at a boundary).
+pub fn repl_prev_codepoint(buf: Vec<u8>, cursor: u64) -> u64 {
+    if cursor == 0u64 {
+        return 0u64
+    }
+    let pos = if cursor > buf.len() { buf.len() } else { cursor }
+    pos -= 1u64
+    while pos > 0u64 && buf[pos] >= 128u8 && buf[pos] <= 191u8 {
+        pos -= 1u64
+    }
+    pos
+}
+
+/// Returns the byte offset just past the codepoint at `cursor` in `buf`
+/// (one UTF-8 codepoint right; `buf.len()` at the end).
+pub fn repl_next_codepoint(buf: Vec<u8>, cursor: u64) -> u64 {
+    if cursor >= buf.len() {
+        return buf.len()
+    }
+    let pos = cursor + 1u64
+    while pos < buf.len() && buf[pos] >= 128u8 && buf[pos] <= 191u8 {
+        pos += 1u64
+    }
+    pos
+}
+
+/// Moves the edit cursor one codepoint left (UTF-8 aware).
+pub fn repl_cursor_left(buf: Vec<u8>, cursor: u64) -> u64 {
+    repl_prev_codepoint(buf.clone(), cursor)
+}
+
+/// Moves the edit cursor one codepoint right (UTF-8 aware).
+pub fn repl_cursor_right(buf: Vec<u8>, cursor: u64) -> u64 {
+    repl_next_codepoint(buf.clone(), cursor)
+}
+
+/// Counts the UTF-8 codepoints in `buf[start..]`.
+pub fn repl_count_codepoints_from(buf: Vec<u8>, start: u64) -> u64 {
+    let count = 0u64
+    let i = start
+    while i < buf.len() {
+        if buf[i] < 128u8 || buf[i] >= 192u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Reverse history search (Ctrl-R): finds the newest entry at or below index
+/// `start` containing `query`, scanning toward older entries.
+pub fn repl_reverse_search(history: Vec<str>, query: str, start: u64) -> Option<u64> {
+    if history.is_empty() {
+        return .None
+    }
+    let idx = if start >= history.len() { history.len() } else { start + 1u64 }
+    while idx > 0u64 {
+        idx -= 1u64
+        if history[idx].contains(query.clone()) {
+            return .Some(idx)
+        }
+    }
+    .None
 }
 
 /// Writes `s` to stdout, ignoring I/O errors.
@@ -217,7 +347,7 @@ priv fn repl_delete_at(buf: Vec<u8>, cursor: u64) -> Vec<u8> {
 priv fn repl_redraw(prompt: str, buf: Vec<u8>, cursor: u64) needs { std.sys.Stdio } {
     let s = std.text.from_utf8_lossy(buf.clone())
     repl_write_out("\r${prompt}${s}\x1b[K")
-    let tail = buf.len() - cursor
+    let tail = repl_count_codepoints_from(buf.clone(), cursor)
     if tail > 0u64 {
         repl_write_out("\x1b[${tail}D")
     }
@@ -343,6 +473,8 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
     let cursor = 0u64
     let hist_idx: Option<u64> = .None
     let saved_current: Vec<u8> = []
+    let search_query = ""
+    let search_active = false
     let status = 0u64
     let done = false
     repl_redraw(prompt.clone(), buf.clone(), cursor)
@@ -417,13 +549,9 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
                     .None => (),
                 }
             } else if b == 67u8 {
-                if cursor < buf.len() {
-                    cursor += 1u64
-                }
+                cursor = repl_cursor_right(buf.clone(), cursor)
             } else if b == 68u8 {
-                if cursor > 0u64 {
-                    cursor -= 1u64
-                }
+                cursor = repl_cursor_left(buf.clone(), cursor)
             }
             repl_redraw(prompt.clone(), buf.clone(), cursor)
             continue
@@ -470,6 +598,34 @@ priv fn repl_read_raw_line(mut ev: vaelshell.engine.Evaluator, prompt: str, hist
             repl_redraw(prompt.clone(), buf.clone(), cursor)
             continue
         }
+        if b == 18u8 {
+            // Ctrl-R: reverse incremental history search. The first press takes the
+            // current buffer as the query; repeated presses walk to older matches.
+            if !history.is_empty() {
+                if !search_active {
+                    search_query = std.text.from_utf8_lossy(buf.clone())
+                    search_active = true
+                }
+                let start_idx = match hist_idx.clone() {
+                    .Some(idx) => if idx > 0u64 { idx - 1u64 } else { 0u64 },
+                    .None => history.len() - 1u64,
+                }
+                match repl_reverse_search(history.clone(), search_query.clone(), start_idx) {
+                    .Some(found) => {
+                        if hist_idx.is_none() {
+                            saved_current = buf.clone()
+                        }
+                        hist_idx = .Some(found)
+                        buf = std.bytes.of_str(history[found].clone())
+                        cursor = buf.len()
+                    },
+                    .None => repl_write_bytes([7u8]),
+                }
+            }
+            repl_redraw(prompt.clone(), buf.clone(), cursor)
+            continue
+        }
+        search_active = false
         if b == 127u8 || b == 8u8 {
             let (nb2, nc2) = repl_backspace(buf.clone(), cursor)
             buf = nb2

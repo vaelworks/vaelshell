@@ -64,6 +64,7 @@ pub enum RedirKind {
     StderrToStdout,
     StdoutToStderr,
     HereString,
+    HeredocStdin,
 }
 
 pub struct Redirect {
@@ -198,6 +199,7 @@ pub enum Stmt {
     FallthroughStmt { line: u64, col: u64 },
     BlockStmt { body: Vec<Stmt>, line: u64, col: u64 },
     ImportStmt { path: str, version: str, names: Vec<str>, line: u64, col: u64 },
+    DeferStmt { body: Vec<Stmt>, line: u64, col: u64 },
     ModuleManifest { manifest: Expr, line: u64, col: u64 },
     SourceStmt { path: Expr, line: u64, col: u64 },
     ExprStmt { expr: Expr, line: u64, col: u64 },

@@ -134,6 +134,8 @@ pub struct Evaluator {
     pub no_exec: bool,
     priv dry_run: bool,
     pub timeout_ms: i64,
+    priv defer_frames: Vec<Vec<Value>>,
+    priv on_exit_handlers: Vec<Value>,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -174,6 +176,9 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "assert"
         || mod_name == "keychain"
         || mod_name == "binary"
+        || mod_name == "fs"
+        || mod_name == "regex"
+        || mod_name == "http"
 }
 
 priv fn build_host_record(host_name: str, prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
@@ -292,6 +297,8 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         no_exec: opts.no_exec,
         dry_run: opts.dry_run,
         timeout_ms: opts.timeout_ms,
+        defer_frames: [],
+        on_exit_handlers: [],
     }
     ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
@@ -318,7 +325,22 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
     ev.stdout_buf.clear()
     ev.stderr_buf.clear()
     let stmts = parse_program(src)?
-    let fl = ev.exec_block_stmts(stmts, false)?
+    let chunk_flow: Flow = .Normal(Value.Void)
+    let chunk_err: Option<VshError> = try {
+        chunk_flow = ev.exec_block_stmts(stmts, false)?
+        Option.None
+    } catch {
+        VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+        VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+        VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
+    }
+    ev.run_on_exit_handlers()
+    if chunk_err is .Some(ce) {
+        fail ce
+    }
+    let fl = chunk_flow
     let final_val = match fl {
         .Normal(v) => v,
         .Returning(v) => v,
@@ -361,6 +383,8 @@ fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput n
         VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
         VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
     }
+    // Script-level on-exit handlers run LIFO on every exit path (including error unwind).
+    ev.run_on_exit_handlers()
     if exec_res is .Some(err) {
         fail err
     }
@@ -422,7 +446,7 @@ priv fn sandbox_path_allowed(ev: Evaluator, resolved: str) -> bool {
 }
 
 /// Enforces `--allow-dir` for a read of `path` (no-op when no allow-list is configured).
-priv fn Evaluator.sandbox_check_read(ev: Evaluator, path: str) fails { VshError } {
+fn Evaluator.sandbox_check_read(ev: Evaluator, path: str) fails { VshError } {
     if ev.allow_dirs.is_empty() { return }
     let resolved = ev.resolve_user_path(path.clone())
     if !sandbox_path_allowed(ev, resolved) {
@@ -432,7 +456,7 @@ priv fn Evaluator.sandbox_check_read(ev: Evaluator, path: str) fails { VshError 
 
 /// Enforces `--readonly-fs` / `--allow-dir` / `--dry-run` for a write described by `op_desc`.
 /// Returns `true` when the write must be skipped because dry-run logged it instead.
-priv fn Evaluator.sandbox_check_write(mut ev: Evaluator, path: str, op_desc: str) -> bool fails { VshError } {
+fn Evaluator.sandbox_check_write(mut ev: Evaluator, path: str, op_desc: str) -> bool fails { VshError } {
     if ev.dry_run {
         ev.stderr_buf.push_str("[dry-run] ${op_desc}\n")
         return true
@@ -565,37 +589,86 @@ priv fn Evaluator.clear_var_in_place(mut ev: Evaluator, name: str) -> Value fail
     ev.lookup_var(name)
 }
 
+/// Runs and clears the top defer frame (LIFO, best-effort: deferred errors are swallowed
+/// so cleanup on an error path never masks the original error).
+fn Evaluator.run_defer_frame_top(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
+    if ev.defer_frames.is_empty() {
+        return
+    }
+    let frame: Vec<Value> = try { ev.defer_frames.pop()? } catch { NotFound { .. } => [] }
+    let idx = frame.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let blk = frame[idx].clone()
+        let _ = try { ev.invoke_block_value(blk, [])? } catch {
+            VshError.LexError { .. } => Value.Void,
+            VshError.ParseError { .. } => Value.Void,
+            VshError.CheckError { .. } => Value.Void,
+            VshError.RuntimeError { .. } => Value.Void,
+            VshError.ExitSignal { .. } => Value.Void,
+        }
+    }
+}
+
+/// Runs all registered `on-exit` handlers (LIFO, best-effort) and clears them.
+fn Evaluator.run_on_exit_handlers(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } {
+    let handlers = ev.on_exit_handlers.clone()
+    ev.on_exit_handlers.clear()
+    let idx = handlers.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let blk = handlers[idx].clone()
+        let _ = try { ev.invoke_block_value(blk, [])? } catch {
+            VshError.LexError { .. } => Value.Void,
+            VshError.ParseError { .. } => Value.Void,
+            VshError.CheckError { .. } => Value.Void,
+            VshError.RuntimeError { .. } => Value.Void,
+            VshError.ExitSignal { .. } => Value.Void,
+        }
+    }
+}
+
 fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
     if new_scope {
         ev.push_scope()
     }
+    ev.defer_frames.push([])
     let last_val = Value.Void
-    for s in stmts {
-        let fl = ev.exec_stmt(s)?
-        match fl {
-            .Normal(v) => { last_val = v },
-            .Returning(v) => {
-                if new_scope { ev.pop_scope() }
-                return .Returning(v)
-            },
-            .Breaking => {
-                if new_scope { ev.pop_scope() }
-                return .Breaking
-            },
-            .Continuing => {
-                if new_scope { ev.pop_scope() }
-                return .Continuing
-            },
-            .FallingThrough => {
-                if new_scope { ev.pop_scope() }
-                return .FallingThrough
-            },
+    let result_flow: Flow = .Normal(Value.Void)
+    let done = false
+    let err_opt: Option<VshError> = try {
+        for s in stmts {
+            if done { break }
+            let fl = ev.exec_stmt(s)?
+            match fl {
+                .Normal(v) => { last_val = v },
+                .Returning(v) => { result_flow = .Returning(v); done = true },
+                .Breaking => { result_flow = .Breaking; done = true },
+                .Continuing => { result_flow = .Continuing; done = true },
+                .FallingThrough => { result_flow = .FallingThrough; done = true },
+            }
         }
+        Option.None
+    } catch {
+        VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+        VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+        VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
     }
+    // Deferred blocks run LIFO on every exit path (normal, return/break, and error unwind).
+    ev.run_defer_frame_top()
     if new_scope {
         ev.pop_scope()
     }
-    .Normal(last_val)
+    if err_opt is .Some(e) {
+        fail e
+    }
+    if done {
+        result_flow
+    } else {
+        .Normal(last_val)
+    }
 }
 
 priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
@@ -922,6 +995,18 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         .ContinueStmt { .. } => .Continuing,
         .FallthroughStmt { .. } => .FallingThrough,
         .BlockStmt { body, .. } => ev.exec_block_stmts(body, true)?,
+        .DeferStmt { body, .. } => {
+            let blk = Value.ClosureVal { params: [], body: body.clone() }
+            if ev.defer_frames.is_empty() {
+                ev.defer_frames.push([blk])
+            } else {
+                let fidx = ev.defer_frames.len() - 1u64
+                let frame = ev.defer_frames[fidx].clone()
+                frame.push(blk)
+                ev.defer_frames[fidx] = frame
+            }
+            .Normal(Value.Void)
+        },
         .ModuleManifest { manifest, .. } => {
             let v = ev.eval_expr(manifest, .None)?
             .Normal(v)
@@ -3509,6 +3594,42 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.Str(joined)
     }
 
+    // P2 collection builtins, std/fs, std/regex, std/http, and on-exit (call + piped forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || name == "on-exit" {
+        if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
+        if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
+        if is_http_builtin(name) { ev.require_std_mod("http", name)? }
+        let pos_vals: Vec<Value> = []
+        let named_opts: Vec<(str, Value)> = []
+        for a in args {
+            match a {
+                .Positional(e) => pos_vals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => named_opts.push((k.clone(), ev.eval_expr(e, .None)?)),
+            }
+        }
+        if name == "on-exit" {
+            if pos_vals.is_empty() {
+                fail .RuntimeError { code: 1i64, message: "on-exit requires a block argument", trace: [] }
+            }
+            let blk = match coerce_to_block(pos_vals[0].clone()) {
+                .Some(b) => b,
+                .None => fail .RuntimeError { code: 1i64, message: "on-exit requires a block argument", trace: [] },
+            }
+            ev.on_exit_handlers.push(blk)
+            return Value.Void
+        }
+        if is_collection_builtin(name) {
+            return ev.eval_collection_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_fs_builtin(name) {
+            return ev.eval_fs_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_regex_builtin(name) {
+            return ev.eval_regex_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        return ev.eval_http_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+    }
+
     // User-defined function or callable variable (`StyleFn`, `ClosureVal`, `FnRef`) (skipped when invoked as `builtin:<name>`)
     if !builtin_only {
         let looked = ev.lookup_var(name)
@@ -3767,6 +3888,21 @@ priv fn Evaluator.eval_command(
         }
     }
 
+    // 0.5. Heredoc stdin (`cat <<EOF ... EOF`): evaluated body becomes piped input / stdin bytes.
+    let heredoc_text: Option<str> = .None
+    for hr in redirects.clone() {
+        if hr.kind == .HeredocStdin {
+            if hr.target is .Some(hte) {
+                heredoc_text = .Some(Value.to_text(ev.eval_expr(hte, .None)?))
+            }
+        }
+    }
+    let piped_in = if heredoc_text is .Some(ht) && piped_in.is_none() {
+        Option.Some(Value.Str(ht.clone()))
+    } else {
+        piped_in.clone()
+    }
+
     // 1. User-defined function or callable StyleFn variable in scope (skipped when invoked as `builtin:<name>`)
     if !builtin_only {
         if ev.lookup_var(eff_name) is .StyleFn { prefix } {
@@ -3998,7 +4134,7 @@ priv fn Evaluator.eval_command(
     fail .RuntimeError { code: 127i64, message: "command not found: '${eff_name}'", trace: [] }
 }
 
-priv fn Evaluator.run_external_command(
+fn Evaluator.run_external_command(
     mut ev: Evaluator,
     bin: str,
     args: Vec<str>,
@@ -4659,6 +4795,11 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "first"
         || name == "contains"
         || name == "where"
+        || is_collection_builtin(name)
+        || is_fs_builtin(name)
+        || is_regex_builtin(name)
+        || is_http_builtin(name)
+        || name == "on-exit"
         || name == "index-of"
         || name == "split"
         || name == "join"
@@ -4870,6 +5011,65 @@ priv fn Evaluator.try_value_pipeline_builtin(
             os_ai += 1u64
         }
         return .Some(eval_os_module_op(name.clone(), os_vals, os_opts)?)
+    }
+
+    // P2 collection builtins, std/fs, std/regex, std/http, and on-exit (command/pipeline forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || name == "on-exit" {
+        if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
+        if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
+        if is_http_builtin(name) { ev.require_std_mod("http", name)? }
+        let p2_vals: Vec<Value> = []
+        let p2_opts: Vec<(str, Value)> = []
+        let p2_ai = 0u64
+        while p2_ai < args.len() {
+            match args[p2_ai].clone() {
+                .Positional(e) => p2_vals.push(ev.eval_expr(e, .None)?),
+                .LongOpt { name: oname, value } => {
+                    let ov = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if p2_ai + 1u64 < args.len() {
+                        if args[p2_ai + 1u64].clone() is .Positional(ne) {
+                            p2_ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Bool(true) }
+                    } else { Value.Bool(true) }
+                    p2_opts.push((oname.clone(), ov))
+                },
+                .ShortFlag { flag, value } => {
+                    let ov = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if p2_ai + 1u64 < args.len() {
+                        if args[p2_ai + 1u64].clone() is .Positional(ne) {
+                            p2_ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Bool(true) }
+                    } else { Value.Bool(true) }
+                    p2_opts.push((flag.clone(), ov))
+                },
+            }
+            p2_ai += 1u64
+        }
+        if name == "on-exit" {
+            if p2_vals.is_empty() {
+                fail .RuntimeError { code: 1i64, message: "on-exit requires a block argument", trace: [] }
+            }
+            let blk = match coerce_to_block(p2_vals[0].clone()) {
+                .Some(b) => b,
+                .None => fail .RuntimeError { code: 1i64, message: "on-exit requires a block argument", trace: [] },
+            }
+            ev.on_exit_handlers.push(blk)
+            return .Some(Value.Void)
+        }
+        if is_collection_builtin(name) {
+            return .Some(ev.eval_collection_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_fs_builtin(name) {
+            return .Some(ev.eval_fs_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_regex_builtin(name) {
+            return .Some(ev.eval_regex_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        return .Some(ev.eval_http_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
     }
 
     let insensitive = false
@@ -5903,7 +6103,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     }
 
     if name == "where" {
-        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
         let pred = if piped_in.is_some() && !vals.is_empty() {
             vals[0].clone()
         } else if vals.len() >= 2u64 {
@@ -6040,7 +6240,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     .None
 }
 
-priv fn check_is_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+fn check_is_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() { return false }
     let resolved = resolve_path(cwd, path)
     let ok = try {
@@ -6081,7 +6281,7 @@ priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
     if !lines.is_empty() { lines[0].clone() } else { "" }
 }
 
-priv fn Evaluator.materialize_slice(ev: Evaluator, source_var: str, offset: u64, len: u64) -> Vec<Value> {
+fn Evaluator.materialize_slice(ev: Evaluator, source_var: str, offset: u64, len: u64) -> Vec<Value> {
     let out: Vec<Value> = []
     match ev.lookup_var(source_var) {
         .List(xs) => {

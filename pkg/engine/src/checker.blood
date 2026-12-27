@@ -376,6 +376,11 @@ priv fn Checker.check_stmt(mut c: Checker, stmt: Stmt) fails { VshError } {
             for s in body { c.check_stmt_maybe(s)? }
             c.pop_scope()
         },
+        .DeferStmt { body, .. } => {
+            c.push_scope()
+            for s in body { c.check_stmt_maybe(s)? }
+            c.pop_scope()
+        },
         .ImportStmt { .. } => (),
         .ModuleManifest { manifest, line, col } => {
             c.check_expr(manifest, line, col)?

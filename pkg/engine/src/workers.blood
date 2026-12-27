@@ -138,6 +138,8 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         no_exec: ev.no_exec,
         dry_run: ev.dry_run,
         timeout_ms: ev.timeout_ms,
+        defer_frames: [],
+        on_exit_handlers: [],
     }
 }
 

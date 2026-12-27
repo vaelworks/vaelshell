@@ -133,3 +133,52 @@ test "repl supports interactive import std/ansi across lines" {
         assert out.contains("\x1b[31mhi\x1b[0m\n")
     }
 }
+
+test "repl UTF-8 cursor helpers step by codepoint boundaries" {
+    // "aé€b" = a(1B) é(2B) €(3B) b(1B) = 7 bytes, 4 codepoints.
+    let buf = std.bytes.of_str("aé€b")
+    assert buf.len() == 7u64
+    assert repl_next_codepoint(buf.clone(), 0u64) == 1u64
+    assert repl_next_codepoint(buf.clone(), 1u64) == 3u64
+    assert repl_next_codepoint(buf.clone(), 3u64) == 6u64
+    assert repl_next_codepoint(buf.clone(), 6u64) == 7u64
+    assert repl_next_codepoint(buf.clone(), 7u64) == 7u64
+    assert repl_prev_codepoint(buf.clone(), 7u64) == 6u64
+    assert repl_prev_codepoint(buf.clone(), 6u64) == 3u64
+    assert repl_prev_codepoint(buf.clone(), 3u64) == 1u64
+    assert repl_prev_codepoint(buf.clone(), 1u64) == 0u64
+    assert repl_prev_codepoint(buf.clone(), 0u64) == 0u64
+    assert repl_cursor_right(buf.clone(), 1u64) == 3u64
+    assert repl_cursor_left(buf.clone(), 3u64) == 1u64
+    assert repl_count_codepoints_from(buf.clone(), 0u64) == 4u64
+    assert repl_count_codepoints_from(buf.clone(), 3u64) == 2u64
+    assert repl_count_codepoints_from(buf.clone(), 7u64) == 0u64
+    // ASCII remains byte-identical.
+    let ascii = std.bytes.of_str("abc")
+    assert repl_next_codepoint(ascii.clone(), 1u64) == 2u64
+    assert repl_prev_codepoint(ascii.clone(), 2u64) == 1u64
+}
+
+test "repl reverse history search helper walks older matches" {
+    let history: Vec<str> = ["println one", "echo two", "println three", "ls"]
+    let newest = repl_reverse_search(history.clone(), "println", 3u64)
+    assert newest == Option.Some(2u64)
+    let older = repl_reverse_search(history.clone(), "println", 1u64)
+    assert older == Option.Some(0u64)
+    let none = repl_reverse_search(history.clone(), "echo", 0u64)
+    assert none == Option.None
+    let missing = repl_reverse_search(history.clone(), "nope", 3u64)
+    assert missing == Option.None
+    let empty_hist = repl_reverse_search([], "x", 0u64)
+    assert empty_hist == Option.None
+}
+
+test "needs_continuation detects unterminated heredocs" {
+    assert needs_continuation("let body = <<EOF\nhello")
+    assert needs_continuation("cat <<'EOF'\nhello $$name")
+    assert needs_continuation("let x = <<-EOF\n\tbody")
+    assert !needs_continuation("let body = <<EOF\nhello\nEOF")
+    assert !needs_continuation("let lit = <<'EOF'\nhello\nEOF")
+    assert !needs_continuation("let s = <<-EOF\n\tbody\n\tEOF")
+    assert !needs_continuation("println \"no heredoc here\"")
+}

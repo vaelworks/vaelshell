@@ -41,6 +41,7 @@ pub enum TokenKind {
     KwImport,
     KwModule,
     KwSource,
+    KwDefer,
     // Operators & punctuation
     ColonEq,
     PlusEq,
@@ -91,6 +92,9 @@ pub enum TokenKind {
     RedirErrToOut,
     RedirOutToErr,
     RedirHereStr,
+    HeredocStart,
+    HeredocBodyInterp,
+    HeredocBodyLit,
     // Structure
     Newline,
     Eof,
@@ -147,6 +151,7 @@ priv fn keyword_kind(s: str) -> TokenKind {
     if s == "import" { return .KwImport }
     if s == "module" { return .KwModule }
     if s == "source" { return .KwSource }
+    if s == "defer" { return .KwDefer }
     .Ident
 }
 
@@ -330,6 +335,9 @@ pub fn tokenize(src: str) -> Vec<Token> fails { VshError } {
     let line = 1u64
     let col = 1u64
     let had_space = true
+    // Pending heredocs (`<<EOF`, `<<-EOF`, `<<'EOF'`): (delimiter, strip-tabs, literal).
+    // Their bodies are read at the next newline and emitted as HeredocBody* tokens.
+    let heredoc_pending: Vec<(str, bool, bool)> = []
 
     // Skip optional UTF-8 BOM (0xEF 0xBB 0xBF) at start of file
     if len >= 3u64 && src.byte(0u64) == 239u8 && src.byte(1u64) == 187u8 && src.byte(2u64) == 191u8 {
@@ -372,7 +380,64 @@ pub fn tokenize(src: str) -> Vec<Token> fails { VshError } {
             }
         }
 
-        // Newline
+        // Newline (with pending heredoc bodies: read them instead of emitting Newline)
+        if b == 10u8 && !heredoc_pending.is_empty() {
+            let pend = heredoc_pending.clone()
+            heredoc_pending.clear()
+            i += 1u64
+            line += 1u64
+            col = 1u64
+            had_space = true
+            for spec in pend {
+                let delim = spec.0
+                let strip_tabs = spec.1
+                let literal = spec.2
+                let body = std.bytes.Bytes.new()
+                let closed = false
+                let body_line = line
+                while i < len {
+                    let raw_start = i
+                    while i < len && src.byte(i) != 10u8 {
+                        i += 1u64
+                    }
+                    let raw_line = src[raw_start..i].clone()
+                    if raw_line.ends_with("\r") {
+                        raw_line = raw_line[0u64..(raw_line.len() - 1u64)].clone()
+                    }
+                    if strip_tabs {
+                        let cut = 0u64
+                        while cut < raw_line.len() && raw_line.byte(cut) == 9u8 {
+                            cut += 1u64
+                        }
+                        if cut > 0u64 {
+                            raw_line = raw_line[cut..raw_line.len()].clone()
+                        }
+                    }
+                    if i < len && src.byte(i) == 10u8 {
+                        i += 1u64
+                        line += 1u64
+                        col = 1u64
+                    }
+                    let cmp_line = raw_line.clone()
+                    while !cmp_line.is_empty() && (cmp_line.byte(cmp_line.len() - 1u64) == 32u8 || cmp_line.byte(cmp_line.len() - 1u64) == 9u8) {
+                        cmp_line = cmp_line[0u64..(cmp_line.len() - 1u64)].clone()
+                    }
+                    if cmp_line == delim {
+                        closed = true
+                        break
+                    }
+                    body.push_str(raw_line)
+                    body.push_byte(10u8)
+                }
+                if !closed {
+                    fail .LexError { line: body_line, col: 1u64, message: "unterminated heredoc '${delim}'" }
+                }
+                let hkind = if literal { TokenKind.HeredocBodyLit } else { TokenKind.HeredocBodyInterp }
+                let htext = body.to_str() catch { std.Malformed { .. } => "" }
+                tokens.push(Token { kind: hkind, text: htext, line: body_line, col: 1u64, preceded_by_space: false })
+            }
+            continue
+        }
         if b == 10u8 {
             tokens.push(Token { kind: .Newline, text: "\n", line: line, col: col, preceded_by_space: had_space })
             i += 1u64
@@ -557,6 +622,42 @@ pub fn tokenize(src: str) -> Vec<Token> fails { VshError } {
             i += 2u64
             col += 2u64
             continue
+        }
+
+        // Heredoc start: <<EOF, <<-EOF, <<'EOF', <<"EOF" (but not <<< here-strings)
+        if b == 60u8 && i + 1u64 < len && src.byte(i + 1u64) == 60u8 && !(i + 2u64 < len && src.byte(i + 2u64) == 60u8) {
+            let hj = i + 2u64
+            let hstrip = false
+            if hj < len && src.byte(hj) == 45u8 {
+                hstrip = true
+                hj += 1u64
+            }
+            while hj < len && (src.byte(hj) == 32u8 || src.byte(hj) == 9u8) {
+                hj += 1u64
+            }
+            let hquote = 0u8
+            if hj < len && (src.byte(hj) == 39u8 || src.byte(hj) == 34u8) {
+                hquote = src.byte(hj)
+                hj += 1u64
+            }
+            let hdstart = hj
+            while hj < len && is_alnum(src.byte(hj)) {
+                hj += 1u64
+            }
+            if hj > hdstart {
+                if hquote != 0u8 {
+                    if hj >= len || src.byte(hj) != hquote {
+                        fail .LexError { line: start_line, col: start_col, message: "unterminated quoted heredoc delimiter" }
+                    }
+                    hj += 1u64
+                }
+                let hdelim = src[hdstart..(hj - if hquote != 0u8 { 1u64 } else { 0u64})].clone()
+                heredoc_pending.push((hdelim.clone(), hstrip, hquote != 0u8))
+                tokens.push(Token { kind: .HeredocStart, text: hdelim, line: start_line, col: start_col, preceded_by_space: sp })
+                col += (hj - i)
+                i = hj
+                continue
+            }
         }
 
         // Multi-char operators

@@ -304,7 +304,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             return if errs.is_empty() { 0u8 } else { 2u8 }
         }
         for e in errs.clone() {
-            emit_vsh_error(error_json, e.kind_name(), e.exit_code(), e.error_line(), e.error_col(), e.error_message(), error_trace_of(e.clone()))
+            emit_vsh_error_src(error_json, e.kind_name(), e.exit_code(), e.error_line(), e.error_col(), e.error_message(), error_trace_of(e.clone()), src.clone())
         }
         return if errs.is_empty() { 0u8 } else { 2u8 }
     }
@@ -333,19 +333,19 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             Option.Some(vaelshell.engine.inspect_source(src2)?)
         } catch {
             vaelshell.engine.VshError.LexError { line, col, message } => {
-                emit_vsh_error(error_json, "lex", 2i64, line, col, message.clone(), [])
+                emit_vsh_error_src(error_json, "lex", 2i64, line, col, message.clone(), [], src2.clone())
                 Option.None
             },
             vaelshell.engine.VshError.ParseError { line, col, message } => {
-                emit_vsh_error(error_json, "parse", 2i64, line, col, message.clone(), [])
+                emit_vsh_error_src(error_json, "parse", 2i64, line, col, message.clone(), [], src2.clone())
                 Option.None
             },
             vaelshell.engine.VshError.CheckError { line, col, message } => {
-                emit_vsh_error(error_json, "check", 2i64, line, col, message.clone(), [])
+                emit_vsh_error_src(error_json, "check", 2i64, line, col, message.clone(), [], src2.clone())
                 Option.None
             },
             vaelshell.engine.VshError.RuntimeError { code, message, trace } => {
-                emit_vsh_error(error_json, "runtime", code, 0u64, 0u64, message.clone(), trace.clone())
+                emit_vsh_error_src(error_json, "runtime", code, 0u64, 0u64, message.clone(), trace.clone(), src2.clone())
                 Option.None
             },
             vaelshell.engine.VshError.ExitSignal { code } => {
@@ -395,19 +395,19 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         Option.Some(vaelshell.engine.eval_source(source, opts)?)
     } catch {
         vaelshell.engine.VshError.LexError { line, col, message } => {
-            emit_vsh_error(error_json, "lex", 2i64, line, col, message.clone(), [])
+            emit_vsh_error_src(error_json, "lex", 2i64, line, col, message.clone(), [], source.clone())
             Option.None
         },
         vaelshell.engine.VshError.ParseError { line, col, message } => {
-            emit_vsh_error(error_json, "parse", 2i64, line, col, message.clone(), [])
+            emit_vsh_error_src(error_json, "parse", 2i64, line, col, message.clone(), [], source.clone())
             Option.None
         },
         vaelshell.engine.VshError.CheckError { line, col, message } => {
-            emit_vsh_error(error_json, "check", 2i64, line, col, message.clone(), [])
+            emit_vsh_error_src(error_json, "check", 2i64, line, col, message.clone(), [], source.clone())
             Option.None
         },
         vaelshell.engine.VshError.RuntimeError { code, message, trace } => {
-            emit_vsh_error(error_json, "runtime", code, 0u64, 0u64, message.clone(), trace.clone())
+            emit_vsh_error_src(error_json, "runtime", code, 0u64, 0u64, message.clone(), trace.clone(), source.clone())
             Option.None
         },
         vaelshell.engine.VshError.ExitSignal { code } => {
@@ -634,8 +634,29 @@ priv fn error_trace_of(err: vaelshell.engine.VshError) -> Vec<str> {
     }
 }
 
-/// Prints one diagnostic either as `--error-format=json` JSON or the legacy human-readable line.
-priv fn emit_vsh_error(json_flag: bool, kind: str, code: i64, line: u64, col: u64, message: str, trace: Vec<str>) needs { std.sys.Stdio } {
+/// Candidate names for "Did you mean?" suggestions (global builtins plus std/OS module functions).
+priv fn suggestion_candidates() -> Vec<str> {
+    let out: Vec<str> = vaelshell.engine.global_builtin_functions().clone()
+    for m in vaelshell.engine.all_std_modules() {
+        for f in vaelshell.engine.std_module_functions(m.clone()) {
+            if !out.contains(f.clone()) {
+                out.push(f.clone())
+            }
+        }
+    }
+    for m in vaelshell.engine.all_os_modules() {
+        for f in vaelshell.engine.os_module_functions(m.clone()) {
+            if !out.contains(f.clone()) {
+                out.push(f.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Prints one diagnostic either as `--error-format=json` JSON or the legacy human-readable line,
+/// with a source caret snippet (lex/parse/check) and "Did you mean?" suggestions (runtime).
+priv fn emit_vsh_error_src(json_flag: bool, kind: str, code: i64, line: u64, col: u64, message: str, trace: Vec<str>, source: str) needs { std.sys.Stdio } {
     if json_flag {
         write_err("${vaelshell.engine.make_error_json(kind.clone(), code, line, col, message.clone(), trace.clone())}\n")
         return
@@ -649,6 +670,26 @@ priv fn emit_vsh_error(json_flag: bool, kind: str, code: i64, line: u64, col: u6
     } else {
         write_err("runtime error (${code}): ${message}\n")
     }
+    if (kind == "lex" || kind == "parse" || kind == "check") && line > 0u64 && !source.is_empty() {
+        let snippet = vaelshell.engine.format_source_caret(source.clone(), line, col)
+        if !snippet.is_empty() {
+            write_err("${snippet}\n")
+        }
+    }
+    if kind == "runtime" && (message.contains("undefined function") || message.contains("command not found") || message.contains("unknown builtin")) {
+        let bad_name = vaelshell.engine.extract_quoted_name(message.clone())
+        if !bad_name.is_empty() {
+            let suffix = vaelshell.engine.did_you_mean_suffix(bad_name.clone(), suggestion_candidates())
+            if !suffix.is_empty() {
+                write_err("${suffix}\n")
+            }
+        }
+    }
+}
+
+/// Prints one diagnostic either as `--error-format=json` JSON or the legacy human-readable line.
+priv fn emit_vsh_error(json_flag: bool, kind: str, code: i64, line: u64, col: u64, message: str, trace: Vec<str>) needs { std.sys.Stdio } {
+    emit_vsh_error_src(json_flag, kind, code, line, col, message, trace, "")
 }
 
 /// Builds the `vsh check --json` object for `file` and its collected errors.

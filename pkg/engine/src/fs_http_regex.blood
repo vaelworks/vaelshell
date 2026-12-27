@@ -1,0 +1,1478 @@
+namespace vaelshell.engine
+
+// P2 scripting surface: global collection builtins, std/fs, std/regex (bounded
+// linear-time Thompson NFA executed by a Pike VM — no catastrophic backtracking),
+// and thin std/http (a curl wrapper; no embedded TLS stack is linked).
+
+/// Returns `true` for the global collection pipeline builtins (`map`, `reduce`, ...).
+pub fn is_collection_builtin(name: str) -> bool {
+    name == "map" || name == "reduce" || name == "sort-by" || name == "unique"
+        || name == "keys" || name == "values" || name == "reverse" || name == "flatten"
+        || name == "take" || name == "skip"
+}
+
+/// Returns `true` for the `std/fs` functions.
+pub fn is_fs_builtin(name: str) -> bool {
+    name == "glob" || name == "list-dir" || name == "stat-file" || name == "mktemp"
+        || name == "mkdir-p" || name == "rm-rf" || name == "cp-r" || name == "mv-path"
+}
+
+/// Returns `true` for the `std/regex` functions.
+pub fn is_regex_builtin(name: str) -> bool {
+    name == "regex-match" || name == "regex-find" || name == "regex-find-all"
+        || name == "regex-replace" || name == "regex-split"
+}
+
+/// Returns `true` for the `std/http` functions.
+pub fn is_http_builtin(name: str) -> bool {
+    name == "http-get" || name == "http-post" || name == "http-request"
+}
+
+priv fn p2_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
+    for o in opts {
+        if o.0 == key {
+            return Value.is_truthy(o.1.clone())
+        }
+    }
+    false
+}
+
+priv fn p2_opt_str(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    for o in opts {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(true) => return .Some(""),
+                .Bool(false) => return .Some(""),
+                v => return .Some(Value.to_text(v)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn p2_opt_present(opts: Vec<(str, Value)>, key: str) -> bool {
+    for o in opts {
+        if o.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p2_str_cmp(a: str, b: str) -> i64 {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0..lim {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i64 }
+        if ab > bb { return 1i64 }
+    }
+    if al < bl { return -1i64 }
+    if al > bl { return 1i64 }
+    0i64
+}
+
+/// Total ordering used by `sort-by`: numeric for numbers, lexical for strings, false < true.
+pub fn coll_compare_values(a: Value, b: Value) -> i64 {
+    match (a.clone(), b.clone()) {
+        (.Long(x), .Long(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+        (.Double(x), .Double(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+        (.Long(x), .Double(y)) => if x.to_f64() < y { -1i64 } else if x.to_f64() > y { 1i64 } else { 0i64 },
+        (.Double(x), .Long(y)) => if x < y.to_f64() { -1i64 } else if x > y.to_f64() { 1i64 } else { 0i64 },
+        (.Str(x), .Str(y)) => p2_str_cmp(x, y),
+        (.Bool(x), .Bool(y)) => if x == y { 0i64 } else if !x { -1i64 } else { 1i64 },
+        (.Duration(x), .Duration(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+        (.Null, .Null) => 0i64,
+        (.Null, _) => -1i64,
+        (_, .Null) => 1i64,
+        _ => p2_str_cmp(Value.to_text(a), Value.to_text(b)),
+    }
+}
+
+priv fn coll_flatten_into(move v: Value, mut out: Vec<Value>) {
+    match v {
+        .List(xs) => {
+            for x in xs {
+                coll_flatten_into(move x.clone(), mut out)
+            }
+        },
+        other => out.push(other),
+    }
+}
+
+priv fn coll_reverse_str(s: str) -> str {
+    // Reverse by UTF-8 codepoint segment.
+    let segs: Vec<str> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let size = if b < 128u8 { 1u64 } else if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else if b >= 192u8 { 2u64 } else { 1u64 }
+        let end = if i + size > n { n } else { i + size }
+        segs.push(s[i..end].clone())
+        i = end
+    }
+    let out = std.bytes.Bytes.new()
+    let idx = segs.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_str(segs[idx].clone())
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn Evaluator.value_as_list(ev: Evaluator, v: Value, fname: str) -> Vec<Value> fails { VshError } {
+    match v {
+        .List(xs) => xs.clone(),
+        .Slice { source_var, offset, len } => ev.materialize_slice(source_var, offset, len),
+        _ => fail .RuntimeError { code: 1i64, message: "${fname} expects a list, got ${Value.type_name(v)}", trace: [] },
+    }
+}
+
+/// Evaluates a global collection builtin in call or pipeline form.
+/// `vals` are the evaluated positional arguments (excluding any piped input, which
+/// `piped_in` carries); `opts` are evaluated named options (e.g. `desc` for `sort-by`).
+pub fn Evaluator.eval_collection_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
+    if name == "keys" || name == "values" {
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        match target {
+            .Record(m) => {
+                let out: Vec<Value> = []
+                for k in m.keys_view() {
+                    if name == "keys" {
+                        out.push(Value.Str(k.clone()))
+                    } else {
+                        out.push(m.lookup(k) ?? Value.Undefined)
+                    }
+                }
+                return Value.List(out)
+            },
+            _ => fail .RuntimeError { code: 1i64, message: "${name} expects a record, got ${Value.type_name(target)}", trace: [] },
+        }
+    }
+    if name == "reverse" {
+        let target = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.Undefined }
+        match target {
+            .List(xs) => {
+                let out: Vec<Value> = []
+                let idx = xs.len()
+                while idx > 0u64 {
+                    idx -= 1u64
+                    out.push(xs[idx].clone())
+                }
+                return Value.List(out)
+            },
+            .Str(s) => return Value.Str(coll_reverse_str(s)),
+            _ => fail .RuntimeError { code: 1i64, message: "reverse expects a list or string, got ${Value.type_name(target)}", trace: [] },
+        }
+    }
+    // Remaining builtins operate on a list.
+    let list_val = if piped_in is .Some(pv) { pv.clone() } else if !vals.is_empty() { vals[0].clone() } else { Value.List([]) }
+    let list = ev.value_as_list(list_val.clone(), name.clone())?
+    if name == "unique" {
+        let out: Vec<Value> = []
+        for x in list {
+            let seen = false
+            for y in out.clone() {
+                if Value.equals(y, x.clone()) {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                out.push(x.clone())
+            }
+        }
+        return Value.List(out)
+    }
+    if name == "flatten" {
+        let out: Vec<Value> = []
+        coll_flatten_into(move Value.List(list.clone()), mut out)
+        return Value.List(out)
+    }
+    if name == "take" || name == "skip" {
+        let n_val = if piped_in.is_some() {
+            if vals.is_empty() { 0i64 } else { match vals[0].clone() { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "${name} expects a long count", trace: [] } } }
+        } else if vals.len() >= 2u64 {
+            match vals[1].clone() { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "${name} expects a long count", trace: [] } }
+        } else {
+            fail .RuntimeError { code: 1i64, message: "${name} requires (list, n)", trace: [] }
+        }
+        let want = if n_val < 0i64 { 0u64 } else { n_val.to_u64() }
+        let out: Vec<Value> = []
+        let i = 0u64
+        while i < list.len() {
+            let keep = if name == "take" { i < want } else { i >= want }
+            if keep {
+                out.push(list[i].clone())
+            }
+            i += 1u64
+        }
+        return Value.List(out)
+    }
+    if name == "map" {
+        let fn_val = if piped_in.is_some() {
+            if vals.is_empty() { fail .RuntimeError { code: 1i64, message: "map requires a closure { |x| ... }", trace: [] } }
+            vals[0].clone()
+        } else if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "map requires (list, closure)", trace: [] }
+        }
+        let out: Vec<Value> = []
+        for x in list {
+            out.push(ev.invoke_block_value(fn_val.clone(), [x.clone()])?)
+        }
+        return Value.List(out)
+    }
+    if name == "reduce" {
+        let init = if piped_in.is_some() {
+            if vals.is_empty() { Value.Null } else { vals[0].clone() }
+        } else if vals.len() >= 2u64 {
+            vals[1].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "reduce requires (list, init, closure)", trace: [] }
+        }
+        let fn_val = if piped_in.is_some() {
+            if vals.len() < 2u64 { fail .RuntimeError { code: 1i64, message: "reduce requires a closure { |acc, x| ... }", trace: [] } }
+            vals[1].clone()
+        } else if vals.len() >= 3u64 {
+            vals[2].clone()
+        } else {
+            fail .RuntimeError { code: 1i64, message: "reduce requires (list, init, closure)", trace: [] }
+        }
+        let acc = init.clone()
+        for x in list {
+            acc = ev.invoke_block_value(fn_val.clone(), [acc.clone(), x.clone()])?
+        }
+        return acc
+    }
+    if name == "sort-by" {
+        let desc = p2_opt_truthy(opts.clone(), "desc")
+        let key_spec: Option<Value> = if piped_in.is_some() {
+            if vals.is_empty() { .None } else { .Some(vals[0].clone()) }
+        } else if vals.len() >= 2u64 {
+            .Some(vals[1].clone())
+        } else {
+            .None
+        }
+        // Compute sort keys once per element.
+        let keys: Vec<Value> = []
+        for x in list.clone() {
+            let key_val = match key_spec.clone() {
+                .None => x.clone(),
+                .Some(.Str(field)) => Value.traverse(x.clone(), [field.clone()]),
+                .Some(kv) => {
+                    match coerce_to_block(kv.clone()) {
+                        .Some(blk) => ev.invoke_block_value(blk, [x.clone()])?,
+                        .None => Value.traverse(x.clone(), [Value.to_text(kv)]),
+                    }
+                },
+            }
+            keys.push(key_val)
+        }
+        // Stable insertion sort over (element, key) pairs.
+        let items: Vec<Value> = list.clone()
+        let i = 1u64
+        while i < items.len() {
+            let item_key = keys[i].clone()
+            let item = items[i].clone()
+            let j = i
+            while j > 0u64 {
+                let c = coll_compare_values(keys[j - 1u64].clone(), item_key.clone())
+                let shift = if desc { c < 0i64 } else { c > 0i64 }
+                if !shift { break }
+                items[j] = items[j - 1u64].clone()
+                keys[j] = keys[j - 1u64].clone()
+                j -= 1u64
+            }
+            items[j] = item
+            keys[j] = item_key
+            i += 1u64
+        }
+        return Value.List(items)
+    }
+    fail .RuntimeError { code: 127i64, message: "unknown collection builtin '${name}'", trace: [] }
+}
+
+// --- std/fs ---
+
+priv fn fs_basename(path: str) -> str {
+    let p = path.clone()
+    while p.len() > 1u64 && p.ends_with("/") {
+        p = p[0u64..(p.len() - 1u64)].clone()
+    }
+    let segs = p.split("/")
+    if segs.is_empty() { return p }
+    segs[segs.len() - 1u64].clone()
+}
+
+priv fn fs_join_display(base: str, name: str) -> str {
+    if base.is_empty() {
+        name.clone()
+    } else if base == "/" {
+        "/${name}"
+    } else {
+        "${base}/${name}"
+    }
+}
+
+priv fn fs_file_size(path: str) -> i64 needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    match data {
+        .Some(b) => b.len().to_i64(),
+        .None => 0i64,
+    }
+}
+
+priv fn fs_glob_walk(ev: Evaluator, dir_abs: str, segs: Vec<str>, idx: u64, display: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if idx >= segs.len() {
+        let ex = std.sys.Fs.exists(dir_abs.clone()) catch { std.sys.IoError { .. } => false }
+        if ex {
+            out.push(display.clone())
+        }
+        return
+    }
+    let seg = segs[idx].clone()
+    if seg == "**" {
+        fs_glob_walk(ev, dir_abs.clone(), segs.clone(), idx + 1u64, display.clone(), mut out)
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir_abs.clone()) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            let full = std.path.join(dir_abs.clone(), e.name.clone())
+            if check_is_dir(ev.cwd.clone(), full.clone()) {
+                fs_glob_walk(ev, full.clone(), segs.clone(), idx, fs_join_display(display.clone(), e.name.clone()), mut out)
+            }
+        }
+        return
+    }
+    if seg.contains("*") || seg.contains("?") {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir_abs.clone()) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if glob_match(seg.clone(), e.name.clone()) {
+                fs_glob_walk(ev, std.path.join(dir_abs.clone(), e.name.clone()), segs.clone(), idx + 1u64, fs_join_display(display.clone(), e.name.clone()), mut out)
+            }
+        }
+        return
+    }
+    fs_glob_walk(ev, std.path.join(dir_abs.clone(), seg.clone()), segs.clone(), idx + 1u64, fs_join_display(display.clone(), seg.clone()), mut out)
+}
+
+priv fn fs_copy_tree(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let mk: Option<()> = try { std.sys.Fs.make_dir_all(dst.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if mk.is_none() { return false }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(src.clone()) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        let s_child = std.path.join(src.clone(), e.name.clone())
+        let d_child = std.path.join(dst.clone(), e.name.clone())
+        // is_dir via list success (check_is_dir needs a cwd; src is absolute here).
+        let s_is_dir = check_is_dir(src.clone(), s_child.clone())
+        if s_is_dir {
+            if !fs_copy_tree(s_child.clone(), d_child.clone()) { return false }
+        } else {
+            let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(s_child.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+            let Some(data) = data_opt else { return false }
+            let ok: Option<()> = try { std.sys.Fs.write(d_child.clone(), data)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            if ok.is_none() { return false }
+        }
+    }
+    true
+}
+
+priv fn fs_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(src.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+    let Some(data) = data_opt else { return false }
+    let parent = std.path.parent(dst.clone()) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _mk: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let ok: Option<()> = try { std.sys.Fs.write(dst.clone(), data)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    ok.is_some()
+}
+
+/// Evaluates a `std/fs` function (call or pipeline form), honoring sandbox flags.
+pub fn Evaluator.eval_fs_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
+    let arg0 = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
+    if name == "glob" {
+        if arg0.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "glob requires a pattern", trace: [] }
+        }
+        let dir_opt = p2_opt_str(opts.clone(), "dir")
+        let base_abs = ""
+        let display0 = ""
+        let segs: Vec<str> = []
+        match dir_opt.clone() {
+            .Some(d) => {
+                if d.is_empty() {
+                    base_abs = ev.resolve_user_path(ev.cwd.clone())
+                    display0 = base_abs.clone()
+                } else {
+                    base_abs = ev.resolve_user_path(d.clone())
+                    display0 = base_abs.clone()
+                }
+                for s in arg0.split("/") {
+                    if !s.is_empty() { segs.push(s.clone()) }
+                }
+            },
+            .None => {
+                if arg0.starts_with("/") {
+                    base_abs = "/"
+                    display0 = "/"
+                    for s in arg0.split("/") {
+                        if !s.is_empty() { segs.push(s.clone()) }
+                    }
+                } else {
+                    base_abs = ev.resolve_user_path(ev.cwd.clone())
+                    display0 = ""
+                    for s in arg0.split("/") {
+                        if !s.is_empty() { segs.push(s.clone()) }
+                    }
+                }
+            },
+        }
+        ev.sandbox_check_read(base_abs.clone())?
+        let found: Vec<str> = []
+        fs_glob_walk(ev.clone(), base_abs.clone(), segs.clone(), 0u64, display0.clone(), mut found)
+        let sorted = sort_strings(found.clone())
+        let out: Vec<Value> = []
+        for f in sorted {
+            out.push(Value.Str(f.clone()))
+        }
+        return Value.List(out)
+    }
+    if name == "list-dir" {
+        let raw_path = if arg0.is_empty() { ev.cwd.clone() } else { arg0.clone() }
+        let resolved = ev.resolve_user_path(raw_path.clone())
+        ev.sandbox_check_read(resolved.clone())?
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(resolved.clone()) catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "list-dir: cannot read directory '${raw_path}'", trace: [] },
+        }
+        let names: Vec<str> = []
+        for e in entries.clone() {
+            names.push(e.name.clone())
+        }
+        let sorted = sort_strings(names.clone())
+        let out: Vec<Value> = []
+        for n in sorted {
+            let full = std.path.join(resolved.clone(), n.clone())
+            let is_dir = check_is_dir(ev.cwd.clone(), full.clone())
+            let exists = std.sys.Fs.exists(full.clone()) catch { std.sys.IoError { .. } => false }
+            let m: Map<str, Value> = Map.new()
+            m.insert("name", Value.Str(n.clone()))
+            m.insert("path", Value.Str(full.clone()))
+            m.insert("is_dir", Value.Bool(is_dir))
+            m.insert("is_file", Value.Bool(exists && !is_dir))
+            m.insert("size", Value.Long(if is_dir { 0i64 } else { fs_file_size(full.clone()) }))
+            out.push(Value.Record(m))
+        }
+        return Value.List(out)
+    }
+    if name == "stat-file" {
+        if arg0.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "stat-file requires a path", trace: [] }
+        }
+        let resolved = ev.resolve_user_path(arg0.clone())
+        ev.sandbox_check_read(resolved.clone())?
+        let exists = std.sys.Fs.exists(resolved.clone()) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return Value.Null
+        }
+        let is_dir = check_is_dir(ev.cwd.clone(), resolved.clone())
+        let m: Map<str, Value> = Map.new()
+        m.insert("path", Value.Str(resolved.clone()))
+        m.insert("exists", Value.Bool(true))
+        m.insert("is_dir", Value.Bool(is_dir))
+        m.insert("is_file", Value.Bool(!is_dir))
+        m.insert("size", Value.Long(if is_dir { 0i64 } else { fs_file_size(resolved.clone()) }))
+        return Value.Record(m)
+    }
+    if name == "mktemp" {
+        let prefix_opt = p2_opt_str(opts.clone(), "prefix")
+        let prefix = match prefix_opt {
+            .Some(p) => if p.is_empty() { "vsh-".clone() } else { p },
+            .None => "vsh-".clone(),
+        }
+        let dir_opt = p2_opt_str(opts.clone(), "dir")
+        let as_dir = p2_opt_present(opts.clone(), "dir")
+        let tmp_root = ev.env_vars.lookup("TMPDIR") ?? "/tmp"
+        let parent_abs = match dir_opt.clone() {
+            .Some(d) => if d.is_empty() { ev.resolve_user_path(tmp_root.clone()) } else { ev.resolve_user_path(d.clone()) },
+            .None => ev.resolve_user_path(tmp_root.clone()),
+        }
+        let attempt = 0u64
+        while attempt < 64u64 {
+            attempt += 1u64
+            let rand_hex = hex_encode(random_bytes(8u64)?)
+            let candidate = std.path.join(parent_abs.clone(), "${prefix}${rand_hex}")
+            let ex = std.sys.Fs.exists(candidate.clone()) catch { std.sys.IoError { .. } => false }
+            if ex {
+                continue
+            }
+            if ev.sandbox_check_write(candidate.clone(), "mktemp ${candidate}")? {
+                return Value.Str(candidate.clone())
+            }
+            let mk_parent: Option<()> = try { std.sys.Fs.make_dir_all(parent_abs.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            if mk_parent.is_none() {
+                fail .RuntimeError { code: 1i64, message: "mktemp: cannot create temp directory '${parent_abs}'", trace: [] }
+            }
+            if as_dir {
+                let made: Option<()> = try { std.sys.Fs.make_dir_all(candidate.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                if made.is_none() {
+                    fail .RuntimeError { code: 1i64, message: "mktemp: cannot create temp directory '${candidate}'", trace: [] }
+                }
+            } else {
+                let wrote: Option<()> = try { std.sys.Fs.write(candidate.clone(), [])?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                if wrote.is_none() {
+                    fail .RuntimeError { code: 1i64, message: "mktemp: cannot create temp file '${candidate}'", trace: [] }
+                }
+            }
+            return Value.Str(candidate.clone())
+        }
+        fail .RuntimeError { code: 1i64, message: "mktemp: could not allocate a unique name", trace: [] }
+    }
+    if name == "mkdir-p" {
+        if arg0.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "mkdir-p requires a path", trace: [] }
+        }
+        let resolved = ev.resolve_user_path(arg0.clone())
+        if ev.sandbox_check_write(resolved.clone(), "mkdir-p ${resolved}")? {
+            return Value.Bool(true)
+        }
+        let made: Option<()> = try { std.sys.Fs.make_dir_all(resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        if made.is_none() {
+            fail .RuntimeError { code: 1i64, message: "mkdir-p: cannot create directory '${arg0}'", trace: [] }
+        }
+        return Value.Bool(true)
+    }
+    if name == "rm-rf" {
+        if arg0.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "rm-rf requires a path", trace: [] }
+        }
+        let resolved = ev.resolve_user_path(arg0.clone())
+        if resolved == "/" || resolved == "." || resolved.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "rm-rf: refusing to remove '${arg0}'", trace: [] }
+        }
+        if ev.sandbox_check_write(resolved.clone(), "rm-rf ${resolved}")? {
+            return Value.Bool(true)
+        }
+        let exists = std.sys.Fs.exists(resolved.clone()) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return Value.Bool(true)
+        }
+        let removed: Option<()> = if check_is_dir(ev.cwd.clone(), resolved.clone()) {
+            try { std.sys.Fs.remove_tree(resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        } else {
+            try { std.sys.Fs.remove(resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        }
+        if removed.is_none() {
+            fail .RuntimeError { code: 1i64, message: "rm-rf: cannot remove '${arg0}'", trace: [] }
+        }
+        return Value.Bool(true)
+    }
+    if name == "cp-r" || name == "mv-path" {
+        let src_raw = arg0.clone()
+        let dst_raw = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else if piped_in.is_some() && vals.len() >= 1u64 { Value.to_text(vals[0].clone()) } else { "" }
+        let src_txt = if piped_in.is_some() && !vals.is_empty() && vals.len() < 2u64 { Value.to_text(piped_in.clone() ?? Value.Null) } else { src_raw.clone() }
+        let dst_txt = if piped_in.is_some() && vals.len() >= 1u64 && vals.len() < 2u64 { Value.to_text(vals[0].clone()) } else { dst_raw.clone() }
+        if src_txt.is_empty() || dst_txt.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "${name} requires (src, dst)", trace: [] }
+        }
+        let src = ev.resolve_user_path(src_txt.clone())
+        let dst = ev.resolve_user_path(dst_txt.clone())
+        ev.sandbox_check_read(src.clone())?
+        if ev.sandbox_check_write(dst.clone(), "${name} ${src} ${dst}")? {
+            return Value.Bool(true)
+        }
+        let src_exists = std.sys.Fs.exists(src.clone()) catch { std.sys.IoError { .. } => false }
+        if !src_exists {
+            fail .RuntimeError { code: 1i64, message: "${name}: no such file or directory '${src_txt}'", trace: [] }
+        }
+        if check_is_dir(ev.cwd.clone(), dst.clone()) {
+            dst = std.path.join(dst.clone(), fs_basename(src.clone()))
+        }
+        if name == "cp-r" {
+            let ok = if check_is_dir(ev.cwd.clone(), src.clone()) {
+                fs_copy_tree(src.clone(), dst.clone())
+            } else {
+                fs_copy_file(src.clone(), dst.clone())
+            }
+            if !ok {
+                fail .RuntimeError { code: 1i64, message: "cp-r: failed to copy '${src_txt}' to '${dst_txt}'", trace: [] }
+            }
+            return Value.Bool(true)
+        }
+        // mv-path: try rename, fall back to copy + remove.
+        let moved: Option<()> = try { std.sys.Fs.rename(src.clone(), dst.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        if moved.is_some() {
+            return Value.Bool(true)
+        }
+        let ok = if check_is_dir(ev.cwd.clone(), src.clone()) {
+            fs_copy_tree(src.clone(), dst.clone())
+        } else {
+            fs_copy_file(src.clone(), dst.clone())
+        }
+        if !ok {
+            fail .RuntimeError { code: 1i64, message: "mv-path: failed to move '${src_txt}' to '${dst_txt}'", trace: [] }
+        }
+        let _rm: Option<()> = if check_is_dir(ev.cwd.clone(), src.clone()) {
+            try { std.sys.Fs.remove_tree(src.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        } else {
+            try { std.sys.Fs.remove(src.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        }
+        return Value.Bool(true)
+    }
+    fail .RuntimeError { code: 127i64, message: "unknown std/fs function '${name}'", trace: [] }
+}
+
+// --- std/regex: bounded Thompson NFA -------------------------------------------------
+
+/// Character class used by the Thompson NFA (ranges over Unicode scalar values).
+pub struct RxClass {
+    pub negated: bool,
+    pub ranges: Vec<(u32, u32)>,
+}
+
+/// Instructions of the compiled Thompson NFA program.
+pub enum RxOp {
+    Ch(u32),
+    AnyChar,
+    Cls(RxClass),
+    Split,
+    Jmp,
+    AssertStart,
+    AssertEnd,
+    Match,
+}
+
+/// One NFA instruction; `out`/`out1` are successor program counters.
+pub struct RxInst {
+    pub op: RxOp,
+    pub out: u64,
+    pub out1: u64,
+}
+
+priv struct RxFrag {
+    start: u64,
+    outs: Vec<(u64, bool)>,
+}
+
+priv struct RxParser {
+    prog: Vec<RxInst>,
+    cps: Vec<u32>,
+    pos: u64,
+    failed: bool,
+}
+
+priv fn rx_codepoints(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for cp: u32 in text.chars() {
+        out.push(cp)
+    }
+    out
+}
+
+priv fn rx_class_digit() -> Vec<(u32, u32)> {
+    [(48u32, 57u32)]
+}
+
+priv fn rx_class_word() -> Vec<(u32, u32)> {
+    [(48u32, 57u32), (65u32, 90u32), (95u32, 95u32), (97u32, 122u32)]
+}
+
+priv fn rx_class_space() -> Vec<(u32, u32)> {
+    [(9u32, 13u32), (32u32, 32u32)]
+}
+
+priv fn rx_emit(mut p: RxParser, op: RxOp) -> u64 {
+    if p.prog.len() > 100000u64 {
+        p.failed = true
+    }
+    p.prog.push(RxInst { op: op.clone(), out: 0u64, out1: 0u64 })
+    p.prog.len() - 1u64
+}
+
+priv fn rx_patch(mut p: RxParser, outs: Vec<(u64, bool)>, target: u64) {
+    for o in outs {
+        let inst = p.prog[o.0].clone()
+        if o.1 {
+            inst.out1 = target
+        } else {
+            inst.out = target
+        }
+        p.prog[o.0] = inst
+    }
+}
+
+priv fn rx_set_out(mut p: RxParser, idx: u64, out: u64, out1: u64) {
+    let inst = p.prog[idx].clone()
+    inst.out = out
+    inst.out1 = out1
+    p.prog[idx] = inst
+}
+
+priv fn RxParser.peek(p: RxParser) -> Option<u32> {
+    if p.pos < p.cps.len() {
+        .Some(p.cps[p.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn RxParser.parse_alt(mut p: RxParser) -> RxFrag fails { VshError } {
+    let left = p.parse_concat()?
+    let frag = left.clone()
+    while p.peek() == Option.Some(124u32) {
+        p.pos += 1u64
+        let right = p.parse_concat()?
+        let split = rx_emit(mut p, RxOp.Split)
+        rx_set_out(mut p, split, frag.start, right.start)
+        let outs: Vec<(u64, bool)> = frag.outs.clone()
+        for o in right.outs.clone() {
+            outs.push(o.clone())
+        }
+        frag = RxFrag { start: split, outs: outs }
+    }
+    frag
+}
+
+priv fn RxParser.parse_concat(mut p: RxParser) -> RxFrag fails { VshError } {
+    let empty_start = rx_emit(mut p, RxOp.Jmp)
+    let frag = RxFrag { start: empty_start, outs: [(empty_start, false)] }
+    let first = true
+    while true {
+        match p.peek() {
+            .Some(cp) => {
+                if cp == 124u32 || cp == 41u32 {
+                    break
+                }
+            },
+            .None => break,
+        }
+        let atom = p.parse_repeat()?
+        if first {
+            frag = atom.clone()
+            first = false
+        } else {
+            rx_patch(mut p, frag.outs.clone(), atom.start)
+            frag = RxFrag { start: frag.start, outs: atom.outs.clone() }
+        }
+    }
+    frag
+}
+
+priv fn RxParser.parse_repeat(mut p: RxParser) -> RxFrag fails { VshError } {
+    let atom0 = p.parse_atom()?
+    let atom = atom0.clone()
+    while true {
+        match p.peek() {
+            .Some(42u32) => {
+                p.pos += 1u64
+                let split = rx_emit(mut p, RxOp.Split)
+                rx_set_out(mut p, split, atom.start, 0u64)
+                rx_patch(mut p, atom.outs.clone(), split)
+                atom = RxFrag { start: split, outs: [(split, true)] }
+            },
+            .Some(43u32) => {
+                p.pos += 1u64
+                let split = rx_emit(mut p, RxOp.Split)
+                rx_set_out(mut p, split, atom.start, 0u64)
+                rx_patch(mut p, atom.outs.clone(), split)
+                atom = RxFrag { start: atom.start, outs: [(split, true)] }
+            },
+            .Some(63u32) => {
+                p.pos += 1u64
+                let split = rx_emit(mut p, RxOp.Split)
+                rx_set_out(mut p, split, atom.start, 0u64)
+                let outs: Vec<(u64, bool)> = atom.outs.clone().clone()
+                outs.push((split, true))
+                atom = RxFrag { start: split, outs: outs }
+            },
+            _ => break,
+        }
+    }
+    atom
+}
+
+priv fn rx_escape_class(cp: u32) -> Option<RxClass> {
+    if cp == 100u32 {
+        return .Some(RxClass { negated: false, ranges: rx_class_digit() })
+    }
+    if cp == 68u32 {
+        return .Some(RxClass { negated: true, ranges: rx_class_digit() })
+    }
+    if cp == 119u32 {
+        return .Some(RxClass { negated: false, ranges: rx_class_word() })
+    }
+    if cp == 87u32 {
+        return .Some(RxClass { negated: true, ranges: rx_class_word() })
+    }
+    if cp == 115u32 {
+        return .Some(RxClass { negated: false, ranges: rx_class_space() })
+    }
+    if cp == 83u32 {
+        return .Some(RxClass { negated: true, ranges: rx_class_space() })
+    }
+    .None
+}
+
+priv fn rx_escape_char(cp: u32) -> u32 {
+    if cp == 110u32 { return 10u32 }
+    if cp == 116u32 { return 9u32 }
+    if cp == 114u32 { return 13u32 }
+    cp
+}
+
+priv fn RxParser.parse_class(mut p: RxParser) -> RxClass fails { VshError } {
+    // Current char is '['.
+    p.pos += 1u64
+    let negated = false
+    if p.peek() == Option.Some(94u32) {
+        negated = true
+        p.pos += 1u64
+    }
+    let ranges: Vec<(u32, u32)> = []
+    let first = true
+    while true {
+        match p.peek() {
+            .None => fail .RuntimeError { code: 1i64, message: "regex: unterminated character class", trace: [] },
+            .Some(93u32) => {
+                if !first {
+                    p.pos += 1u64
+                    break
+                }
+                // Literal ']' as first class char.
+                p.pos += 1u64
+                ranges.push((93u32, 93u32))
+                first = false
+            },
+            .Some(cp) => {
+                first = false
+                if cp == 92u32 {
+                    p.pos += 1u64
+                    match p.peek() {
+                        .None => fail .RuntimeError { code: 1i64, message: "regex: trailing backslash in class", trace: [] },
+                        .Some(ec) => {
+                            p.pos += 1u64
+                            match rx_escape_class(ec) {
+                                .Some(cls) => {
+                                    for r in cls.ranges {
+                                        ranges.push(r.clone())
+                                    }
+                                },
+                                .None => {
+                                    let lo = rx_escape_char(ec)
+                                    if p.peek() == Option.Some(45u32) && p.cps.len() > p.pos + 1u64 && p.cps[p.pos + 1u64] != 93u32 {
+                                        p.pos += 1u64
+                                        let hic = p.cps[p.pos]
+                                        p.pos += 1u64
+                                        ranges.push((lo, hic))
+                                    } else {
+                                        ranges.push((lo, lo))
+                                    }
+                                },
+                            }
+                        },
+                    }
+                    continue
+                }
+                p.pos += 1u64
+                if p.peek() == Option.Some(45u32) && p.cps.len() > p.pos + 1u64 && p.cps[p.pos + 1u64] != 93u32 {
+                    p.pos += 1u64
+                    let hic = p.cps[p.pos]
+                    p.pos += 1u64
+                    ranges.push((cp, hic))
+                } else {
+                    ranges.push((cp, cp))
+                }
+            },
+        }
+    }
+    RxClass { negated: negated, ranges: ranges }
+}
+
+priv fn RxParser.parse_atom(mut p: RxParser) -> RxFrag fails { VshError } {
+    match p.peek() {
+        .None => fail .RuntimeError { code: 1i64, message: "regex: unexpected end of pattern", trace: [] },
+        .Some(cp) => {
+            if cp == 40u32 {
+                p.pos += 1u64
+                let inner = p.parse_alt()?
+                if p.peek() != Option.Some(41u32) {
+                    fail .RuntimeError { code: 1i64, message: "regex: unterminated group '('", trace: [] }
+                }
+                p.pos += 1u64
+                return inner
+            }
+            if cp == 91u32 {
+                let cls = p.parse_class()?
+                let idx = rx_emit(mut p, RxOp.Cls(cls.clone()))
+                return RxFrag { start: idx, outs: [(idx, false)] }
+            }
+            if cp == 46u32 {
+                p.pos += 1u64
+                let idx = rx_emit(mut p, RxOp.AnyChar)
+                return RxFrag { start: idx, outs: [(idx, false)] }
+            }
+            if cp == 94u32 {
+                p.pos += 1u64
+                let idx = rx_emit(mut p, RxOp.AssertStart)
+                return RxFrag { start: idx, outs: [(idx, false)] }
+            }
+            if cp == 36u32 {
+                p.pos += 1u64
+                let idx = rx_emit(mut p, RxOp.AssertEnd)
+                return RxFrag { start: idx, outs: [(idx, false)] }
+            }
+            if cp == 92u32 {
+                p.pos += 1u64
+                match p.peek() {
+                    .None => fail .RuntimeError { code: 1i64, message: "regex: trailing backslash", trace: [] },
+                    .Some(ec) => {
+                        p.pos += 1u64
+                        match rx_escape_class(ec) {
+                            .Some(cls) => {
+                                let idx = rx_emit(mut p, RxOp.Cls(cls.clone()))
+                                return RxFrag { start: idx, outs: [(idx, false)] }
+                            },
+                            .None => {
+                                let idx = rx_emit(mut p, RxOp.Ch(rx_escape_char(ec)))
+                                return RxFrag { start: idx, outs: [(idx, false)] }
+                            },
+                        }
+                    },
+                }
+            }
+            p.pos += 1u64
+            let idx = rx_emit(mut p, RxOp.Ch(cp))
+            RxFrag { start: idx, outs: [(idx, false)] }
+        },
+    }
+}
+
+/// Compiles `pattern` to a Thompson NFA program plus its entry pc, or `None` when invalid/oversized.
+pub fn rx_compile(pattern: str) -> Option<(u64, Vec<RxInst>)> {
+    if pattern.len() > 10000u64 {
+        return .None
+    }
+    let p = RxParser { prog: [], cps: rx_codepoints(pattern.clone()), pos: 0u64, failed: false }
+    let frag_opt: Option<RxFrag> = try {
+        Option.Some(p.parse_alt()?)
+    } catch {
+        _ => Option.None,
+    }
+    let frag = match frag_opt {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    if p.failed || p.pos != p.cps.len() {
+        return .None
+    }
+    let match_idx = rx_emit(mut p, RxOp.Match)
+    rx_patch(mut p, frag.outs.clone(), match_idx)
+    .Some((frag.start, p.prog.clone()))
+}
+
+priv fn rx_class_matches(cls: RxClass, cp: u32) -> bool {
+    let inside = false
+    for r in cls.ranges.clone() {
+        if cp >= r.0 && cp <= r.1 {
+            inside = true
+            break
+        }
+    }
+    if cls.negated { !inside } else { inside }
+}
+
+priv fn rx_inst_matches(inst: RxInst, cp: u32) -> bool {
+    match inst.op {
+        .Ch(c) => cp == c,
+        .AnyChar => cp != 10u32,
+        .Cls(cls) => rx_class_matches(cls.clone(), cp),
+        _ => false,
+    }
+}
+
+priv struct RxThread {
+    pc: u64,
+    start: u64,
+}
+
+/// Leftmost-first (Perl-like) Pike VM search over codepoints starting at `from`.
+/// Returns the (start, end) codepoint span of the preferred match, if any.
+pub fn rx_search(prog: Vec<RxInst>, cps: Vec<u32>, from: u64) -> Option<(u64, u64)> {
+    rx_search_from(prog.clone(), cps.clone(), from, 0u64)
+}
+
+/// Pike VM search starting at instruction `entry`.
+pub fn rx_search_from(prog: Vec<RxInst>, cps: Vec<u32>, from: u64, entry: u64) -> Option<(u64, u64)> {
+    let cplen = cps.len()
+    let clist: Vec<RxThread> = []
+    let visited: Vec<u64> = []
+    for _ in 0..prog.len() {
+        visited.push(0u64)
+    }
+    let gen = 1u64
+    let matched: Option<(u64, u64)> = .None
+    let pos = from
+    while pos <= cplen {
+        if matched.is_none() {
+            let rebuilt = rx_add_thread_list(prog.clone(), clist.clone(), visited.clone(), gen, entry, pos, cplen, pos)
+            clist = rebuilt.0.clone()
+            visited = rebuilt.1.clone()
+        }
+        // Highest-priority Match thread wins; cut lower-priority threads.
+        let mi = 0u64
+        let found_start: Option<u64> = .None
+        while mi < clist.len() {
+            match prog[clist[mi].pc].op.clone() {
+                .Match => {
+                    found_start = .Some(clist[mi].start)
+                    break
+                },
+                _ => (),
+            }
+            mi += 1u64
+        }
+        if found_start is .Some(fs) {
+            matched = .Some((fs, pos))
+            let truncated: Vec<RxThread> = []
+            for i in 0..mi {
+                truncated.push(clist[i].clone())
+            }
+            clist = truncated
+        }
+        if pos >= cplen {
+            break
+        }
+        if matched.is_some() && clist.is_empty() {
+            break
+        }
+        gen += 1u64
+        let nlist: Vec<RxThread> = []
+        let nvisited = visited.clone()
+        let ncp = cps[pos]
+        for th in clist.clone() {
+            let inst = prog[th.pc].clone()
+            if rx_inst_matches(inst.clone(), ncp) {
+                let rebuilt = rx_add_thread_list(prog.clone(), nlist.clone(), nvisited.clone(), gen, inst.out, pos + 1u64, cplen, th.start)
+                nlist = rebuilt.0.clone()
+                nvisited = rebuilt.1.clone()
+            }
+        }
+        clist = nlist
+        visited = nvisited
+        pos += 1u64
+    }
+    matched
+}
+
+priv fn rx_add_thread_list(prog: Vec<RxInst>, list_in: Vec<RxThread>, visited_in: Vec<u64>, gen: u64, pc: u64, pos: u64, cplen: u64, start: u64) -> (Vec<RxThread>, Vec<u64>) {
+    let list = list_in.clone()
+    let visited = visited_in.clone()
+    rx_add_thread_inner(prog.clone(), mut list, mut visited, gen, pc, pos, cplen, start)
+    (list.clone(), visited.clone())
+}
+
+priv fn rx_add_thread_inner(prog: Vec<RxInst>, mut list: Vec<RxThread>, mut visited: Vec<u64>, gen: u64, pc: u64, pos: u64, cplen: u64, start: u64) {
+    if pc >= prog.len() {
+        return
+    }
+    if visited[pc] == gen {
+        return
+    }
+    visited[pc] = gen
+    let inst = prog[pc].clone()
+    match inst.op.clone() {
+        .Jmp => rx_add_thread_inner(prog.clone(), mut list, mut visited, gen, inst.out, pos, cplen, start),
+        .Split => {
+            rx_add_thread_inner(prog.clone(), mut list, mut visited, gen, inst.out, pos, cplen, start)
+            rx_add_thread_inner(prog.clone(), mut list, mut visited, gen, inst.out1, pos, cplen, start)
+        },
+        .AssertStart => {
+            if pos == 0u64 {
+                rx_add_thread_inner(prog.clone(), mut list, mut visited, gen, inst.out, pos, cplen, start)
+            }
+        },
+        .AssertEnd => {
+            if pos == cplen {
+                rx_add_thread_inner(prog.clone(), mut list, mut visited, gen, inst.out, pos, cplen, start)
+            }
+        },
+        _ => list.push(RxThread { pc: pc, start: start }),
+    }
+}
+
+priv fn rx_slice_cps(text: str, cps: Vec<u32>, byte_offsets: Vec<u64>, start_cp: u64, end_cp: u64) -> str {
+    let _ = cps.clone()
+    let bs = byte_offsets[start_cp]
+    let be = byte_offsets[end_cp]
+    text[bs..be].clone()
+}
+
+priv fn rx_byte_offsets(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0u64]
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        let size = if b < 128u8 { 1u64 } else if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else if b >= 192u8 { 2u64 } else { 1u64 }
+        let end = if i + size > n { n } else { i + size }
+        out.push(end)
+        i = end
+    }
+    out
+}
+
+/// Finds the first regex match span (start, end as byte offsets) at or after `from_byte`.
+pub fn rx_find_span(pattern: str, text: str, from_cp: u64) -> Option<(u64, u64)> {
+    let compiled = rx_compile(pattern.clone())?
+    let prog = compiled.1.clone()
+    let cps = rx_codepoints(text.clone())
+    let span = rx_search_from(prog.clone(), cps.clone(), from_cp, compiled.0)?
+    let offsets = rx_byte_offsets(text.clone())
+    .Some((offsets[span.0], offsets[span.1]))
+}
+
+/// Returns `true` when `pattern` matches anywhere in `text`.
+pub fn regex_match_str(pattern: str, text: str) -> bool {
+    rx_find_span(pattern.clone(), text.clone(), 0u64).is_some()
+}
+
+/// Returns the first match of `pattern` in `text`, or `null`-equivalent `None`.
+pub fn regex_find_str(pattern: str, text: str) -> Option<str> {
+    match rx_find_span(pattern.clone(), text.clone(), 0u64) {
+        .Some(span) => .Some(text[span.0..span.1].clone()),
+        .None => .None,
+    }
+}
+
+/// Returns all non-overlapping matches of `pattern` in `text`.
+pub fn regex_find_all_strs(pattern: str, text: str) -> Vec<str> {
+    let prog_opt = rx_compile(pattern.clone())
+    let out: Vec<str> = []
+    match prog_opt {
+        .None => return out,
+        .Some(compiled) => {
+            let prog = compiled.1.clone()
+            let cps = rx_codepoints(text.clone())
+            let offsets = rx_byte_offsets(text.clone())
+            let pos = 0u64
+            while pos <= cps.len() {
+                match rx_search_from(prog.clone(), cps.clone(), pos, compiled.0) {
+                    .None => break,
+                    .Some(span) => {
+                        out.push(text[offsets[span.0]..offsets[span.1]].clone())
+                        pos = if span.1 > span.0 { span.1 } else { span.1 + 1u64 }
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Replaces the first match of `pattern` in `text` (or all matches with `all`).
+pub fn regex_replace_str(pattern: str, text: str, replacement: str, all: bool) -> str {
+    let prog_opt = rx_compile(pattern.clone())
+    match prog_opt {
+        .None => text.clone(),
+        .Some(compiled) => {
+            let prog = compiled.1.clone()
+            let cps = rx_codepoints(text.clone())
+            let offsets = rx_byte_offsets(text.clone())
+            let out = std.bytes.Bytes.new()
+            let pos = 0u64
+            let last = 0u64
+            while pos <= cps.len() {
+                match rx_search_from(prog.clone(), cps.clone(), pos, compiled.0) {
+                    .None => break,
+                    .Some(span) => {
+                        out.push_str(text[offsets[last]..offsets[span.0]].clone())
+                        out.push_str(replacement.clone())
+                        last = span.1
+                        if !all {
+                            break
+                        }
+                        pos = if span.1 > span.0 { span.1 } else { span.1 + 1u64 }
+                    },
+                }
+            }
+            out.push_str(text[offsets[last]..text.len()].clone())
+            out.to_str() catch { std.Malformed { .. } => "" }
+        },
+    }
+}
+
+/// Splits `text` on non-overlapping matches of `pattern`.
+pub fn regex_split_strs(pattern: str, text: str) -> Vec<str> {
+    let prog_opt = rx_compile(pattern.clone())
+    let out: Vec<str> = []
+    match prog_opt {
+        .None => {
+            out.push(text.clone())
+            out
+        },
+        .Some(compiled) => {
+            let prog = compiled.1.clone()
+            let cps = rx_codepoints(text.clone())
+            let offsets = rx_byte_offsets(text.clone())
+            let pos = 0u64
+            let last = 0u64
+            while pos <= cps.len() {
+                match rx_search_from(prog.clone(), cps.clone(), pos, compiled.0) {
+                    .None => break,
+                    .Some(span) => {
+                        out.push(text[offsets[last]..offsets[span.0]].clone())
+                        last = span.1
+                        pos = if span.1 > span.0 { span.1 } else { span.1 + 1u64 }
+                    },
+                }
+            }
+            out.push(text[offsets[last]..text.len()].clone())
+            out
+        },
+    }
+}
+
+/// Evaluates a `std/regex` function (call or pipeline form).
+/// Call form: `regex-find(pattern, text)`; pipeline form: `$text | regex-find pattern`.
+pub fn Evaluator.eval_regex_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value fails { VshError } {
+    let _ = ev
+    let pattern = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+    let (text, replacement) = if name == "regex-replace" {
+        if piped_in.is_some() {
+            let repl = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+            (Value.to_text(piped_in.clone() ?? Value.Null), repl)
+        } else {
+            let t = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+            let repl = if vals.len() >= 3u64 { Value.to_text(vals[2].clone()) } else { "" }
+            (t, repl)
+        }
+    } else if piped_in.is_some() && vals.len() < 2u64 {
+        (Value.to_text(piped_in.clone() ?? Value.Null), "".clone())
+    } else if vals.len() >= 2u64 {
+        (Value.to_text(vals[1].clone()), "".clone())
+    } else if piped_in is .Some(pv) {
+        (Value.to_text(pv), "".clone())
+    } else {
+        ("".clone(), "".clone())
+    }
+    if pattern.is_empty() && vals.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "${name} requires a pattern", trace: [] }
+    }
+    if rx_compile(pattern.clone()).is_none() {
+        fail .RuntimeError { code: 1i64, message: "regex: invalid pattern '${pattern}'", trace: [] }
+    }
+    if name == "regex-match" {
+        return Value.Bool(regex_match_str(pattern.clone(), text.clone()))
+    }
+    if name == "regex-find" {
+        return match regex_find_str(pattern.clone(), text.clone()) {
+            .Some(s) => Value.Str(s),
+            .None => Value.Null,
+        }
+    }
+    if name == "regex-find-all" {
+        let out: Vec<Value> = []
+        for s in regex_find_all_strs(pattern.clone(), text.clone()) {
+            out.push(Value.Str(s.clone()))
+        }
+        return Value.List(out)
+    }
+    if name == "regex-replace" {
+        let all = p2_opt_truthy(opts.clone(), "all")
+        return Value.Str(regex_replace_str(pattern.clone(), text.clone(), replacement.clone(), all))
+    }
+    // regex-split
+    let out: Vec<Value> = []
+    for s in regex_split_strs(pattern.clone(), text.clone()) {
+        out.push(Value.Str(s.clone()))
+    }
+    Value.List(out)
+}
+
+// --- std/http (thin curl wrapper) -----------------------------------------------------
+
+/// Validates that `url` starts with `http://` or `https://`.
+pub fn http_url_valid(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv fn http_ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn http_ascii_upper(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Builds the curl argument vector for an HTTP request (pure; `--` guards the URL).
+pub fn http_curl_args(method: str, url: str, body: Option<str>, headers: Vec<(str, str)>, content_type: Option<str>, timeout_ms: i64) -> Vec<str> {
+    let out: Vec<str> = ["-s", "-w", "\n%{http_code}", "-X", method.clone()]
+    for h in headers.clone() {
+        out.push("-H")
+        out.push("${h.0}: ${h.1}")
+    }
+    match content_type.clone() {
+        .Some(ct) => {
+            if !ct.is_empty() {
+                out.push("-H")
+                out.push("Content-Type: ${ct}")
+            }
+        },
+        .None => (),
+    }
+    match body.clone() {
+        .Some(b) => {
+            out.push("--data")
+            out.push(b.clone())
+        },
+        .None => (),
+    }
+    if timeout_ms > 0i64 {
+        out.push("--max-time")
+        let secs = timeout_ms.to_f64() / 1000.0
+        out.push("${secs}")
+    }
+    out.push("--")
+    out.push(url.clone())
+    out
+}
+
+priv fn http_headers_from_value(v: Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .Record(m) => {
+            for k in m.keys_view() {
+                let val = m.lookup(k) ?? Value.Undefined
+                out.push((k.clone(), Value.to_text(val)))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn http_parse_output(text: str) -> (i64, str) {
+    // Body is followed by "\n<status>" from curl's -w format.
+    let n = text.len()
+    let nl: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == 10u8 {
+            nl = .Some(i)
+            break
+        }
+    }
+    match nl {
+        .None => (0i64, text.clone()),
+        .Some(idx) => {
+            let tail = text[(idx + 1u64)..n].clone()
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(tail)?) } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            match parsed {
+                .Some(code) => (code, text[0u64..idx].clone()),
+                .None => (0i64, text.clone()),
+            }
+        },
+    }
+}
+
+/// Evaluates a `std/http` function via curl, honoring `--no-exec`/`--dry-run`/`--timeout`.
+pub fn Evaluator.eval_http_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
+    let method = if name == "http-get" {
+        "GET".clone()
+    } else if name == "http-post" {
+        "POST".clone()
+    } else if !vals.is_empty() {
+        // http-request <method> <url> ...
+        let m = http_ascii_lower(Value.to_text(vals[0].clone()))
+        if m == "get" { "GET".clone() } else if m == "post" { "POST".clone() } else if m == "put" { "PUT".clone() } else if m == "delete" { "DELETE".clone() } else if m == "patch" { "PATCH".clone() } else if m == "head" { "HEAD".clone() } else { http_ascii_upper(Value.to_text(vals[0].clone())) }
+    } else {
+        "GET".clone()
+    }
+    let url = if name == "http-request" {
+        if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
+    } else if !vals.is_empty() {
+        Value.to_text(vals[0].clone())
+    } else if piped_in is .Some(pv) {
+        Value.to_text(pv)
+    } else {
+        ""
+    }
+    if !http_url_valid(url.clone()) {
+        fail .RuntimeError { code: 1i64, message: "http: url must start with http:// or https:// (got '${url}')", trace: [] }
+    }
+    let body: Option<str> = .None
+    if name == "http-post" {
+        if vals.len() >= 2u64 {
+            body = .Some(Value.to_text(vals[1].clone()))
+        } else if piped_in is .Some(pv) {
+            body = .Some(Value.to_text(pv))
+        }
+    }
+    let headers: Vec<(str, str)> = []
+    let content_type: Option<str> = .None
+    for o in opts.clone() {
+        if o.0 == "headers" {
+            headers = http_headers_from_value(o.1.clone())
+        } else if o.0 == "content-type" || o.0 == "content_type" {
+            content_type = .Some(Value.to_text(o.1.clone()))
+        } else if o.0 == "body" {
+            body = .Some(Value.to_text(o.1.clone()))
+        } else if o.0 == "method" && name == "http-request" {
+            // Already captured positionally; named form is accepted and ignored here.
+            ()
+        }
+    }
+    if name == "http-post" && content_type.is_none() {
+        content_type = .Some("application/json".clone())
+    }
+    let curl_args = http_curl_args(method.clone(), url.clone(), body.clone(), headers.clone(), content_type.clone(), ev.timeout_ms)
+    let out_opt: Option<neotales.exec.Output> = try {
+        ev.run_external_command("curl".clone(), curl_args.clone(), [], .None, false)?
+    } catch {
+        VshError.RuntimeError { code, message, trace } => {
+            if message.contains("command exited non-zero") {
+                .None
+            } else {
+                fail .RuntimeError { code: code, message: message, trace: trace }
+            }
+        },
+        VshError.LexError { line, col, message } => fail .LexError { line: line, col: col, message: message },
+        VshError.ParseError { line, col, message } => fail .ParseError { line: line, col: col, message: message },
+        VshError.CheckError { line, col, message } => fail .CheckError { line: line, col: col, message: message },
+        VshError.ExitSignal { code } => fail .ExitSignal { code: code },
+    }
+    let (status, resp_body) = match out_opt {
+        .Some(o) => http_parse_output(o.text()),
+        .None => (0i64, "".clone()),
+    }
+    let m: Map<str, Value> = Map.new()
+    m.insert("status", Value.Long(status))
+    m.insert("body", Value.Str(resp_body.clone()))
+    m.insert("ok", Value.Bool(status >= 200i64 && status < 300i64))
+    Value.Record(m)
+}

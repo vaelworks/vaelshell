@@ -46,6 +46,23 @@ keychain-set "git.example.com" "ted" "my-token" --label "work token"
 let stored = keychain-get "git.example.com" "ted"   // secret, prints *******
 ```
 
+P2 scripting & human UX (see [docs/spec.md](docs/spec.md)):
+
+```vsh
+import std/fs
+import std/regex
+let names = glob("/tmp/logs/**/*.txt") | map { |p| $p }   // recursive ** glob
+let hits = regex-find-all("[0-9]+", "id=42; port=8080")    // linear-time Thompson NFA
+let body = <<EOF
+hello $name
+EOF
+defer { println "cleanup" }                               // LIFO, even on error unwind
+on-exit { println "bye" }
+let total = [1, 2, 3] | reduce 0 { |acc, x| $acc + $x }   // global collection pipelines
+```
+
+`std/fs` (`glob`, `list-dir`, `stat-file`, `mktemp`, `mkdir-p`, `rm-rf`, `cp-r`, `mv-path`), `std/regex` (`regex-match`/`find`/`find-all`/`replace`/`split`), and thin `std/http` (curl wrapper returning `{status, body, ok}`) are sandbox-aware. Text errors print source carets and "Did you mean?" suggestions; the REPL gains Ctrl-R reverse history search and UTF-8-correct cursor editing.
+
 `protect` / `unprotect` encrypt values into self-contained AES-256-GCM envelopes (60-byte authenticated `VSHP` header; chunked AEAD for large payloads), keyed by `--key` (PBKDF2/HKDF-SHA256) or an automatic per-user master key from the OS keychain / `<state_dir>/protect.key` fallback (0600). `std/binary` adds base64/hex/SHA-256/byte utilities. See `docs/spec.md` §8.2 for the envelope format:
 
 ```vsh
@@ -85,7 +102,7 @@ blood build vaelshell.cli.main -o ./vsh
 - **Trust for directory `.vshrc`:** project `.vshrc` files are untrusted by default and load only when their current SHA-256 is recorded in `<state>/trusted.json` (`vsh trust [path]`, `vsh trust list`, `vsh untrust [path]`), when `--allow-dir-rc` is passed, or when you answer the interactive `[t]rust/[o]nce/[v]iew/[d]eny` prompt — non-interactive runs (`vsh -c`, `vsh run`, `vsh complete`, CI) skip untrusted files with a stderr notice instead of blocking. System (`/etc/vsh/*`) and user config files always load. Any modification invalidates trust until re-trusted. `$IS_INTERACTIVE` mirrors `$host.IS_INTERACTIVE`; `--noninteractive`/`--non-interactive` forces it false and suppresses all prompts.
 - **Flags:** `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, and `--clean` (both) skip loading (including directory `.vshrc` files). Scripts (`vsh <file>`, `vsh -c`) stay clean of profile/global rc unless `--login` or `--rc` is passed explicitly, and directory `.vshrc` files load only when trusted (see above) unless `--no-rc`/`--no-profile`/`--clean` is used.
 - **REPL upgrades:** startup files run once at REPL start, multi-line blocks (unclosed delimiters/quotes/trailing `\`) buffer behind a `... ` prompt, and every submitted command is appended to `$host.HISTORY_FILE` (`history()` builtin).
-- **Interactive editing:** on a TTY the REPL edits lines in raw mode (terminal state saved/restored with `stty` around every command) with Tab completion, Up/Down history navigation, and Ctrl-A/E/C/D editing; piped/captured stdin keeps the deterministic cooked-line loop.
+- **Interactive editing:** on a TTY the REPL edits lines in raw mode (terminal state saved/restored with `stty` around every command) with Tab completion, Up/Down history navigation, Ctrl-R reverse incremental history search, UTF-8-codepoint cursor movement/backspace, and Ctrl-A/E/C/D editing; piped/captured stdin keeps the deterministic cooked-line loop.
 
 ## Completion
 

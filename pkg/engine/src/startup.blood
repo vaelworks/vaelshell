@@ -571,6 +571,7 @@ priv fn dir_rc_redir_kind_fp(k: RedirKind) -> str {
         .StderrToStdout => "2>&1",
         .StdoutToStderr => ">&2",
         .HereString => "<<<",
+        .HeredocStdin => "<<",
     }
 }
 
@@ -791,6 +792,7 @@ priv fn dir_rc_stmt_fp(stmt: Stmt) -> str {
         .ContinueStmt { .. } => "continue;",
         .FallthroughStmt { .. } => "fallthrough;",
         .BlockStmt { body, .. } => "{${dir_rc_stmts_fp(body)}}",
+        .DeferStmt { body, .. } => "defer{${dir_rc_stmts_fp(body)}}",
         .ImportStmt { path, version, names, .. } => "import ${path}@${version}(${std.text.join(names.clone(), ",")});",
         .ModuleManifest { manifest, .. } => "module(${dir_rc_expr_fp(manifest)});",
         .SourceStmt { path, .. } => "source(${dir_rc_expr_fp(path)});",

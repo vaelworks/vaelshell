@@ -84,6 +84,7 @@ pub fn all_std_modules() -> Vec<str> {
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
+        "fs", "regex", "http",
     ]
 }
 
@@ -176,6 +177,15 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "assert" {
         return ["ok", "fail", "assert-ok", "assert-true", "assert-false", "assert-equal", "assert-not-equal", "assert-throws", "assert-null", "assert-not-null", "assert-type"]
     }
+    if mod_name == "fs" {
+        return ["glob", "list-dir", "stat-file", "mktemp", "mkdir-p", "rm-rf", "cp-r", "mv-path"]
+    }
+    if mod_name == "regex" {
+        return ["regex-match", "regex-find", "regex-find-all", "regex-replace", "regex-split"]
+    }
+    if mod_name == "http" {
+        return ["http-get", "http-post", "http-request"]
+    }
     []
 }
 
@@ -195,6 +205,9 @@ pub fn global_builtin_functions() -> Vec<str> {
         "list-functions", "get-function", "list-modules", "get-module",
         "register-completer", "unregister-completer", "complete-line",
         "timeout",
+        "map", "reduce", "sort-by", "unique", "keys", "values",
+        "reverse", "flatten", "take", "skip",
+        "on-exit",
     ]
 }
 
@@ -830,6 +843,7 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
+    lines.push("  std/fs, std/regex, std/http")
     lines.push("OS Modules (top-level imports):")
     lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
@@ -938,7 +952,151 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "timeout" { return .Some("timeout <duration> <block> — Run <block> with <duration> (e.g. 500ms, 5s, 2m) as the external command timeout.") }
     if name == "is-empty" { return .Some("is-empty <value> — Return true if <value> is empty (empty string/list/record, 0, false, or null).") }
     if name == "is-not-empty" { return .Some("is-not-empty <value> — Return true if <value> is not empty.") }
+    if name == "glob" { return .Some("glob <pattern> [--dir <dir>] — Recursive (**) filesystem glob, sorted (std/fs).") }
+    if name == "list-dir" { return .Some("list-dir [path] — Structured directory entries {name, path, is_dir, is_file, size} (std/fs).") }
+    if name == "stat-file" { return .Some("stat-file <path> — {path, exists, is_dir, is_file, size} record or null when missing (std/fs).") }
+    if name == "mktemp" { return .Some("mktemp [--dir <dir>] [--prefix <p>] — Create a unique temp file (or directory with --dir) and return its path (std/fs).") }
+    if name == "mkdir-p" { return .Some("mkdir-p <path> — Create a directory and all parents (std/fs).") }
+    if name == "rm-rf" { return .Some("rm-rf <path> — Recursively remove a file or directory tree (std/fs).") }
+    if name == "cp-r" { return .Some("cp-r <src> <dst> — Recursively copy a file or directory tree (std/fs).") }
+    if name == "mv-path" { return .Some("mv-path <src> <dst> — Move a file or directory (std/fs).") }
+    if name == "regex-match" { return .Some("regex-match <pattern> <text> — True when the pattern matches anywhere in text (std/regex).") }
+    if name == "regex-find" { return .Some("regex-find <pattern> <text> — First match text or null (std/regex).") }
+    if name == "regex-find-all" { return .Some("regex-find-all <pattern> <text> — All non-overlapping matches (std/regex).") }
+    if name == "regex-replace" { return .Some("regex-replace <pattern> <text> <replacement> [--all] — Replace first (or all) matches (std/regex).") }
+    if name == "regex-split" { return .Some("regex-split <pattern> <text> — Split text on matches (std/regex).") }
+    if name == "http-get" { return .Some("http-get <url> [--headers <record>] — GET via curl; {status, body, ok} record (std/http).") }
+    if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST via curl; {status, body, ok} (std/http).") }
+    if name == "http-request" { return .Some("http-request <method> <url> [--body <body>] [--headers <record>] — Arbitrary HTTP method via curl; {status, body, ok} (std/http).") }
+    if name == "map" { return .Some("map <list> { |x| ... } — Apply a closure to each element (global collection builtin).") }
+    if name == "reduce" { return .Some("reduce <list> <init> { |acc, x| ... } — Fold a list with a closure (global collection builtin).") }
+    if name == "sort-by" { return .Some("sort-by <list> [field|{ |x| key }] [--desc] — Sort records by field/key, or values directly (global).") }
+    if name == "unique" { return .Some("unique <list> — Deduplicate preserving first-seen order (global).") }
+    if name == "keys" { return .Some("keys <record> — Record field names in insertion order (global).") }
+    if name == "values" { return .Some("values <record> — Record field values in insertion order (global).") }
+    if name == "reverse" { return .Some("reverse <list|string> — Reverse a list or string (global).") }
+    if name == "flatten" { return .Some("flatten <list> — Recursively flatten nested lists (global).") }
+    if name == "take" { return .Some("take <list> <n> — First n elements (global).") }
+    if name == "skip" { return .Some("skip <list> <n> — Elements after the first n (global).") }
+    if name == "on-exit" { return .Some("on-exit { ... } — Register a block to run (LIFO) when the script exits (global).") }
     if name == "parse-json" { return .Some("parse-json [text] — Parse JSON text into a value (std/json).") }
     if name == "emit-json" { return .Some("emit-json [value] [--indent <n>] — Serialize a value as JSON (std/json).") }
     .None
+}
+
+/// Levenshtein edit distance between two strings (byte-wise; ample for ASCII identifiers).
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let alen = a.len()
+    let blen = b.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let prev: Vec<u64> = []
+    for j in 0..=blen { prev.push(j) }
+    let i = 1u64
+    while i <= alen {
+        let cur: Vec<u64> = [i]
+        let j = 1u64
+        while j <= blen {
+            let cost = if a.byte(i - 1u64) == b.byte(j - 1u64) { 0u64 } else { 1u64 }
+            let del = prev[j] + 1u64
+            let ins = cur[j - 1u64] + 1u64
+            let sub = prev[j - 1u64] + cost
+            let best = del
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            cur.push(best)
+            j += 1u64
+        }
+        prev = cur
+        i += 1u64
+    }
+    prev[blen]
+}
+
+/// Suggests up to 3 candidate names within edit distance 2 of `name`, ordered by (distance, name).
+pub fn suggest_names(name: str, candidates: Vec<str>) -> Vec<str> {
+    let scored: Vec<(u64, str)> = []
+    for cand in candidates {
+        if cand == name { continue }
+        let d = edit_distance(name.clone(), cand.clone())
+        if d <= 2u64 {
+            scored.push((d, cand.clone()))
+        }
+    }
+    // Insertion sort by (distance, name), then take the first three.
+    let i = 1u64
+    while i < scored.len() {
+        let key = scored[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev_e = scored[j - 1u64].clone()
+            let out_of_order = prev_e.0 > key.0 || (prev_e.0 == key.0 && str_cmp(prev_e.1.clone(), key.1.clone()) > 0i64)
+            if !out_of_order { break }
+            scored[j] = prev_e
+            j -= 1u64
+        }
+        scored[j] = key
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for e in scored {
+        if out.len() >= 3u64 { break }
+        out.push(e.1.clone())
+    }
+    out
+}
+
+/// Returns the `Did you mean: ...` suffix for `name` against `candidates` (empty when no close match).
+pub fn did_you_mean_suffix(name: str, candidates: Vec<str>) -> str {
+    let sugg = suggest_names(name.clone(), candidates)
+    if sugg.is_empty() {
+        return ""
+    }
+    "\nDid you mean: ${std.text.join(sugg, ", ")}?"
+}
+
+/// Extracts the quoted name from an unknown-command/function error message, when present.
+pub fn extract_quoted_name(message: str) -> str {
+    let open: Option<u64> = try { Option.Some(message.find("'")?) } catch { NotFound { .. } => Option.None }
+    match open {
+        .Some(o) => {
+            let tail = message[(o + 1u64)..message.len()].clone()
+            let close_rel: Option<u64> = try { Option.Some(tail.find("'")?) } catch { NotFound { .. } => Option.None }
+            match close_rel {
+                .Some(c) => tail[0u64..c].clone(),
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+/// Returns the 1-based source line `line` of `src` (empty when out of range).
+pub fn source_line_at(src: str, line: u64) -> str {
+    if line == 0u64 { return "" }
+    let lines = src.split("\n")
+    let idx = line - 1u64
+    if idx >= lines.len() { return "" }
+    let raw = lines[idx].clone()
+    if raw.ends_with("\r") {
+        raw[0u64..(raw.len() - 1u64)].clone()
+    } else {
+        raw
+    }
+}
+
+/// Formats a source snippet for line/col: the offending line plus a caret line pointing at `col` (1-based).
+pub fn format_source_caret(src: str, line: u64, col: u64) -> str {
+    let text = source_line_at(src.clone(), line)
+    if text.is_empty() && line != 0u64 {
+        // Still emit a caret at the requested column for an empty line.
+        if line > src.split("\n").len() {
+            return ""
+        }
+    }
+    let padn = if col > 0u64 { col - 1u64 } else { 0u64 }
+    let pad = std.bytes.Bytes.new()
+    for _ in 0..padn { pad.push_byte(32u8) }
+    let padding = pad.to_str() catch { std.Malformed { .. } => "" }
+    "${text}\n${padding}^"
 }

@@ -109,6 +109,16 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { VshError } {
         .KwTry => p.parse_try_stmt()?,
         .KwImport => p.parse_import()?,
         .KwSource => p.parse_source()?,
+        .KwDefer => {
+            let t = p.advance()
+            let body: Vec<Stmt> = if p.peek().kind == .LBrace {
+                p.parse_block()?
+            } else {
+                let e = p.parse_statement_expr()?
+                [Stmt.ExprStmt { expr: e, line: t.line, col: t.col }]
+            }
+            Stmt.DeferStmt { body: body, line: t.line, col: t.col }
+        },
         .KwReturn => {
             let t = p.advance()
             if p.peek().kind == .Newline || p.peek().kind == .Semi || p.peek().kind == .RBrace || p.peek().kind == .Eof {
@@ -971,9 +981,35 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
     }
     let args: Vec<CmdArg> = []
     let redirects: Vec<Redirect> = []
+    let heredoc_unfilled = 0u64
 
     while !is_cmd_terminator(p.peek().kind) {
         let t = p.peek()
+        // Heredoc: <<EOF ... EOF (body token replaces the newline after the header line)
+        if t.kind == .HeredocStart {
+            let _ = p.advance()
+            redirects.push(Redirect { kind: .HeredocStdin, target: .None })
+            heredoc_unfilled += 1u64
+            continue
+        }
+        if t.kind == .HeredocBodyInterp || t.kind == .HeredocBodyLit {
+            let btok = p.advance()
+            let bexpr = if btok.kind == .HeredocBodyInterp { Expr.InterpStr(btok.text.clone()) } else { Expr.StrLit(btok.text.clone()) }
+            let ridx = 0u64
+            while ridx < redirects.len() {
+                let is_placeholder = match redirects[ridx].clone() { Redirect { kind: .HeredocStdin, target: .None } => true, _ => false }
+                if is_placeholder {
+                    redirects[ridx] = Redirect { kind: .HeredocStdin, target: .Some(bexpr.clone()) }
+                    break
+                }
+                ridx += 1u64
+            }
+            if heredoc_unfilled > 0u64 { heredoc_unfilled -= 1u64 }
+            if heredoc_unfilled == 0u64 {
+                break
+            }
+            continue
+        }
         // Redirections
         if t.kind == .Gt || t.kind == .RedirAppend || t.kind == .Lt || t.kind == .RedirErrOut || t.kind == .RedirErrAppend || t.kind == .RedirBothOut || t.kind == .RedirBothAppend || t.kind == .RedirHereStr {
             let rtok = p.advance()
@@ -1044,6 +1080,15 @@ priv fn Parser.parse_command(mut p: Parser) -> Expr fails { VshError } {
 
 priv fn Parser.parse_cmd_word(mut p: Parser) -> Expr fails { VshError } {
     let t = p.peek()
+    if t.kind == .HeredocStart {
+        let _ = p.advance()
+        let btok = p.peek()
+        if btok.kind == .HeredocBodyInterp || btok.kind == .HeredocBodyLit {
+            let bt = p.advance()
+            return if bt.kind == .HeredocBodyInterp { Expr.InterpStr(bt.text.clone()) } else { Expr.StrLit(bt.text.clone()) }
+        }
+        fail .ParseError { line: t.line, col: t.col, message: "expected heredoc body after '<<${t.text}'" }
+    }
     if t.kind == .Dollar {
         return p.parse_dollar_expr()?
     }
@@ -1388,6 +1433,24 @@ priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { VshError } {
             Expr.InterpStr(t.text)
         },
         .StrSingle => {
+            let t = p.advance()
+            Expr.StrLit(t.text)
+        },
+        .HeredocStart => {
+            let _ = p.advance()
+            let btok = p.peek()
+            if btok.kind == .HeredocBodyInterp || btok.kind == .HeredocBodyLit {
+                let bt = p.advance()
+                if bt.kind == .HeredocBodyInterp { Expr.InterpStr(bt.text.clone()) } else { Expr.StrLit(bt.text.clone()) }
+            } else {
+                fail .ParseError { line: tok.line, col: tok.col, message: "expected heredoc body after '<<${tok.text}'" }
+            }
+        },
+        .HeredocBodyInterp => {
+            let t = p.advance()
+            Expr.InterpStr(t.text)
+        },
+        .HeredocBodyLit => {
             let t = p.advance()
             Expr.StrLit(t.text)
         },
