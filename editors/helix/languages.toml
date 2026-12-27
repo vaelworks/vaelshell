@@ -1,0 +1,23 @@
+# VaelShell (`vsh`) for Helix.
+#
+# Merge this into ~/.config/helix/languages.toml (see README.md in this
+# directory), then run:
+#
+#   hx --grammar fetch && hx --grammar build
+
+[language-server.vaelshell-lsp]
+command = "vsh"
+args = ["lsp"]
+
+[[language]]
+name = "vaelshell"
+scope = "source.vsh"
+file-types = ["vsh", "vshm"]
+shebangs = ["vsh"]
+comment-token = "//"
+grammar = "vaelshell"
+language-servers = ["vaelshell-lsp"]
+
+[[grammar]]
+name = "vaelshell"
+source = { git = "https://github.com/vaelworks/tree-sitter-vaelshell", rev = "3860f06c699d2eafa66b967ecfacea210a6c7c4a" }
