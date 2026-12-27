@@ -12,6 +12,82 @@ test "repl persists state across lines and respects $host.prompt" {
     }
 }
 
+test "needs_continuation detects open delimiters quotes and trailing backslash" {
+    assert needs_continuation("fn foo() {")
+    assert needs_continuation("foo(")
+    assert needs_continuation("let xs = [1, 2")
+    assert needs_continuation("\"unterminated")
+    assert needs_continuation("'unterminated")
+    assert needs_continuation("`unterminated")
+    assert needs_continuation("echo foo \\")
+    assert needs_continuation("println \"a\\\"b")
+    assert !needs_continuation("fn foo() {\n  return 1\n}")
+    assert !needs_continuation("println \"hi\"")
+    assert !needs_continuation("\"{\"")
+    assert !needs_continuation("'('")
+    assert !needs_continuation("// { comment\nx := 1")
+    assert !needs_continuation("\"a\\\"b\"")
+    assert !needs_continuation("let xs = [1, 2]")
+    assert !needs_continuation("")
+    assert !needs_continuation("x := 40")
+}
+
+test "repl multi-line fn definition call and history persistence" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Stdio.Capture.feed_text("x := 40\nfn double(n: long) long {\n  n * 2\n}\ndouble(21)\nexit\n")
+        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [] }
+        let code = run_repl(opts)
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("... ")
+        assert out.contains("42\n")
+
+        let saved = std.sys.Fs.read_text("/home/u/.local/state/vsh/history")?
+        assert saved.contains("x := 40")
+        assert saved.contains("double(21)")
+
+        // A fresh REPL session loads the persisted history.
+        std.sys.Stdio.Capture.feed_text("let hh = history()\nlet joined = $$hh | join \",\"\nprintln \"$$joined\"\nexit\n")
+        let opts2 = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [] }
+        let code2 = run_repl(opts2)
+        assert code2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out2.contains("x := 40")
+        assert out2.contains("double(21)")
+    }
+}
+
+test "repl runs startup files and logout on login exit, clean skips them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.config/vsh")?
+        std.sys.write_text("/home/u/.config/vsh/profile.vsh", "let profile_src = \"from-profile\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/vshrc.vsh", "let rc_src = \"from-vshrc\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/logout.vsh", "write-file(\"/home/u/logout.txt\", \"bye\")\n")?
+        std.sys.Fs.make_dir_all("/work")?
+
+        std.sys.Stdio.Capture.feed_text("println \"$$rc_src-$$profile_src\"\nexit\n")
+        let opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [], is_login: true, is_interactive: true }
+        let code = run_repl(opts)
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("from-vshrc-from-profile\n")
+        assert std.sys.Fs.read_text("/home/u/logout.txt")? == "bye"
+
+        // --clean (no_rc + no_profile): neither profile, rc, nor logout runs.
+        std.sys.Fs.remove("/home/u/logout.txt")?
+        std.sys.Stdio.Capture.feed_text("println \"$$rc_src\"\nexit\n")
+        let clean_opts = vaelshell.engine.RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", script_args: [], is_login: true, is_interactive: true, no_rc: true, no_profile: true }
+        let code2 = run_repl(clean_opts)
+        assert code2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out2.contains("undefined\n")
+        assert !std.sys.Fs.exists("/home/u/logout.txt")?
+    }
+}
+
 test "repl supports interactive import std/ansi across lines" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("import std/ansi\nred(\"hi\")\nexit\n")

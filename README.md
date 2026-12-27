@@ -53,10 +53,27 @@ blood build vaelshell.cli.main -o ./vsh
 ./vsh -c 'println "$host.OS $host.version.SEMVER"'
 ```
 
+## Startup files & REPL
+
+`vsh` follows the classic login-shell bootstrap scheme (full details in [docs/spec.md §10](docs/spec.md)):
+
+- **Config/state dirs:** `$host.CONFIG_DIR` (`$VSH_CONFIG_DIR` → Windows `%APPDATA%/vsh` → `$XDG_CONFIG_HOME/vsh` → `~/.config/vsh`), `$host.STATE_DIR` (Windows `%LOCALAPPDATA%/vsh` → `$XDG_STATE_HOME/vsh` → `~/.local/state/vsh`), and `$host.HISTORY_FILE` (`$VSH_HISTORY_FILE` → `<state>/history`).
+- **Login profile** (`--login`/`-l`): system `/etc/vsh/profile.vsh|profile`, then `<config>/profile.vsh`, `<config>/profile`, `~/.profile.vsh`. Logout files (`logout.vsh`, `logout`, `~/.logout.vsh`) run on clean login exit.
+- **Interactive rc:** system `/etc/vsh/vshrc.vsh|vshrc.sh|vshrc`, then `<config>/vshrc.vsh`, `<config>/vshrc.sh`, `~/.vshrc` — or `--rc <file>` for a custom file.
+- **Flags:** `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, and `--clean` (both) skip loading. Scripts (`vsh <file>`, `vsh -c`) stay clean unless `--login` or `--rc` is passed explicitly.
+- **REPL upgrades:** startup files run once at REPL start, multi-line blocks (unclosed delimiters/quotes/trailing `\`) buffer behind a `... ` prompt, and every submitted command is appended to `$host.HISTORY_FILE` (`history()` builtin).
+
+```sh
+vsh                    # interactive REPL with vshrc + persistent history
+vsh --login            # login shell (profile + logout)
+vsh --clean            # no profile/rc/logout
+printf 'fn f() {\n  1\n}\nf\n' | ./vsh --clean   # multi-line input works piped too
+```
+
 ## Milestones & TODO
 
 - **Milestone 1 (done):** `.vsh` script runner, path-based script execution (`./path/to/script my-arg`) with cross-platform `#!` shebang & UTF-8 BOM support, static checker (`vsh check`), first-class `block` closures + built-in test runner (`test`, `run-tests`, `vsh test`) and `std/assert`, interpreter, global predicates (including `is-elevated` and `is-not-empty`), scope-aware introspection (`list-functions`, `get-function`, `list-modules`, `get-module`), `std/*` modules (`json`, `yaml`, `toml`, `ini`, `csv`, `semver` including `semver-satisfies` range matching, `ansi` including color capability detection, `progress` with live `\r` status lines / progress bars / spinners, `workers` with PowerShell-style background jobs and bounded `queue-work`, `help` with `@help` / `@example` attributes and `help` / `help-info`, `log`, `datetime`, `paths`, `winreg`, `assert`), `std/*` engine version validation (`import std/<mod>@<range>`), `pkg/posix`, `module.vshm` typed `dep`/`deps` dependencies with SemVer range resolution + `vsh pkg` (`add`, `install`, `list`, `update`, `remove`, `sync`).
-- **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`), completion, job control.
+- **Milestone 2 (in progress):** Interactive REPL (`pkg/repl`) with profile/vshrc/logout startup bootstrap, multi-line buffering, and persistent history; completion and job control still TODO.
 - **Milestone 3 (TODO):**
   - **Code signing & signed-only execution policy:** sign `.vsh` scripts and `module.vshm` modules, and support an execution policy that only allows signed scripts/modules to run or be imported.
 

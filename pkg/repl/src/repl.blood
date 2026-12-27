@@ -1,16 +1,125 @@
 namespace vaelshell.repl
 
+/// Returns `true` when `buf` is an incomplete chunk that needs more input
+/// before it can be evaluated: an unclosed `{`/`[`/`(` delimiter, an
+/// unclosed single/double/backtick quote, or a trailing `\` continuation.
+///
+/// Single/double/backtick quotes are tracked (backslash escapes are honored
+/// inside double and backtick quotes, and for a quote character outside any
+/// quote), `//` line comments are skipped, and delimiters inside quotes or
+/// comments do not count.
+pub fn needs_continuation(buf: str) -> bool {
+    let brace_depth = 0i64
+    let bracket_depth = 0i64
+    let paren_depth = 0i64
+    let quote = 0u8
+    let escaped = false
+    let in_comment = false
+    let i = 0u64
+    let n = buf.len()
+
+    while i < n {
+        let b = buf.byte(i)
+        if in_comment {
+            if b == 10u8 {
+                in_comment = false
+            }
+            i += 1u64
+            continue
+        }
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if quote == 34u8 || quote == 96u8 {
+            if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if quote == 39u8 {
+            if b == 39u8 {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        // Outside any quote.
+        if b == 47u8 && i + 1u64 < n && buf.byte(i + 1u64) == 47u8 {
+            in_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 92u8 {
+            escaped = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == 123u8 {
+            brace_depth += 1i64
+        } else if b == 125u8 {
+            if brace_depth > 0i64 {
+                brace_depth -= 1i64
+            }
+        } else if b == 91u8 {
+            bracket_depth += 1i64
+        } else if b == 93u8 {
+            if bracket_depth > 0i64 {
+                bracket_depth -= 1i64
+            }
+        } else if b == 40u8 {
+            paren_depth += 1i64
+        } else if b == 41u8 {
+            if paren_depth > 0i64 {
+                paren_depth -= 1i64
+            }
+        }
+        i += 1u64
+    }
+
+    if escaped {
+        return true
+    }
+    if quote != 0u8 {
+        return true
+    }
+    brace_depth > 0i64 || bracket_depth > 0i64 || paren_depth > 0i64
+}
+
 /// Runs an interactive VaelShell REPL session reading lines from `std.sys.Stdio`.
+///
+/// On startup it sources the login profile / interactive rc files (see
+/// `vaelshell.engine` `run_startup_files`) and loads persistent history from
+/// `$host.HISTORY_FILE`. Multi-line blocks (unclosed delimiters, quotes, or a
+/// trailing `\`) are buffered behind a `... ` continuation prompt and only
+/// evaluated once complete; every submitted command is appended to the
+/// history file. On clean exit of a login shell, logout files run.
 pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let repl_opts = opts.clone()
     repl_opts.stream_stdout = true
     let ev = vaelshell.engine.Evaluator.new(repl_opts)
+    ev.run_startup_files()
+    let history_path = ev.history_file.clone()
+    ev.load_history(history_path.clone())
+
     let exit_code = 0u8
     let running = true
+    let pending_buf = ""
 
     while running {
-        let prompt = ev.prompt()
-        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(prompt))? } catch { std.sys.IoError { .. } => () }
+        if pending_buf.is_empty() {
+            let prompt = ev.prompt()
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(prompt))? } catch { std.sys.IoError { .. } => () }
+        }
 
         let buf = std.bytes.Bytes.new()
         let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
@@ -20,14 +129,32 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
         let chunk = buf.to_str() catch { std.Malformed { .. } => "" }
         let lines = chunk.lines()
         for raw_line in lines {
-            let line = raw_line.trim()
-            if line.is_empty() { continue }
-            if line == "exit" || line == "quit" {
-                running = false
-                break
+            if pending_buf.is_empty() {
+                let line = raw_line.trim()
+                if line.is_empty() { continue }
+                if line == "exit" || line == "quit" {
+                    running = false
+                    break
+                }
+                pending_buf = raw_line.clone()
+            } else {
+                pending_buf = "${pending_buf}\n${raw_line}"
             }
+
+            if needs_continuation(pending_buf.clone()) {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("... "))? } catch { std.sys.IoError { .. } => () }
+                continue
+            }
+
+            let to_eval = pending_buf.clone()
+            pending_buf = ""
+
+            if !to_eval.trim().is_empty() {
+                ev.append_history_line(history_path.clone(), to_eval.clone())
+            }
+
             let eval_res: Option<vaelshell.engine.RunOutput> = try {
-                Option.Some(ev.eval_chunk(line)?)
+                Option.Some(ev.eval_chunk(to_eval)?)
             } catch {
                 vaelshell.engine.VshError.ExitSignal { code } => {
                     exit_code = code.to_u8()
@@ -72,5 +199,7 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
             }
         }
     }
+
+    ev.run_logout_files()
     exit_code
 }

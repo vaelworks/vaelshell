@@ -160,6 +160,8 @@ Inside commands and double-quoted strings, variables use `$` (`$x`, `${x}`, `${e
 - **`host`** (`const` global record, cannot be overwritten):
   - `$host.OS`, `$host.ARCH`, `$host.OS_FAMILY`, `$host.EXE_SUFFIX`, `$host.PATH_SEP`
   - `$host.NAME` — hostname / computer name
+  - `$host.CONFIG_DIR`, `$host.STATE_DIR`, `$host.HISTORY_FILE` — resolved VaelShell config/state/history paths (read-only; see §10)
+  - `$host.IS_LOGIN`, `$host.IS_INTERACTIVE` — whether this session is a login shell / interactive REPL (read-only)
   - `$host.version.SEMVER`, `$host.version.MAJOR`, `$host.version.MINOR`, `$host.version.PATCH`
   - `$host.prompt` — prompt format string (configurable via `$host.prompt = "$>"`)
 - **`globals`**: Shared global record (`$globals.key = value` / `$globals.key`) readable and writable across functions and scopes. `$globals.args` and `$globals.host` are read-only and cannot be overwritten.
@@ -494,7 +496,58 @@ import std/json@^0.1.0                    // validates current vsh engine SemVer
 
 ---
 
-## 10. Implementation Architecture (Blood)
+## 10. Startup / Bootstrap Files, CLI Flags & Interactive REPL
+
+`vsh` follows the classic login-shell bootstrap scheme below.
+
+### Directory resolution
+
+| Directory | Resolution order |
+| --- | --- |
+| Config dir (`$host.CONFIG_DIR`) | `$VSH_CONFIG_DIR` if non-empty → on Windows `%APPDATA%/vsh` → `$XDG_CONFIG_HOME/vsh` if set → `~/.config/vsh` |
+| State dir (`$host.STATE_DIR`) | on Windows `%LOCALAPPDATA%/vsh` → `$XDG_STATE_HOME/vsh` if set → `~/.local/state/vsh` |
+| History file (`$host.HISTORY_FILE`) | `$VSH_HISTORY_FILE` if non-empty → `<state_dir>/history` |
+| System config dir | on Windows `%ProgramData%/vsh` → `/etc/vsh` |
+
+### File lookup order (first existing regular file wins, per level)
+
+- **Login profile** (only for login shells, unless `--no-profile`): optional system `<sys>/profile.vsh`, then `<sys>/profile`; then user `<config>/profile.vsh`, `<config>/profile`, `~/.profile.vsh`.
+- **Interactive rc** (interactive shells, unless `--no-rc`): optional system `<sys>/vshrc.vsh`, `<sys>/vshrc.sh`, `<sys>/vshrc`; then user `<config>/vshrc.vsh`, `<config>/vshrc.sh`, `~/.vshrc`. With `--rc <file>`, that file is sourced instead of the lookup (an unreadable `--rc` file is reported on stderr without aborting).
+- **Logout** (login shells only, on clean exit, unless `--no-profile`): first existing of `<config>/logout.vsh`, `<config>/logout`, `~/.logout.vsh`.
+
+Each startup file runs in the current evaluator with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at it (restored afterwards); errors are reported on stderr and never crash the shell. System-level and user-level files both run when present (system first, then user).
+
+**Scripts stay clean by default:** `vsh <file.vsh>` and `vsh -c ...` load neither profile nor rc unless `--login` or `--rc <file>` is passed explicitly.
+
+### CLI flags
+
+| Flag | Effect |
+| --- | --- |
+| `-l`, `--login` | Login shell: source profile files (and logout on exit) |
+| `--rc <file>` (also `--rc=<file>`) | Source `<file>` as the rc instead of the vshrc lookup |
+| `--no-rc`, `--norc` | Do not source any rc file |
+| `--no-profile`, `--noprofile` | Do not source profile/logout files |
+| `--clean` | Shorthand for `--no-rc --no-profile` |
+
+Embedding via `RunOptions` exposes the same switches: `is_login`, `is_interactive`, `no_rc`, `no_profile`, `custom_rc` (all default off/empty). The session also carries `config_dir`, `state_dir`, and `history_file`, mirrored read-only on `$host` as `CONFIG_DIR`, `STATE_DIR`, `HISTORY_FILE`, `IS_LOGIN`, `IS_INTERACTIVE`.
+
+### Interactive REPL
+
+- **Startup:** `run_repl` sources profile/rc files once (per the flags above; the CLI sets `is_interactive` when launching the REPL) and loads persistent history from `$host.HISTORY_FILE`.
+- **Multi-line buffering:** input is accumulated until balanced. Open `{`/`[`/`(` delimiters, unclosed single/double/backtick quotes (backslash escapes honored in double/backtick quotes), and a trailing `\` continuation all trigger the `... ` continuation prompt; `//` comments are skipped when scanning. Only the complete buffer is evaluated.
+- **Persistent history:** every non-empty submitted command is appended to `$host.HISTORY_FILE` (parent directories are created as needed; I/O errors are ignored) and is available via the `history()` builtin.
+
+```sh
+vsh                    # interactive REPL (loads ~/.config/vsh/vshrc.vsh etc.)
+vsh --login            # login REPL (also loads profile, and logout on exit)
+vsh --clean            # REPL with no profile/rc/logout
+vsh --rc ~/myrc.vsh    # REPL with a custom rc file
+vsh --login script.vsh # script that explicitly opts into profile loading
+```
+
+---
+
+## 11. Implementation Architecture (Blood)
 
 - **Repo:** `/home/dev/work/vaelshell`
 - **Blood dependencies:** `neotales.exec`, `neotales.os.env`, `neotales.dotenv` (omitting `neotales.exec_script`).
@@ -510,7 +563,7 @@ import std/json@^0.1.0                    // validates current vsh engine SemVer
 
 ---
 
-## 11. TODO / Planned Security & Features
+## 12. TODO / Planned Security & Features
 
 - [ ] **Code signing & signed-only execution policy:**
   - Sign individual `.vsh` scripts and `module.vshm` module bundles (verifying `module.vshm` + all listed `files`).

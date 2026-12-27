@@ -1416,3 +1416,192 @@ println "$($all.passed)|$($all.failed)|$($all.skipped)|$($all.total)|$($filtered
         assert out.stdout == "3|1|3|7|1|0|1\n"
     }
 }
+
+test "startup path resolution helpers prioritise env overrides" {
+    if neotales.os.env.Platform.host() != .Windows {
+        let env1: Map<str, str> = Map.new()
+        env1.insert("HOME", "/home/u")
+        env1.insert("XDG_CONFIG_HOME", "/xdg/cfg")
+        env1.insert("XDG_STATE_HOME", "/xdg/state")
+        assert resolve_config_dir(env1.clone()) == "/xdg/cfg/vsh"
+        assert resolve_state_dir(env1.clone()) == "/xdg/state/vsh"
+        assert resolve_history_file(env1.clone()) == "/xdg/state/vsh/history"
+        env1.insert("VSH_CONFIG_DIR", "/custom/cfg")
+        assert resolve_config_dir(env1.clone()) == "/custom/cfg"
+        env1.insert("VSH_HISTORY_FILE", "/custom/hist")
+        assert resolve_history_file(env1.clone()) == "/custom/hist"
+
+        let env2: Map<str, str> = Map.new()
+        env2.insert("HOME", "/home/u")
+        assert resolve_config_dir(env2.clone()) == "/home/u/.config/vsh"
+        assert resolve_state_dir(env2.clone()) == "/home/u/.local/state/vsh"
+        assert resolve_history_file(env2.clone()) == "/home/u/.local/state/vsh/history"
+        assert resolve_system_config_dir() == "/etc/vsh"
+    }
+}
+
+test "startup profile and vshrc discovery priority and host fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        // /home/u: profile.vsh beats profile beats ~/.profile.vsh; vshrc.vsh beats vshrc.sh beats ~/.vshrc
+        std.sys.Fs.make_dir_all("/home/u/.config/vsh")?
+        std.sys.write_text("/home/u/.config/vsh/profile.vsh", "let profile_src = \"cfg-profile-vsh\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/profile", "let profile_src = \"cfg-profile\"\n")?
+        std.sys.write_text("/home/u/.profile.vsh", "let profile_src = \"home-profile\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/vshrc.vsh", "let rc_src = \"cfg-vshrc-vsh\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/vshrc.sh", "let rc_src = \"cfg-vshrc-sh\"\n")?
+        std.sys.write_text("/home/u/.vshrc", "let rc_src = \"home-vshrc\"\n")?
+
+        // /home2: plain profile beats ~/.profile.vsh; only ~/.vshrc present
+        std.sys.Fs.make_dir_all("/home2/.config/vsh")?
+        std.sys.write_text("/home2/.config/vsh/profile", "let profile_src = \"cfg2-profile\"\n")?
+        std.sys.write_text("/home2/.profile.vsh", "let profile_src = \"home2-profile\"\n")?
+        std.sys.write_text("/home2/.vshrc", "let rc_src = \"home2-vshrc\"\n")?
+
+        // /home3: only dotfiles in $HOME
+        std.sys.Fs.make_dir_all("/home3")?
+        std.sys.write_text("/home3/.profile.vsh", "let profile_src = \"home3-profile\"\n")?
+        std.sys.write_text("/home3/.vshrc", "let rc_src = \"home3-vshrc\"\n")?
+
+        // /home4: vshrc.sh beats ~/.vshrc
+        std.sys.Fs.make_dir_all("/home4/.config/vsh")?
+        std.sys.write_text("/home4/.config/vsh/vshrc.sh", "let rc_src = \"cfg4-vshrc-sh\"\n")?
+        std.sys.write_text("/home4/.vshrc", "let rc_src = \"home4-vshrc\"\n")?
+
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let opts1 = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, is_interactive: true }
+        let ev1 = Evaluator.new(opts1)
+        ev1.run_startup_files()
+        let out1 = ev1.eval_chunk("println \"$$profile_src|$$rc_src|$$host.CONFIG_DIR|$$host.STATE_DIR|$$host.HISTORY_FILE|$$host.IS_LOGIN|$$host.IS_INTERACTIVE\"\n")?
+        assert out1.stdout == "cfg-profile-vsh|cfg-vshrc-vsh|/home/u/.config/vsh|/home/u/.local/state/vsh|/home/u/.local/state/vsh/history|true|true\n"
+
+        std.sys.Env.Test.set("HOME", "/home2")
+        let ev2 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, is_interactive: true })
+        ev2.run_startup_files()
+        let out2 = ev2.eval_chunk("println \"$$profile_src|$$rc_src\"\n")?
+        assert out2.stdout == "cfg2-profile|home2-vshrc\n"
+
+        std.sys.Env.Test.set("HOME", "/home3")
+        let ev3 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, is_interactive: true })
+        ev3.run_startup_files()
+        let out3 = ev3.eval_chunk("println \"$$profile_src|$$rc_src\"\n")?
+        assert out3.stdout == "home3-profile|home3-vshrc\n"
+
+        std.sys.Env.Test.set("HOME", "/home4")
+        let ev4 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_interactive: true })
+        ev4.run_startup_files()
+        let out4 = ev4.eval_chunk("println \"$$rc_src\"\n")?
+        assert out4.stdout == "cfg4-vshrc-sh\n"
+    }
+}
+
+test "startup no-rc no-profile clean custom rc and clean-by-default scripts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/home/u/.config/vsh")?
+        std.sys.write_text("/home/u/.config/vsh/profile.vsh", "let profile_src = \"cfg-profile\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/vshrc.vsh", "let rc_src = \"cfg-vshrc\"\n")?
+        std.sys.write_text("/home/u/custom.vsh", "let rc_src = \"custom-rc\"\n")?
+        std.sys.Env.Test.set("HOME", "/home/u")
+
+        // Clean by default: neither profile nor rc loads without flags.
+        let ev_clean = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev_clean.run_startup_files()
+        let out_clean = ev_clean.eval_chunk("println \"$$(is-undefined($$profile_src))|$$(is-undefined($$rc_src))\"\n")?
+        assert out_clean.stdout == "true|true\n"
+
+        // --clean equivalent: both skipped even for login + interactive.
+        let ev_both = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, is_interactive: true, no_rc: true, no_profile: true })
+        ev_both.run_startup_files()
+        let out_both = ev_both.eval_chunk("println \"$$(is-undefined($$profile_src))|$$(is-undefined($$rc_src))\"\n")?
+        assert out_both.stdout == "true|true\n"
+
+        // --no-profile only: rc still loads.
+        let ev_noprof = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, is_interactive: true, no_profile: true })
+        ev_noprof.run_startup_files()
+        let out_noprof = ev_noprof.eval_chunk("println \"$$(is-undefined($$profile_src))|$$rc_src\"\n")?
+        assert out_noprof.stdout == "true|cfg-vshrc\n"
+
+        // --no-rc only: profile still loads.
+        let ev_norc = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, is_interactive: true, no_rc: true })
+        ev_norc.run_startup_files()
+        let out_norc = ev_norc.eval_chunk("println \"$$profile_src|$$(is-undefined($$rc_src))\"\n")?
+        assert out_norc.stdout == "cfg-profile|true\n"
+
+        // Explicit custom rc loads instead of the vshrc lookup.
+        let ev_custom = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", custom_rc: "/home/u/custom.vsh" })
+        ev_custom.run_startup_files()
+        let out_custom = ev_custom.eval_chunk("println \"$$rc_src\"\n")?
+        assert out_custom.stdout == "custom-rc\n"
+
+        // Unreadable custom rc fails cleanly without crashing the session.
+        let ev_bad = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", custom_rc: "/home/u/nope.vsh" })
+        ev_bad.run_startup_files()
+        let out_bad = ev_bad.eval_chunk("println \"alive\"\n")?
+        assert out_bad.stdout == "alive\n"
+
+        // eval_source honours an explicit custom rc (scripts stay clean otherwise).
+        let script_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", custom_rc: "/home/u/custom.vsh" }
+        let script_out = eval_source("println \"$$rc_src\"\n", script_opts)?
+        assert script_out.stdout == "custom-rc\n"
+    }
+}
+
+test "startup system profile and logout on login exit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/etc/vsh")?
+        std.sys.write_text("/etc/vsh/profile.vsh", "let sys_src = \"sys-profile\"\n")?
+        std.sys.Fs.make_dir_all("/home/u/.config/vsh")?
+        std.sys.write_text("/home/u/.config/vsh/profile.vsh", "let profile_src = \"user-profile\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/logout.vsh", "let logout_src = \"cfg-logout-vsh\"\n")?
+        std.sys.write_text("/home/u/.config/vsh/logout", "let logout_src = \"cfg-logout\"\n")?
+        std.sys.write_text("/home/u/.logout.vsh", "let logout_src = \"home-logout\"\n")?
+        std.sys.Env.Test.set("HOME", "/home/u")
+
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true })
+        ev.run_startup_files()
+        let out1 = ev.eval_chunk("println \"$$sys_src|$$profile_src\"\n")?
+        assert out1.stdout == "sys-profile|user-profile\n"
+
+        ev.run_logout_files()
+        let out2 = ev.eval_chunk("println \"$$logout_src\"\n")?
+        assert out2.stdout == "cfg-logout-vsh\n"
+
+        // Non-login shells never run logout files.
+        let ev2 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev2.run_logout_files()
+        let out3 = ev2.eval_chunk("println \"$$(is-undefined($$logout_src))\"\n")?
+        assert out3.stdout == "true\n"
+
+        // --no-profile login shells skip logout too.
+        let ev3 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", is_login: true, no_profile: true })
+        ev3.run_logout_files()
+        let out4 = ev3.eval_chunk("println \"$$(is-undefined($$logout_src))\"\n")?
+        assert out4.stdout == "true\n"
+    }
+}
+
+test "history load and append roundtrip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.local/state/vsh")?
+        std.sys.write_text("/home/u/.local/state/vsh/history", "cmd-one\n\ncmd-two\n")?
+
+        let ev = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        assert ev.history_file == "/home/u/.local/state/vsh/history"
+        ev.load_history(ev.history_file.clone())
+        let out1 = ev.eval_chunk("let h = history()\nprintln \"$$(length($$h)):$$($$h[0]):$$($$h[1])\"\n")?
+        assert out1.stdout == "2:cmd-one:cmd-two\n"
+
+        ev.append_history_line(ev.history_file.clone(), "cmd-three")
+        let saved = std.sys.Fs.read_text("/home/u/.local/state/vsh/history")?
+        assert saved == "cmd-one\n\ncmd-two\ncmd-three\n"
+        let out2 = ev.eval_chunk("let h2 = history()\nlet joined = $$h2 | join \",\"\nprintln \"$$joined\"\n")?
+        assert out2.stdout.contains("cmd-three")
+
+        // Missing history file is a clean no-op; append creates parent dirs.
+        let ev2 = Evaluator.new(RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work" })
+        ev2.load_history("/home/u/fresh/history")
+        ev2.append_history_line("/home/u/fresh/history", "first-entry")
+        let saved2 = std.sys.Fs.read_text("/home/u/fresh/history")?
+        assert saved2 == "first-entry\n"
+    }
+}

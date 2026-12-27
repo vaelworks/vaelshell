@@ -119,6 +119,14 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         next_worker_id: 1i64,
         workers: [],
         tests: [],
+        is_login: false,
+        is_interactive: false,
+        no_rc: true,
+        no_profile: true,
+        custom_rc: "",
+        config_dir: ev.config_dir.clone(),
+        state_dir: ev.state_dir.clone(),
+        history_file: ev.history_file.clone(),
     }
 }
 

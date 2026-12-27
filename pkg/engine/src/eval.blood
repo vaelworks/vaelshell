@@ -8,6 +8,11 @@ pub struct RunOptions {
     pub script_file: str = "",
     pub script_args: Vec<str> = [],
     pub stream_stdout: bool = false,
+    pub is_login: bool = false,
+    pub is_interactive: bool = false,
+    pub no_rc: bool = false,
+    pub no_profile: bool = false,
+    pub custom_rc: str = "",
 }
 
 pub fn RunOptions.default() -> RunOptions {
@@ -19,6 +24,11 @@ pub fn RunOptions.default() -> RunOptions {
         script_file: "",
         script_args: [],
         stream_stdout: false,
+        is_login: false,
+        is_interactive: false,
+        no_rc: false,
+        no_profile: false,
+        custom_rc: "",
     }
 }
 
@@ -91,6 +101,14 @@ pub struct Evaluator {
     priv next_worker_id: i64,
     priv workers: Vec<WorkerJob>,
     pub tests: Vec<RegisteredTest>,
+    pub is_login: bool,
+    pub is_interactive: bool,
+    pub no_rc: bool,
+    pub no_profile: bool,
+    pub custom_rc: str,
+    pub config_dir: str,
+    pub state_dir: str,
+    pub history_file: str,
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
@@ -131,7 +149,7 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "assert"
 }
 
-priv fn build_host_record(host_name: str, prompt: str) -> Value {
+priv fn build_host_record(host_name: str, prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
     let plat = neotales.os.env.Platform.host()
     let os_name = match plat {
         .Windows => "windows",
@@ -162,6 +180,11 @@ priv fn build_host_record(host_name: str, prompt: str) -> Value {
     m.insert("PATH_SEP", Value.Str(path_sep))
     m.insert("NAME", Value.Str(host_name.clone()))
     m.insert("prompt", Value.Str(prompt.clone()))
+    m.insert("CONFIG_DIR", Value.Str(config_dir.clone()))
+    m.insert("STATE_DIR", Value.Str(state_dir.clone()))
+    m.insert("HISTORY_FILE", Value.Str(history_file.clone()))
+    m.insert("IS_LOGIN", Value.Bool(is_login))
+    m.insert("IS_INTERACTIVE", Value.Bool(is_interactive))
     m.insert("version", Value.Record(ver))
     Value.Record(m)
 }
@@ -189,6 +212,9 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         sargs.push(Value.Str(a.clone()))
     }
     let sargs_val = Value.List(sargs)
+    let cfg_dir = resolve_config_dir(env_map.clone())
+    let st_dir = resolve_state_dir(env_map.clone())
+    let hist_file = resolve_history_file(env_map.clone())
     let ev = Evaluator {
         scopes: [Map.new()],
         funcs: Map.new(),
@@ -220,8 +246,16 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         next_worker_id: 1i64,
         workers: [],
         tests: [],
+        is_login: opts.is_login,
+        is_interactive: opts.is_interactive,
+        no_rc: opts.no_rc,
+        no_profile: opts.no_profile,
+        custom_rc: opts.custom_rc.clone(),
+        config_dir: cfg_dir,
+        state_dir: st_dir,
+        history_file: hist_file,
     }
-    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname, ev.host_prompt), assigned: true })
+    ev.define_slot("host", Slot { kind: .Const, type_hint: .None, value: build_host_record(hname.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive), assigned: true })
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: sargs_val, assigned: true })
     let sfile = if !opts.script_file.is_empty() { ev.resolve_user_path(opts.script_file) } else { "" }
     let sdir = if !sfile.is_empty() {
@@ -263,6 +297,7 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
 
 pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
     let ev = Evaluator.new(opts)
+    ev.run_startup_files()
     eval_stmts_with_evaluator(stmts, mut ev)?
 }
 
@@ -290,6 +325,8 @@ fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput n
     if exec_res is .Some(err) {
         fail err
     }
+
+    ev.run_logout_files()
 
     let out_s = ev.stdout_buf.to_str() catch { std.Malformed { .. } => "" }
     let err_s = ev.stderr_buf.to_str() catch { std.Malformed { .. } => "" }
@@ -321,7 +358,7 @@ priv fn Evaluator.set_last_code(mut ev: Evaluator, code: i64) {
     ev.env_vars.insert("LAST_EXIT_CODE", "${code}")
 }
 
-priv fn Evaluator.resolve_user_path(ev: Evaluator, path: str) -> str {
+fn Evaluator.resolve_user_path(ev: Evaluator, path: str) -> str {
     let home = ev.env_vars.lookup("HOME") ?? (ev.env_vars.lookup("USERPROFILE") ?? "")
     let expanded = if path == "~" && !home.is_empty() {
         home
@@ -336,7 +373,7 @@ priv fn Evaluator.resolve_user_path(ev: Evaluator, path: str) -> str {
 priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
     let m = ev.globals_map.clone()
     m.insert("args", ev.script_args_val.clone())
-    m.insert("host", build_host_record(ev.host_name, ev.host_prompt))
+    m.insert("host", build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive))
     let root_m = ev.scopes[0u64].clone()
     root_m.insert("globals", Slot { kind: .Const, type_hint: .None, value: Value.Record(m), assigned: true })
     ev.scopes[0u64] = root_m
@@ -359,7 +396,7 @@ fn Evaluator.define_slot(mut ev: Evaluator, name: str, slot: Slot) {
     ev.scopes[top] = m
 }
 
-priv fn Evaluator.lookup_var(ev: Evaluator, name: str) -> Value {
+fn Evaluator.lookup_var(ev: Evaluator, name: str) -> Value {
     let idx = ev.scopes.len()
     while idx > 0u64 {
         idx -= 1u64
@@ -554,7 +591,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 .HostField(key) => {
                     if key == "prompt" {
                         ev.host_prompt = Value.to_text(val)
-                        let updated_host = build_host_record(ev.host_name, ev.host_prompt)
+                        let updated_host = build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive)
                         let root_m = ev.scopes[0u64].clone()
                         root_m.insert("host", Slot { kind: .Const, type_hint: .None, value: updated_host, assigned: true })
                         ev.scopes[0u64] = root_m
@@ -3637,7 +3674,7 @@ priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str
     .None
 }
 
-priv fn resolve_path(cwd: str, path: str) -> str {
+fn resolve_path(cwd: str, path: str) -> str {
     if path.starts_with("/") || cwd.is_empty() || cwd == "." {
         return std.path.normalize(path.clone())
     }
@@ -5094,7 +5131,7 @@ priv fn check_is_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
     ok
 }
 
-priv fn check_is_file(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+fn check_is_file(cwd: str, path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() { return false }
     let resolved = resolve_path(cwd, path)
     let ex = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
@@ -6127,7 +6164,7 @@ priv fn eval_datetime_op(op: str, vals: Vec<Value>) -> Value fails { VshError } 
 
 // --- Script Location & std/paths Helpers ---
 
-priv fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
+fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
     let norm = std.path.normalize(file_path)
     let dir = std.path.parent(norm) catch { NotFound { .. } => ev.cwd.clone() }
     let root_m = ev.scopes[0u64].clone()
@@ -6136,7 +6173,7 @@ priv fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
     ev.scopes[0u64] = root_m
 }
 
-priv fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_dir: Value) {
+fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_dir: Value) {
     let root_m = ev.scopes[0u64].clone()
     root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_file.clone(), assigned: true })
     root_m.insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_dir.clone(), assigned: true })

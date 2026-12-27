@@ -1,0 +1,309 @@
+namespace vaelshell.engine
+
+/// Returns the non-empty value of `key` in `env_vars`, if any.
+priv fn startup_env_nonempty(env_vars: Map<str, str>, key: str) -> Option<str> {
+    match env_vars.lookup(key) {
+        .Some(v) => {
+            if !v.is_empty() {
+                return .Some(v.clone())
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves the user's home directory from `env_vars` (`HOME`, else `USERPROFILE`, else `.`).
+priv fn startup_home_dir(env_vars: Map<str, str>) -> str {
+    if startup_env_nonempty(env_vars.clone(), "HOME") is .Some(h) {
+        return h
+    }
+    if startup_env_nonempty(env_vars.clone(), "USERPROFILE") is .Some(h) {
+        return h
+    }
+    "."
+}
+
+/// Resolves the VaelShell configuration directory.
+///
+/// Priority: `$VSH_CONFIG_DIR` (if non-empty), then on Windows
+/// `%APPDATA%/vsh`, then `$XDG_CONFIG_HOME/vsh` (if set), then `~/.config/vsh`.
+pub fn resolve_config_dir(env_vars: Map<str, str>) -> str {
+    if startup_env_nonempty(env_vars.clone(), "VSH_CONFIG_DIR") is .Some(v) {
+        return v
+    }
+    let plat = neotales.os.env.Platform.host()
+    if plat == .Windows {
+        if startup_env_nonempty(env_vars.clone(), "APPDATA") is .Some(appdata) {
+            return std.path.join(appdata, "vsh")
+        }
+        return std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".config"), "vsh")
+    }
+    if startup_env_nonempty(env_vars.clone(), "XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "vsh")
+    }
+    std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".config"), "vsh")
+}
+
+/// Resolves the VaelShell state directory (history lives here by default).
+///
+/// Priority: on Windows `%LOCALAPPDATA%/vsh`, then `$XDG_STATE_HOME/vsh`
+/// (if set), then `~/.local/state/vsh`.
+pub fn resolve_state_dir(env_vars: Map<str, str>) -> str {
+    let plat = neotales.os.env.Platform.host()
+    if plat == .Windows {
+        if startup_env_nonempty(env_vars.clone(), "LOCALAPPDATA") is .Some(localappdata) {
+            return std.path.join(localappdata, "vsh")
+        }
+        return std.path.join(std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".local"), "state"), "vsh")
+    }
+    if startup_env_nonempty(env_vars.clone(), "XDG_STATE_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "vsh")
+    }
+    std.path.join(std.path.join(std.path.join(startup_home_dir(env_vars.clone()), ".local"), "state"), "vsh")
+}
+
+/// Resolves the persistent history file path.
+///
+/// `$VSH_HISTORY_FILE` (if non-empty) wins; otherwise `<state_dir>/history`.
+/// See [`resolve_state_dir`].
+pub fn resolve_history_file(env_vars: Map<str, str>) -> str {
+    if startup_env_nonempty(env_vars.clone(), "VSH_HISTORY_FILE") is .Some(v) {
+        return v
+    }
+    std.path.join(resolve_state_dir(env_vars.clone()), "history")
+}
+
+/// Resolves the system-wide VaelShell configuration directory.
+///
+/// On Windows this is `%ProgramData%/vsh` (defaulting to `C:/ProgramData/vsh`
+/// when `ProgramData` is unset); elsewhere it is `/etc/vsh`.
+pub fn resolve_system_config_dir() -> str {
+    let plat = neotales.os.env.Platform.host()
+    match plat {
+        .Windows => "C:/ProgramData/vsh",
+        .Unix => "/etc/vsh",
+    }
+}
+
+/// Resolves the system-wide config directory honoring a `ProgramData` override.
+priv fn system_config_dir_for(env_vars: Map<str, str>) -> str {
+    let plat = neotales.os.env.Platform.host()
+    if plat == .Windows {
+        if startup_env_nonempty(env_vars.clone(), "ProgramData") is .Some(pd) {
+            return std.path.join(pd, "vsh")
+        }
+        return resolve_system_config_dir()
+    }
+    "/etc/vsh"
+}
+
+/// Loads non-empty lines from the history file at `path` into the in-memory
+/// history (`history()`), ignoring any I/O errors. Missing files are a no-op.
+pub fn Evaluator.load_history(mut ev: Evaluator, path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let resolved = ev.resolve_user_path(path)
+    let src_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(resolved)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let Some(src) = src_opt else { return }
+    for line in src.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            ev.history_items.push(t.clone())
+        }
+    }
+}
+
+/// Appends one non-empty `line` to the in-memory history and to the history
+/// file at `path` (creating parent directories). I/O errors are ignored.
+pub fn Evaluator.append_history_line(mut ev: Evaluator, path: str, line: str) needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || path.is_empty() {
+        return
+    }
+    ev.history_items.push(trimmed.clone())
+    let resolved = ev.resolve_user_path(path)
+    let parent = std.path.parent(resolved.clone()) catch { NotFound { .. } => "." }
+    if !parent.is_empty() {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            ()
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    let existing = std.sys.Fs.read_text(resolved.clone()) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    std.sys.write_text(resolved.clone(), "${existing}${trimmed}\n") catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Returns the first candidate that exists as a regular file, resolved
+/// against the evaluator's cwd, or `""` when none exist.
+priv fn Evaluator.first_existing_startup_file(ev: Evaluator, candidates: Vec<str>) -> str needs { std.sys.Fs } {
+    for cand in candidates {
+        if check_is_file(ev.cwd.clone(), cand.clone()) {
+            return ev.resolve_user_path(cand)
+        }
+    }
+    ""
+}
+
+/// Sources one startup file into this evaluator, reporting any error to
+/// stderr without aborting the session. `$SCRIPT_FILE`/`$SCRIPT_DIR` are
+/// set to the startup file for its duration and restored afterwards.
+priv fn Evaluator.source_startup_file(mut ev: Evaluator, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let resolved = ev.resolve_user_path(path)
+    let src_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(resolved.clone())?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vsh: cannot read startup file '${resolved}'")
+            Option.None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vsh: invalid UTF-8 in startup file '${resolved}'")
+            Option.None
+        },
+    }
+    let Some(src) = src_opt else { return }
+
+    let stmts_opt: Option<Vec<Stmt>> = try {
+        Option.Some(parse_program(src)?)
+    } catch {
+        vaelshell.engine.VshError.LexError { line: ln, col, message } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: lex error at ${ln}:${col}: ${message}")
+            Option.None
+        },
+        vaelshell.engine.VshError.ParseError { line: ln, col, message } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: parse error at ${ln}:${col}: ${message}")
+            Option.None
+        },
+        vaelshell.engine.VshError.CheckError { line: ln, col, message } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: check error at ${ln}:${col}: ${message}")
+            Option.None
+        },
+        vaelshell.engine.VshError.RuntimeError { code, message, .. } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: runtime error (${code}): ${message}")
+            Option.None
+        },
+        vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+    }
+    let Some(stmts) = stmts_opt else { return }
+
+    let prev_file = ev.lookup_var("SCRIPT_FILE")
+    let prev_dir = ev.lookup_var("SCRIPT_DIR")
+    ev.set_script_location(resolved.clone())
+    let _ = try {
+        let _ = ev.exec_block_stmts(stmts, false)?
+        ()
+    } catch {
+        vaelshell.engine.VshError.LexError { line: ln, col, message } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: lex error at ${ln}:${col}: ${message}")
+        },
+        vaelshell.engine.VshError.ParseError { line: ln, col, message } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: parse error at ${ln}:${col}: ${message}")
+        },
+        vaelshell.engine.VshError.CheckError { line: ln, col, message } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: check error at ${ln}:${col}: ${message}")
+        },
+        vaelshell.engine.VshError.RuntimeError { code, message, .. } => {
+            std.sys.Stdio.eprintln("vsh: ${resolved}: runtime error (${code}): ${message}")
+        },
+        vaelshell.engine.VshError.ExitSignal { .. } => (),
+    }
+    ev.restore_script_location(prev_file, prev_dir)
+}
+
+/// Runs the login profile and interactive rc startup files for this evaluator.
+///
+/// - Login profile (only when `is_login && !no_profile`): first existing
+///   system `<sys>/profile.vsh`|`profile`, then first existing user
+///   `<config>/profile.vsh`, `<config>/profile`, `~/.profile.vsh`.
+/// - Interactive rc (when `(is_interactive && !no_rc) || custom_rc` set):
+///   `custom_rc` if given (error reported cleanly when unreadable), else
+///   first existing system `<sys>/vshrc.vsh`|`vshrc.sh`|`vshrc`, then first
+///   existing user `<config>/vshrc.vsh`, `<config>/vshrc.sh`, `~/.vshrc`.
+///
+/// Scripts are clean by default: neither file loads unless the matching
+/// flags are set. Errors in a startup file are reported and never abort.
+pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let config_dir = ev.config_dir.clone()
+    let sys_dir = system_config_dir_for(ev.env_vars.clone())
+    let home = startup_home_dir(ev.env_vars.clone())
+
+    if ev.is_login && !ev.no_profile {
+        let sys_profile = ev.first_existing_startup_file([
+            std.path.join(sys_dir.clone(), "profile.vsh"),
+            std.path.join(sys_dir.clone(), "profile"),
+        ])
+        if !sys_profile.is_empty() {
+            ev.source_startup_file(sys_profile)
+        }
+        let user_profile = ev.first_existing_startup_file([
+            std.path.join(config_dir.clone(), "profile.vsh"),
+            std.path.join(config_dir.clone(), "profile"),
+            std.path.join(home.clone(), ".profile.vsh"),
+        ])
+        if !user_profile.is_empty() {
+            ev.source_startup_file(user_profile)
+        }
+    }
+
+    let want_rc = (ev.is_interactive && !ev.no_rc) || !ev.custom_rc.is_empty()
+    if want_rc {
+        if !ev.custom_rc.is_empty() {
+            let custom = ev.resolve_user_path(ev.custom_rc.clone())
+            if check_is_file(ev.cwd.clone(), custom.clone()) {
+                ev.source_startup_file(custom)
+            } else {
+                std.sys.Stdio.eprintln("vsh: cannot read rc file '${custom}'")
+            }
+        } else {
+            let sys_rc = ev.first_existing_startup_file([
+                std.path.join(sys_dir.clone(), "vshrc.vsh"),
+                std.path.join(sys_dir.clone(), "vshrc.sh"),
+                std.path.join(sys_dir.clone(), "vshrc"),
+            ])
+            if !sys_rc.is_empty() {
+                ev.source_startup_file(sys_rc)
+            }
+            let user_rc = ev.first_existing_startup_file([
+                std.path.join(config_dir.clone(), "vshrc.vsh"),
+                std.path.join(config_dir.clone(), "vshrc.sh"),
+                std.path.join(home.clone(), ".vshrc"),
+            ])
+            if !user_rc.is_empty() {
+                ev.source_startup_file(user_rc)
+            }
+        }
+    }
+}
+
+/// Runs the logout file for a login shell on clean exit: first existing of
+/// `<config>/logout.vsh`, `<config>/logout`, `~/.logout.vsh`. No-op unless
+/// `is_login && !no_profile`. Errors are reported, never fatal.
+pub fn Evaluator.run_logout_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !ev.is_login || ev.no_profile {
+        return
+    }
+    let config_dir = ev.config_dir.clone()
+    let home = startup_home_dir(ev.env_vars.clone())
+    let logout_file = ev.first_existing_startup_file([
+        std.path.join(config_dir.clone(), "logout.vsh"),
+        std.path.join(config_dir.clone(), "logout"),
+        std.path.join(home.clone(), ".logout.vsh"),
+    ])
+    if !logout_file.is_empty() {
+        ev.source_startup_file(logout_file)
+    }
+}

@@ -8,21 +8,17 @@ pub fn main() -> u8 {
 }
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    if args.is_empty() {
-        return vaelshell.repl.run_repl(vaelshell.engine.RunOptions.default())
-    }
-
-    if args[0] == "lsp" {
+    if !args.is_empty() && args[0] == "lsp" {
         return vaelshell.lsp.run_lsp_stdio()
     }
 
-    if args[0] == "pkg" {
+    if !args.is_empty() && args[0] == "pkg" {
         let rest: Vec<str> = []
         for idx in 1..args.len() { rest.push(args[idx].clone()) }
         return vaelshell.engine.run_pkg_cli(rest)
     }
 
-    if args[0] == "test" {
+    if !args.is_empty() && args[0] == "test" {
         let rest: Vec<str> = []
         for idx in 1..args.len() { rest.push(args[idx].clone()) }
         return run_test_cli(rest)
@@ -36,7 +32,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh test [paths...] [--filter <glob>]\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh>\n  vsh test [paths...] [--filter <glob>]\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or vshrc is\nloaded unless --login or --rc <file> is passed explicitly.\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -50,6 +46,41 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         }
         if a == "--posix-fallbacks" {
             opts.posix_fallbacks = true
+            i += 1u64
+            continue
+        }
+        if a == "-l" || a == "--login" {
+            opts.is_login = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-rc" || a == "--norc" {
+            opts.no_rc = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-profile" || a == "--noprofile" {
+            opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--clean" {
+            opts.no_rc = true
+            opts.no_profile = true
+            i += 1u64
+            continue
+        }
+        if a == "--rc" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh: --rc requires a file path\n")
+                return 2u8
+            }
+            opts.custom_rc = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--rc=") {
+            opts.custom_rc = a[5u64..a.len()].clone()
             i += 1u64
             continue
         }
@@ -88,6 +119,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             opts.script_args.push(a.clone())
         }
         i += 1u64
+    }
+
+    if mode.is_empty() {
+        opts.is_interactive = true
+        return vaelshell.repl.run_repl(opts)
     }
 
     if mode == "check" {
