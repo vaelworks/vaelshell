@@ -1,0 +1,9 @@
+[submodule "editors/neovim"]
+	path = editors/neovim
+	url = https://github.com/vaelworks/vaelshell.nvim.git
+[submodule "editors/zed"]
+	path = editors/zed
+	url = https://github.com/vaelworks/zed-vaelshell.git
+[submodule "editors/fresh"]
+	path = editors/fresh
+	url = https://github.com/vaelworks/fresh-vaelshell.git
