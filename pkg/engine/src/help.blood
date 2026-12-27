@@ -178,7 +178,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
         return ["ok", "fail", "assert-ok", "assert-true", "assert-false", "assert-equal", "assert-not-equal", "assert-throws", "assert-null", "assert-not-null", "assert-type"]
     }
     if mod_name == "fs" {
-        return ["glob", "list-dir", "stat-file", "mktemp", "mkdir-p", "rm-rf", "cp-r", "mv-path"]
+        return ["glob", "list-dir", "stat-file", "mktemp", "mkdir-all", "rm-all", "cp-all", "mv-path"]
     }
     if mod_name == "regex" {
         return ["regex-match", "regex-find", "regex-find-all", "regex-replace", "regex-split"]
@@ -956,9 +956,9 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "list-dir" { return .Some("list-dir [path] — Structured directory entries {name, path, is_dir, is_file, size} (std/fs).") }
     if name == "stat-file" { return .Some("stat-file <path> — {path, exists, is_dir, is_file, size} record or null when missing (std/fs).") }
     if name == "mktemp" { return .Some("mktemp [--dir <dir>] [--prefix <p>] — Create a unique temp file (or directory with --dir) and return its path (std/fs).") }
-    if name == "mkdir-p" { return .Some("mkdir-p <path> — Create a directory and all parents (std/fs).") }
-    if name == "rm-rf" { return .Some("rm-rf <path> — Recursively remove a file or directory tree (std/fs).") }
-    if name == "cp-r" { return .Some("cp-r <src> <dst> — Recursively copy a file or directory tree (std/fs).") }
+    if name == "mkdir-all" { return .Some("mkdir-all <path> — Create a directory and all parents (std/fs).") }
+    if name == "rm-all" { return .Some("rm-all <path> — Recursively remove a file or directory tree (std/fs).") }
+    if name == "cp-all" { return .Some("cp-all <src> <dst> — Recursively copy a file or directory tree (std/fs).") }
     if name == "mv-path" { return .Some("mv-path <src> <dst> — Move a file or directory (std/fs).") }
     if name == "regex-match" { return .Some("regex-match <pattern> <text> — True when the pattern matches anywhere in text (std/regex).") }
     if name == "regex-find" { return .Some("regex-find <pattern> <text> — First match text or null (std/regex).") }

@@ -61,7 +61,7 @@ on-exit { println "bye" }
 let total = [1, 2, 3] | reduce 0 { |acc, x| $acc + $x }   // global collection pipelines
 ```
 
-`std/fs` (`glob`, `list-dir`, `stat-file`, `mktemp`, `mkdir-p`, `rm-rf`, `cp-r`, `mv-path`), `std/regex` (`regex-match`/`find`/`find-all`/`replace`/`split`), and thin `std/http` (curl wrapper returning `{status, body, ok}`) are sandbox-aware. Text errors print source carets and "Did you mean?" suggestions; the REPL gains Ctrl-R reverse history search and UTF-8-correct cursor editing.
+`std/fs` (`glob`, `list-dir`, `stat-file`, `mktemp`, `mkdir-all`, `rm-all`, `cp-all`, `mv-path`), `std/regex` (`regex-match`/`find`/`find-all`/`replace`/`split`), and thin `std/http` (curl wrapper returning `{status, body, ok}`) are sandbox-aware. Text errors print source carets and "Did you mean?" suggestions; the REPL gains Ctrl-R reverse history search and UTF-8-correct cursor editing.
 
 `protect` / `unprotect` encrypt values into self-contained AES-256-GCM envelopes (60-byte authenticated `VSHP` header; chunked AEAD for large payloads), keyed by `--key` (PBKDF2/HKDF-SHA256) or an automatic per-user master key from the OS keychain / `<state_dir>/protect.key` fallback (0600). `std/binary` adds base64/hex/SHA-256/byte utilities. See `docs/spec.md` §8.2 for the envelope format:
 

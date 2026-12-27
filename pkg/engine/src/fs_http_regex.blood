@@ -14,7 +14,7 @@ pub fn is_collection_builtin(name: str) -> bool {
 /// Returns `true` for the `std/fs` functions.
 pub fn is_fs_builtin(name: str) -> bool {
     name == "glob" || name == "list-dir" || name == "stat-file" || name == "mktemp"
-        || name == "mkdir-p" || name == "rm-rf" || name == "cp-r" || name == "mv-path"
+        || name == "mkdir-all" || name == "rm-all" || name == "cp-all" || name == "mv-path"
 }
 
 /// Returns `true` for the `std/regex` functions.
@@ -531,29 +531,29 @@ pub fn Evaluator.eval_fs_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pipe
         }
         fail .RuntimeError { code: 1i64, message: "mktemp: could not allocate a unique name", trace: [] }
     }
-    if name == "mkdir-p" {
+    if name == "mkdir-all" {
         if arg0.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "mkdir-p requires a path", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "mkdir-all requires a path", trace: [] }
         }
         let resolved = ev.resolve_user_path(arg0.clone())
-        if ev.sandbox_check_write(resolved.clone(), "mkdir-p ${resolved}")? {
+        if ev.sandbox_check_write(resolved.clone(), "mkdir-all ${resolved}")? {
             return Value.Bool(true)
         }
         let made: Option<()> = try { std.sys.Fs.make_dir_all(resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
         if made.is_none() {
-            fail .RuntimeError { code: 1i64, message: "mkdir-p: cannot create directory '${arg0}'", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "mkdir-all: cannot create directory '${arg0}'", trace: [] }
         }
         return Value.Bool(true)
     }
-    if name == "rm-rf" {
+    if name == "rm-all" {
         if arg0.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "rm-rf requires a path", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "rm-all requires a path", trace: [] }
         }
         let resolved = ev.resolve_user_path(arg0.clone())
         if resolved == "/" || resolved == "." || resolved.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "rm-rf: refusing to remove '${arg0}'", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "rm-all: refusing to remove '${arg0}'", trace: [] }
         }
-        if ev.sandbox_check_write(resolved.clone(), "rm-rf ${resolved}")? {
+        if ev.sandbox_check_write(resolved.clone(), "rm-all ${resolved}")? {
             return Value.Bool(true)
         }
         let exists = std.sys.Fs.exists(resolved.clone()) catch { std.sys.IoError { .. } => false }
@@ -566,11 +566,11 @@ pub fn Evaluator.eval_fs_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pipe
             try { std.sys.Fs.remove(resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
         }
         if removed.is_none() {
-            fail .RuntimeError { code: 1i64, message: "rm-rf: cannot remove '${arg0}'", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "rm-all: cannot remove '${arg0}'", trace: [] }
         }
         return Value.Bool(true)
     }
-    if name == "cp-r" || name == "mv-path" {
+    if name == "cp-all" || name == "mv-path" {
         let src_raw = arg0.clone()
         let dst_raw = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else if piped_in.is_some() && vals.len() >= 1u64 { Value.to_text(vals[0].clone()) } else { "" }
         let src_txt = if piped_in.is_some() && !vals.is_empty() && vals.len() < 2u64 { Value.to_text(piped_in.clone() ?? Value.Null) } else { src_raw.clone() }
@@ -591,14 +591,14 @@ pub fn Evaluator.eval_fs_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pipe
         if check_is_dir(ev.cwd.clone(), dst.clone()) {
             dst = std.path.join(dst.clone(), fs_basename(src.clone()))
         }
-        if name == "cp-r" {
+        if name == "cp-all" {
             let ok = if check_is_dir(ev.cwd.clone(), src.clone()) {
                 fs_copy_tree(src.clone(), dst.clone())
             } else {
                 fs_copy_file(src.clone(), dst.clone())
             }
             if !ok {
-                fail .RuntimeError { code: 1i64, message: "cp-r: failed to copy '${src_txt}' to '${dst_txt}'", trace: [] }
+                fail .RuntimeError { code: 1i64, message: "cp-all: failed to copy '${src_txt}' to '${dst_txt}'", trace: [] }
             }
             return Value.Bool(true)
         }

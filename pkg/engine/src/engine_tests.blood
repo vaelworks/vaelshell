@@ -3027,13 +3027,13 @@ let st = stat-file("/work/a.txt")
 let missing = stat-file("/work/nope.txt")
 let tmp = mktemp(--prefix "t-")
 let tmpd = mktemp(--dir)
-mkdir-p("/work/new/nested")
-cp-r("/work/sub", "/work/new/nested/copy")
+mkdir-all("/work/new/nested")
+cp-all("/work/sub", "/work/new/nested/copy")
 let copied = read-file("/work/new/nested/copy/deep/d.txt")
 mv-path("/work/new/nested/copy/c.txt", "/work/new/nested/moved-c.txt")
 let moved_ok = is-file("/work/new/nested/moved-c.txt")
 let gone = is-file("/work/new/nested/copy/c.txt")
-rm-rf("/work/new")
+rm-all("/work/new")
 let removed = is-dir("/work/new")
 println "$(len($g1))|$(len($g2))|$(g3[0])|$(len($entries))|$(entries[0].name)|$(entries[0].is_file)|$(entries[0].size)|$(st.exists)|$(st.size)|$(st.is_file)|$(missing)|$(is-file($tmp))|$(is-dir($tmpd))|$copied|$moved_ok|$gone|$removed"
 "#, test_opts())?
@@ -3047,7 +3047,7 @@ test "std/fs mutating ops honor readonly-fs and dry-run" {
         std.sys.Fs.make_dir_all("/work")?
         let ro_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", readonly_fs: true }
         let blocked = try {
-            eval_source("import std/fs\nmkdir-p(\"/work/nope\")\n", ro_opts)?
+            eval_source("import std/fs\nmkdir-all(\"/work/nope\")\n", ro_opts)?
             false
         } catch {
             VshError.RuntimeError { message, .. } => message.contains("read-only"),
@@ -3056,9 +3056,9 @@ test "std/fs mutating ops honor readonly-fs and dry-run" {
         assert blocked
         assert !std.sys.Fs.exists("/work/nope")?
         let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
-        let dry_out = eval_source("import std/fs\nmkdir-p(\"/work/drydir\")\nprintln \"done\"\n", dry_opts)?
+        let dry_out = eval_source("import std/fs\nmkdir-all(\"/work/drydir\")\nprintln \"done\"\n", dry_opts)?
         assert dry_out.stdout == "done\n"
-        assert dry_out.stderr.contains("[dry-run] mkdir-p")
+        assert dry_out.stderr.contains("[dry-run] mkdir-all")
         assert !std.sys.Fs.exists("/work/drydir")?
     }
 }
