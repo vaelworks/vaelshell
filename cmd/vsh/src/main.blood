@@ -1,13 +1,13 @@
 namespace vaelshell.cli
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, vaelshell.engine.VshLibsecret } {
         let args = std.os.args()
         run_cli(args)
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
     if !args.is_empty() && args[0] == "lsp" {
         return vaelshell.lsp.run_lsp_stdio()
     }
@@ -249,7 +249,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
 /// records or removes the SHA-256 fingerprint of a directory `.vshrc` in
 /// `<state_dir>/trusted.json` (path defaults to `./.vshrc`; a directory
 /// argument gets `/.vshrc` appended when that file exists).
-priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
     let env_map: Map<str, str> = Map.new()
     for p in neotales.os.env.vars_lossy() {
         env_map.insert(p.0.clone(), p.1.clone())
@@ -305,7 +305,7 @@ priv fn run_trust_cli(args: Vec<str>, untrust: bool) -> u8 needs { std.sys.Fs, s
     1u8
 }
 
-priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
     let opts = opts_in.clone()
     let line_parts: Vec<str> = []
     let cursor_opt: Option<u64> = .None
@@ -472,7 +472,7 @@ priv fn discover_test_files(path: str, is_explicit: bool, mut out: Vec<str>) nee
     }
 }
 
-priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, vaelshell.engine.VshLibsecret } {
     let filter = ""
     let paths: Vec<str> = []
     let i = 0u64

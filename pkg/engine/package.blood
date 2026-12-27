@@ -10,4 +10,9 @@ Package {
         Dep { name: "toml", source: .Blood }
         Dep { name: "yaml", source: .Blood }
     ]
+    ffi: Ffi {
+        symbols: ["vsh_libsecret_*"]
+        common: Link { c_sources: ["c/libsecret_shim.c"] }
+        linux: Link { libs: ["dl"] }
+    }
 }

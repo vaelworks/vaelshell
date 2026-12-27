@@ -81,7 +81,7 @@ git log --oneline \
 | `double` | 64-bit IEEE-754 float (`f64`) |
 | `bool` | `true` or `false` |
 | `binary` | Raw byte sequence |
-| `secret` / `secret[string]` | Redacted secret string backed by a contiguous zeroizable byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads value; `.clear()` zeroes bytes in place; `+=` appends in place without extra copies; pinned memory planned via FFI) |
+| `secret` / `secret[string]` | Redacted secret string backed by a contiguous zeroizable byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads value; `.clear()` zeroes bytes in place; `+=` appends in place without extra copies; pinned memory planned via FFI). Honest framing: a `secret` **masks output by default and avoids needless copies** (keychain FFI paths zeroize their temporary buffers), but it is **not a cryptographic enclave** — the plaintext lives in ordinary process memory while the value exists, so treat `unprotect`/`clear-all` discipline and OS keychain storage, not the `secret` type itself, as the protection boundary |
 | `secret[byte]` | Redacted secret byte buffer (`*******` on print/serialize; `$(unprotect $s)` reads bytes; `.clear()` zeroes bytes in place) |
 | `duration` | Time span (e.g. `250ms`, `5s`, `2m`) |
 | `datetime` | Timestamp / calendar date-time |
@@ -395,9 +395,9 @@ let ok = $count > 0 ? true : false
   - Testing: `test <name> [--skip [cond]] { ... }` / `test(name, action, skip?)`, `run-tests [filter]` (and CLI `vsh test [paths...] [--filter <glob>]`).
   - Files & values: `read-file`, `write-file`, `type-of`, `set-root`.
   - Scope introspection (always available globally, reflecting only what is currently in scope):
-    - `list-functions [glob] [--as-records | -r]` — lists in-scope user functions, global builtins, and functions from imported `std/*` modules (sorted alphabetically; optional `*`/`?` glob filter; returns names by default or metadata records with `--as-records`).
+    - `list-functions [glob] [--as-records | -r]` — lists in-scope user functions, global builtins, and functions from imported `std/*` and top-level OS (`win/*`, `linux/*`, `darwin/*`) modules (sorted alphabetically; optional `*`/`?` glob filter; returns names by default or metadata records with `--as-records`).
     - `get-function <name>` — returns the introspection metadata record (`name`, `kind`, `signature`, `return_type`, `params`, `help`, `examples`, plus `module` for builtins) if `<name>` is in scope, or `null` otherwise.
-    - `list-modules [glob] [--as-records | -r]` — lists modules currently loaded/imported in scope (sorted alphabetically; optional glob filter; returns names by default or module records with `--as-records`).
+    - `list-modules [glob] [--as-records | -r]` — lists modules currently loaded/imported in scope under their full keys (`std/json`, `win/registry`, `linux/systemd`, …; sorted alphabetically; optional glob filter; returns names by default or module records with `--as-records`).
     - `get-module <name>` — returns the module metadata record (`name`, `version`, `kind`, `path`, `functions`, `vars`) if loaded in scope, or `null` otherwise.
   - Secrets: `secret(...)`, `unprotect($secret)`.
   - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history`, `prompt-string`, `prompt-choice`, `prompt-secret`.
@@ -454,6 +454,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/progress`** (also available via `import std/ansi`): Live `\r` terminal status updates, progress bars, and spinners: `status-line`, `clear-line`, `progress-bar` (`--width`, `--label`, `--fill`, `--empty`, `--done`), `spinner-frame` (`--style "line"|"dots"|"arrows"`, `--label`), `spinner-update`, and `spinner-done` (`--fail`)
 - **`std/help`:** Interactive & programmatic documentation generated from `@help`, `@desc`, `@example`, `@alias`, `@index`, and `@in` attributes: `help` (index of user functions & `std/*` modules), `help <fn>` (full function help), `help <fn> --param <name>` / `help <fn> -p <alias>` (focused parameter help), and `help-info <fn>` (structured record with `name`, `signature`, `help`, `examples`, and `params`)
 - **`std/assert`:** Test assertions: `ok(cond, message?)`, `fail(cond, message?)`, `assert-equal(left, right, message?)` (deep strict equality), `assert-not-equal(left, right, message?)`, `assert-throws(action, match?, message?)`, `assert-null(value, message?)`, `assert-not-null(value, message?)`, and `assert-type(value, type, message?)`
+- **`std/keychain`:** Uniform cross-platform secret storage (see §8.1): `keychain-get(service, account)` → `secret` or `null`, `keychain-set(service, account, secret, --label <label>)`, `keychain-delete(service, account)` → `bool`, `keychain-exists(service, account)` → `bool`. Dispatches to the Linux Secret Service (libsecret FFI), the macOS Keychain (`/usr/bin/security`), or the Windows Credential Manager, depending on the host OS.
 
 ```vsh
 import std/json
@@ -464,6 +465,36 @@ let obj = '{"a":1,"b":2}' | parse-json
 let pretty = $obj | emit-json --indent 4
 let dt = new-datetime(2026, 1, 31, 12, 0, 0) | add-month 1 | from-utc "-06:00"
 log-info "scheduled: $dt"
+```
+
+### 8.1 Top-Level OS Modules (`win/*`, `linux/*`, `darwin/*`)
+
+Platform modules are imported with top-level prefixes (`import win/registry`, `import linux/systemd`, …) in addition to `std/*`. Imports are recorded under their full key (`win/registry`, `linux/systemd`, `darwin/plists`, `std/keychain`), so `list-modules`, `get-module`, `list-functions`, `get-function`, `complete-line`, and LSP completions all see them. Commands fail cleanly without their import (`'<cmd>' requires 'import <module>'`) and fail with a platform error on the wrong OS. `win/registry` is an alias of `std/winreg` — either import satisfies `reg-*` gating, and both spellings appear in `list-modules`. Pure output parsers (`parse_proc_mounts`, `parse_systemctl_show`, `parse_systemctl_list`, `parse_icacls_output`, `parse_schtasks_csv`, `parse_net_user_list`, `parse_net_localgroup_list`, `parse_cmdkey_list`, `parse_launchctl_list`) are unit-testable on any OS.
+
+- **`win/registry`** (alias of `std/winreg`, Windows only): `reg-get`, `reg-set` (`--name`/`-n`, `--value`/`-v`, `--type`/`-t`), `reg-delete`, `reg-exists`, `reg-list`, `reg-keys`, `reg-values`
+- **`win/acl`** (Windows only, `icacls.exe`): `acl-get(path)` → list of `{ principal, permissions }`, `acl-grant(path, principal, perm)`, `acl-revoke(path, principal)`
+- **`win/scheduler`** (Windows only, `schtasks.exe`): `schtask-list()`, `schtask-get(name)`, `schtask-create(name, cmd, --schedule "DAILY", --start-time "09:00")`, `schtask-delete(name)`, `schtask-run(name)`, `schtask-enable(name)`, `schtask-disable(name)`
+- **`win/accounts`** (Windows only, `net.exe`/`whoami.exe`): `win-users()`, `win-groups()`, `win-whoami()`
+- **`win/creds`** (Windows only, Credential Manager via `cmdkey`/PowerShell `CredRead`/`CredWrite`): `cred-get(service, account)` → `secret|null`, `cred-set(service, account, secret)`, `cred-delete(service, account)` → `bool`, `cred-list()`
+- **`linux/systemd`** (Linux only, `systemctl`/`journalctl`, `--user` supported): `systemd-status(unit, --user?)` → `{ unit, active_state, sub_state, load_state, description }`, `systemd-is-active(unit, --user?)`, `systemd-start`/`systemd-stop`/`systemd-restart`/`systemd-enable`/`systemd-disable(unit, --user?)`, `systemd-list(--type "service", --user?)`, `systemd-logs(unit, --lines 50, --user?)`
+- **`linux/mounts`** (Linux only; reads `/proc/mounts` directly — zero subprocess): `mount-list()` → list of `{ device, mountpoint, fstype, options }`, `mount-find(path)` → record or `null` (longest matching mountpoint), `is-mounted(path)` → `bool`
+- **`linux/libsecret`** (Linux only; Blood C FFI, zero CLI subprocess and zero hard link dependency — `libsecret-1.so.0` is `dlopen`ed at runtime via `pkg/engine/c/libsecret_shim.c`, linked only with `-ldl` on Linux): `libsecret-get(service, account)` → `secret|null`, `libsecret-set(service, account, secret, --label <label>)`, `libsecret-delete(service, account)` → `bool`, `libsecret-exists(service, account)` → `bool`. Schema `org.vaelworks.vaelshell.Generic` with `service`/`account` attributes; secrets travel as `(ptr, len)` buffers and temporary copies are zeroized before freeing.
+- **`darwin/launchd`** (macOS only, `launchctl`): `launchd-list()` → list of `{ pid, status, label }`, `launchd-start(label)`, `launchd-stop(label)`, `launchd-load(path)`, `launchd-unload(path)`
+- **`darwin/plists`** (macOS only, `plutil`): `plist-read(path)` → value (via `plutil -convert json` + JSON parsing), `plist-write(path, value)`, `plist-to-json(path)` → string
+- **`darwin/keychain`** (macOS only, `/usr/bin/security`): `mac-keychain-get(service, account)` → `secret|null`, `mac-keychain-set(service, account, secret)`, `mac-keychain-delete(service, account)` → `bool`
+- **`std/keychain`** (uniform facade, all platforms): `keychain-get`, `keychain-set` (`--label`), `keychain-delete`, `keychain-exists` — dispatching to `linux/libsecret` on Linux, `darwin/keychain` on macOS, and `win/creds` on Windows.
+
+```vsh
+import linux/mounts
+import std/keychain
+
+let root = mount-find "/"
+println "$root.fstype $($root.mountpoint)"
+keychain-set "git.example.com" "ted" "$(prompt-secret "token: ")" --label "work token"
+let tok = keychain-get "git.example.com" "ted"   // secret: prints *******
+
+import win/registry                              // alias of std/winreg
+let v = reg-get "HKCU\Software\VaelTest" --name "Count"
 ```
 
 ---

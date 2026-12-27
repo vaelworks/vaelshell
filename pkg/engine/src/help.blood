@@ -83,8 +83,46 @@ pub fn all_std_modules() -> Vec<str> {
     [
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
-        "workers", "progress", "help", "util", "assert",
+        "workers", "progress", "help", "util", "assert", "keychain",
     ]
+}
+
+/// Returns the canonical list of top-level OS module keys (`win/*`,
+/// `linux/*`, `darwin/*`, plus the uniform `std/keychain` facade).
+/// `win/registry` is an alias of `std/winreg`; both names work.
+pub fn all_os_modules() -> Vec<str> {
+    [
+        "win/registry", "win/acl", "win/scheduler", "win/accounts", "win/creds",
+        "linux/systemd", "linux/mounts", "linux/libsecret",
+        "darwin/launchd", "darwin/plists", "darwin/keychain",
+        "std/keychain",
+    ]
+}
+
+/// Returns the exported function names for a top-level OS module key
+/// (see `all_os_modules`).
+pub fn os_module_functions(mod_key: str) -> Vec<str> {
+    if mod_key == "win/registry" || mod_key == "std/winreg" {
+        return ["reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
+    }
+    if mod_key == "win/acl" { return ["acl-get", "acl-grant", "acl-revoke"] }
+    if mod_key == "win/scheduler" {
+        return ["schtask-list", "schtask-get", "schtask-create", "schtask-delete", "schtask-run", "schtask-enable", "schtask-disable"]
+    }
+    if mod_key == "win/accounts" { return ["win-users", "win-groups", "win-whoami"] }
+    if mod_key == "win/creds" { return ["cred-get", "cred-set", "cred-delete", "cred-list"] }
+    if mod_key == "linux/systemd" {
+        return ["systemd-status", "systemd-is-active", "systemd-start", "systemd-stop", "systemd-restart", "systemd-enable", "systemd-disable", "systemd-list", "systemd-logs"]
+    }
+    if mod_key == "linux/mounts" { return ["mount-list", "mount-find", "is-mounted"] }
+    if mod_key == "linux/libsecret" { return ["libsecret-get", "libsecret-set", "libsecret-delete", "libsecret-exists"] }
+    if mod_key == "darwin/launchd" { return ["launchd-list", "launchd-start", "launchd-stop", "launchd-load", "launchd-unload"] }
+    if mod_key == "darwin/plists" { return ["plist-read", "plist-write", "plist-to-json"] }
+    if mod_key == "darwin/keychain" { return ["mac-keychain-get", "mac-keychain-set", "mac-keychain-delete"] }
+    if mod_key == "std/keychain" || mod_key == "keychain" {
+        return ["keychain-get", "keychain-set", "keychain-delete", "keychain-exists"]
+    }
+    []
 }
 
 /// Returns the exported function names for a built-in `std/*` module.
@@ -117,6 +155,9 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     }
     if mod_name == "winreg" {
         return ["reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
+    }
+    if mod_name == "keychain" {
+        return ["keychain-get", "keychain-set", "keychain-delete", "keychain-exists"]
     }
     if mod_name == "workers" {
         return ["add-work", "start-work", "wait-work", "cancel-work", "remove-work", "get-work-info", "queue-work"]
@@ -544,7 +585,11 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("")
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
-    lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help")
+    lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain")
+    lines.push("OS Modules (top-level imports):")
+    lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
+    lines.push("  linux/systemd, linux/mounts, linux/libsecret")
+    lines.push("  darwin/launchd, darwin/plists, darwin/keychain")
     std.text.join(lines, "\n")
 }
 
@@ -583,5 +628,54 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "register-completer" { return .Some("register-completer <target> <block> — Register a completion handler `{ |ctx| ... }` for a command or function name.") }
     if name == "unregister-completer" { return .Some("unregister-completer <target> — Remove the completion handler registered for <target>; returns true if one existed.") }
     if name == "complete-line" { return .Some("complete-line <line> [--cursor <n>] — Return completion candidates (records with text/description/kind) for a command line.") }
+    if name == "reg-get" { return .Some("reg-get <key> [--name <n>] — Read a Windows registry value (std/winreg or win/registry; Windows only).") }
+    if name == "acl-get" { return .Some("acl-get <path> — List ACL entries ({principal, permissions}) for a path via icacls (win/acl; Windows only).") }
+    if name == "acl-grant" { return .Some("acl-grant <path> <principal> <perm> — Grant a permission via icacls /grant (win/acl; Windows only).") }
+    if name == "acl-revoke" { return .Some("acl-revoke <path> <principal> — Remove a principal via icacls /remove (win/acl; Windows only).") }
+    if name == "schtask-list" { return .Some("schtask-list — List scheduled tasks via schtasks (win/scheduler; Windows only).") }
+    if name == "schtask-get" { return .Some("schtask-get <name> — Get one scheduled task record or null (win/scheduler; Windows only).") }
+    if name == "schtask-create" { return .Some("schtask-create <name> <cmd> [--schedule DAILY] [--start-time HH:MM] — Create a scheduled task (win/scheduler; Windows only).") }
+    if name == "schtask-delete" { return .Some("schtask-delete <name> — Delete a scheduled task (win/scheduler; Windows only).") }
+    if name == "schtask-run" { return .Some("schtask-run <name> — Run a scheduled task now (win/scheduler; Windows only).") }
+    if name == "schtask-enable" { return .Some("schtask-enable <name> — Enable a scheduled task (win/scheduler; Windows only).") }
+    if name == "schtask-disable" { return .Some("schtask-disable <name> — Disable a scheduled task (win/scheduler; Windows only).") }
+    if name == "win-users" { return .Some("win-users — List local user accounts via net user (win/accounts; Windows only).") }
+    if name == "win-groups" { return .Some("win-groups — List local groups via net localgroup (win/accounts; Windows only).") }
+    if name == "win-whoami" { return .Some("win-whoami — Return whoami output (win/accounts; Windows only).") }
+    if name == "cred-get" { return .Some("cred-get <service> <account> — Read a Windows Credential Manager secret (win/creds; Windows only).") }
+    if name == "cred-set" { return .Some("cred-set <service> <account> <secret> — Store a Windows Credential Manager secret (win/creds; Windows only).") }
+    if name == "cred-delete" { return .Some("cred-delete <service> — Delete a Windows Credential Manager entry (win/creds; Windows only).") }
+    if name == "cred-list" { return .Some("cred-list — List stored credentials via cmdkey /list (win/creds; Windows only).") }
+    if name == "systemd-status" { return .Some("systemd-status <unit> [--user] — Show unit state via systemctl show (linux/systemd; Linux only).") }
+    if name == "systemd-is-active" { return .Some("systemd-is-active <unit> [--user] — Return whether a unit is active (linux/systemd; Linux only).") }
+    if name == "systemd-start" { return .Some("systemd-start <unit> [--user] — Start a unit via systemctl (linux/systemd; Linux only).") }
+    if name == "systemd-stop" { return .Some("systemd-stop <unit> [--user] — Stop a unit via systemctl (linux/systemd; Linux only).") }
+    if name == "systemd-restart" { return .Some("systemd-restart <unit> [--user] — Restart a unit via systemctl (linux/systemd; Linux only).") }
+    if name == "systemd-enable" { return .Some("systemd-enable <unit> [--user] — Enable a unit via systemctl (linux/systemd; Linux only).") }
+    if name == "systemd-disable" { return .Some("systemd-disable <unit> [--user] — Disable a unit via systemctl (linux/systemd; Linux only).") }
+    if name == "systemd-list" { return .Some("systemd-list [--type service] [--user] — List units via systemctl list-units (linux/systemd; Linux only).") }
+    if name == "systemd-logs" { return .Some("systemd-logs <unit> [--lines 50] [--user] — Recent journal lines via journalctl (linux/systemd; Linux only).") }
+    if name == "mount-list" { return .Some("mount-list — List mounts from /proc/mounts ({device, mountpoint, fstype, options}; linux/mounts; Linux only).") }
+    if name == "mount-find" { return .Some("mount-find <path> — Find the mount record covering a path, or null (linux/mounts; Linux only).") }
+    if name == "is-mounted" { return .Some("is-mounted <path> — Return whether path is a mountpoint (linux/mounts; Linux only).") }
+    if name == "libsecret-get" { return .Some("libsecret-get <service> <account> — Read a Secret Service secret via FFI (linux/libsecret; Linux only).") }
+    if name == "libsecret-set" { return .Some("libsecret-set <service> <account> <secret> [--label <label>] — Store a Secret Service secret via FFI (linux/libsecret; Linux only).") }
+    if name == "libsecret-delete" { return .Some("libsecret-delete <service> <account> — Delete a Secret Service secret via FFI (linux/libsecret; Linux only).") }
+    if name == "libsecret-exists" { return .Some("libsecret-exists <service> <account> — Return whether a Secret Service secret exists (linux/libsecret; Linux only).") }
+    if name == "launchd-list" { return .Some("launchd-list — List launchd jobs ({pid, status, label}) via launchctl (darwin/launchd; macOS only).") }
+    if name == "launchd-start" { return .Some("launchd-start <label> — Start a launchd job (darwin/launchd; macOS only).") }
+    if name == "launchd-stop" { return .Some("launchd-stop <label> — Stop a launchd job (darwin/launchd; macOS only).") }
+    if name == "launchd-load" { return .Some("launchd-load <path> — Load a launchd plist (darwin/launchd; macOS only).") }
+    if name == "launchd-unload" { return .Some("launchd-unload <path> — Unload a launchd plist (darwin/launchd; macOS only).") }
+    if name == "plist-read" { return .Some("plist-read <path> — Read a plist as a Value via plutil JSON conversion (darwin/plists; macOS only).") }
+    if name == "plist-write" { return .Some("plist-write <path> <value> — Write a Value to a plist via plutil (darwin/plists; macOS only).") }
+    if name == "plist-to-json" { return .Some("plist-to-json <path> — Convert a plist to a JSON string (darwin/plists; macOS only).") }
+    if name == "mac-keychain-get" { return .Some("mac-keychain-get <service> <account> — Read a macOS Keychain secret via security (darwin/keychain; macOS only).") }
+    if name == "mac-keychain-set" { return .Some("mac-keychain-set <service> <account> <secret> — Store a macOS Keychain secret (darwin/keychain; macOS only).") }
+    if name == "mac-keychain-delete" { return .Some("mac-keychain-delete <service> <account> — Delete a macOS Keychain secret (darwin/keychain; macOS only).") }
+    if name == "keychain-get" { return .Some("keychain-get <service> <account> — Read a secret from the platform keychain (std/keychain uniform facade: libsecret on Linux, Keychain on macOS, CredMan on Windows).") }
+    if name == "keychain-set" { return .Some("keychain-set <service> <account> <secret> [--label <label>] — Store a secret in the platform keychain (std/keychain).") }
+    if name == "keychain-delete" { return .Some("keychain-delete <service> <account> — Delete a platform keychain secret; true if removed (std/keychain).") }
+    if name == "keychain-exists" { return .Some("keychain-exists <service> <account> — Return whether a platform keychain secret exists (std/keychain).") }
     .None
 }

@@ -477,6 +477,10 @@ priv fn build_completion_items(doc_src: str) -> Vec<vaelshell.engine.Value> {
         items.push(make_completion_item("std/${mod_name}", 9i64, "standard module"))
     }
 
+    for mod_key in vaelshell.engine.all_os_modules() {
+        items.push(make_completion_item(mod_key.clone(), 9i64, "OS module"))
+    }
+
     for builtin_name in vaelshell.engine.global_builtin_functions() {
         items.push(make_completion_item(builtin_name.clone(), 3i64, "builtin"))
     }

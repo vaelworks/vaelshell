@@ -1,0 +1,1284 @@
+namespace vaelshell.engine
+
+/// Native Linux Secret Service entry points (see `c/libsecret_shim.c`),
+/// loaded at runtime via `dlopen("libsecret-1.so.0")` with no hard link
+/// dependency on libsecret and no CLI subprocess. `[T]`/`mut [T]`
+/// arguments pass `(ptr, len)` pairs, matching the C signatures
+/// `vsh_libsecret_get(svc, svc_len, acct, acct_len, out, out_cap,
+/// &out_len)`, `vsh_libsecret_set(svc, svc_len, acct, acct_len, label,
+/// label_len, pw, pw_len)` and `vsh_libsecret_delete(svc, svc_len,
+/// acct, acct_len)`. Return codes: `0` ok, `1` not found, `-1` error,
+/// `-2` libsecret unavailable, `-3` output buffer too small (get only,
+/// `out_len` then holds the required size). Wire at an authorized
+/// root with `provide { vaelshell.engine.VshLibsecret }`.
+pub shareable extern service VshLibsecret {
+    fn vsh_libsecret_get(svc: [u8], acct: [u8], mut out: [u8], mut out_len: u64) -> i32 = "vsh_libsecret_get";
+    fn vsh_libsecret_set(svc: [u8], acct: [u8], label: [u8], pw: [u8]) -> i32 = "vsh_libsecret_set";
+    fn vsh_libsecret_delete(svc: [u8], acct: [u8]) -> i32 = "vsh_libsecret_delete";
+}
+
+/// Returns the host operating system name (`"linux"`, `"windows"`,
+/// `"macos"`, or `"wasm"`) for the current build target.
+pub fn os_host_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .Windows => "windows",
+        .MacOs => "macos",
+        .Wasm => "wasm",
+    }
+}
+
+priv fn os_is_windows() -> bool {
+    std.os.target() == .Windows
+}
+
+priv fn os_is_linux() -> bool {
+    std.os.target() == .Linux
+}
+
+priv fn os_is_macos() -> bool {
+    std.os.target() == .MacOs
+}
+
+priv fn os_platform_error(m: str, op: str, platform: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "${m}: ${op} is only supported on ${platform}", trace: [] }
+}
+
+/// Returns `true` when `name` is a command provided by a top-level OS
+/// module (`win/*`, `linux/*`, `darwin/*`, or `std/keychain`), excluding
+/// the `reg-*` commands which stay on the `std/winreg` dispatch path.
+pub fn is_os_module_command(name: str) -> bool {
+    if name == "acl-get" || name == "acl-grant" || name == "acl-revoke" { return true }
+    if name == "schtask-list" || name == "schtask-get" || name == "schtask-create" || name == "schtask-delete" || name == "schtask-run" || name == "schtask-enable" || name == "schtask-disable" { return true }
+    if name == "win-users" || name == "win-groups" || name == "win-whoami" { return true }
+    if name == "cred-get" || name == "cred-set" || name == "cred-delete" || name == "cred-list" { return true }
+    if name == "systemd-status" || name == "systemd-is-active" || name == "systemd-start" || name == "systemd-stop" || name == "systemd-restart" || name == "systemd-enable" || name == "systemd-disable" || name == "systemd-list" || name == "systemd-logs" { return true }
+    if name == "mount-list" || name == "mount-find" || name == "is-mounted" { return true }
+    if name == "libsecret-get" || name == "libsecret-set" || name == "libsecret-delete" || name == "libsecret-exists" { return true }
+    if name == "launchd-list" || name == "launchd-start" || name == "launchd-stop" || name == "launchd-load" || name == "launchd-unload" { return true }
+    if name == "plist-read" || name == "plist-write" || name == "plist-to-json" { return true }
+    if name == "mac-keychain-get" || name == "mac-keychain-set" || name == "mac-keychain-delete" { return true }
+    if name == "keychain-get" || name == "keychain-set" || name == "keychain-delete" || name == "keychain-exists" { return true }
+    false
+}
+
+/// Returns the full module key (`"win/acl"`, `"linux/systemd"`,
+/// `"std/keychain"`, ...) providing command `name`, or `.None` when
+/// `name` is not an OS-module command.
+pub fn os_module_for_command(name: str) -> Option<str> {
+    if name == "acl-get" || name == "acl-grant" || name == "acl-revoke" { return .Some("win/acl") }
+    if name == "schtask-list" || name == "schtask-get" || name == "schtask-create" || name == "schtask-delete" || name == "schtask-run" || name == "schtask-enable" || name == "schtask-disable" { return .Some("win/scheduler") }
+    if name == "win-users" || name == "win-groups" || name == "win-whoami" { return .Some("win/accounts") }
+    if name == "cred-get" || name == "cred-set" || name == "cred-delete" || name == "cred-list" { return .Some("win/creds") }
+    if name == "systemd-status" || name == "systemd-is-active" || name == "systemd-start" || name == "systemd-stop" || name == "systemd-restart" || name == "systemd-enable" || name == "systemd-disable" || name == "systemd-list" || name == "systemd-logs" { return .Some("linux/systemd") }
+    if name == "mount-list" || name == "mount-find" || name == "is-mounted" { return .Some("linux/mounts") }
+    if name == "libsecret-get" || name == "libsecret-set" || name == "libsecret-delete" || name == "libsecret-exists" { return .Some("linux/libsecret") }
+    if name == "launchd-list" || name == "launchd-start" || name == "launchd-stop" || name == "launchd-load" || name == "launchd-unload" { return .Some("darwin/launchd") }
+    if name == "plist-read" || name == "plist-write" || name == "plist-to-json" { return .Some("darwin/plists") }
+    if name == "mac-keychain-get" || name == "mac-keychain-set" || name == "mac-keychain-delete" { return .Some("darwin/keychain") }
+    if name == "keychain-get" || name == "keychain-set" || name == "keychain-delete" || name == "keychain-exists" { return .Some("std/keychain") }
+    .None
+}
+
+priv fn os_strip_cr(line: str) -> str {
+    if !line.is_empty() && line.byte(line.len() - 1u64) == 13u8 {
+        return line[0u64..(line.len() - 1u64)].clone()
+    }
+    line.clone()
+}
+
+/// Splits `line` on runs of spaces/tabs, dropping empty fields.
+pub fn os_split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_cur = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if has_cur {
+                out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+                cur.clear()
+                has_cur = false
+            }
+        } else {
+            cur.push_byte(b)
+            has_cur = true
+        }
+    }
+    if has_cur {
+        out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    }
+    out
+}
+
+priv fn os_find_sub(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() {
+        return .None
+    }
+    let last = s.len() - needle.len()
+    for i in 0..(last + 1u64) {
+        let matched = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn os_unescape_proc_field(s: str) -> str {
+    if !s.contains("\\") {
+        return s.clone()
+    }
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 92u8 && i + 3u64 < s.len() {
+            let oct = s[(i + 1u64)..(i + 4u64)].clone()
+            if oct == "040" {
+                out = "${out} "
+                i += 4u64
+                continue
+            }
+            if oct == "011" {
+                out = "${out}\t"
+                i += 4u64
+                continue
+            }
+            if oct == "012" {
+                out = "${out}\n"
+                i += 4u64
+                continue
+            }
+            if oct == "134" {
+                out = "${out}\\"
+                i += 4u64
+                continue
+            }
+        }
+        out = "${out}${s[i..(i + 1u64)].clone()}"
+        i += 1u64
+    }
+    out
+}
+
+/// Parses `/proc/mounts` content into a list of records
+/// `{ device, mountpoint, fstype, options }`, decoding the kernel's
+/// octal escapes (`\040` space, `\011` tab, `\012` newline, `\134`
+/// backslash) in the device and mountpoint fields.
+pub fn parse_proc_mounts(text: str) -> Value {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln)
+        if ln.trim().is_empty() {
+            continue
+        }
+        let f = os_split_ws(ln.clone())
+        if f.len() < 4u64 {
+            continue
+        }
+        let rec: Map<str, Value> = Map.new()
+        rec.insert("device", Value.Str(os_unescape_proc_field(f[0u64].clone())))
+        rec.insert("mountpoint", Value.Str(os_unescape_proc_field(f[1u64].clone())))
+        rec.insert("fstype", Value.Str(f[2u64].clone()))
+        rec.insert("options", Value.Str(f[3u64].clone()))
+        out.push(Value.Record(rec))
+    }
+    Value.List(out)
+}
+
+/// Parses `systemctl show <unit>` output (`Key=Value` lines) into a
+/// record `{ unit, active_state, sub_state, load_state, description }`
+/// (missing keys become `""`).
+pub fn parse_systemctl_show(text: str) -> Value {
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("unit", Value.Str(""))
+    rec.insert("active_state", Value.Str(""))
+    rec.insert("sub_state", Value.Str(""))
+    rec.insert("load_state", Value.Str(""))
+    rec.insert("description", Value.Str(""))
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln)
+        if os_find_sub(ln.clone(), "=") is .Some(eq) {
+            let key = ln[0u64..eq].clone()
+            let val = ln[(eq + 1u64)..ln.len()].clone()
+            if key == "Id" {
+                rec.insert("unit", Value.Str(val))
+            } else if key == "ActiveState" {
+                rec.insert("active_state", Value.Str(val))
+            } else if key == "SubState" {
+                rec.insert("sub_state", Value.Str(val))
+            } else if key == "LoadState" {
+                rec.insert("load_state", Value.Str(val))
+            } else if key == "Description" {
+                rec.insert("description", Value.Str(val))
+            }
+        }
+    }
+    Value.Record(rec)
+}
+
+/// Parses `systemctl list-units` output into a list of records
+/// `{ unit, name, load, active, sub, description }`, skipping the
+/// header, legend, and footer lines.
+pub fn parse_systemctl_list(text: str) -> Value {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        let t = ln.trim()
+        if t.is_empty() {
+            continue
+        }
+        let f = os_split_ws(t.clone())
+        if f.is_empty() || f[0u64] == "UNIT" || f[0u64] == "●" {
+            continue
+        }
+        if f.len() >= 2u64 && f[1u64] == "=" {
+            continue
+        }
+        if t.contains("units listed") || t.contains("unit files listed") {
+            continue
+        }
+        if f.len() < 3u64 {
+            continue
+        }
+        let desc_parts: Vec<str> = []
+        for i in 4..f.len() {
+            desc_parts.push(f[i].clone())
+        }
+        let rec: Map<str, Value> = Map.new()
+        rec.insert("unit", Value.Str(f[0u64].clone()))
+        rec.insert("name", Value.Str(f[0u64].clone()))
+        rec.insert("load", Value.Str(f[1u64].clone()))
+        rec.insert("active", Value.Str(f[2u64].clone()))
+        rec.insert("sub", Value.Str(if f.len() >= 4u64 { f[3u64].clone() } else { "" }))
+        rec.insert("description", Value.Str(std.text.join(desc_parts, " ")))
+        out.push(Value.Record(rec))
+    }
+    Value.List(out)
+}
+
+priv fn os_is_icacls_perm_group(g: str) -> bool {
+    g == "F" || g == "M" || g == "RX" || g == "R" || g == "W" || g == "DC"
+        || g == "WD" || g == "AD" || g == "WO" || g == "DE" || g == "LA"
+        || g == "RC" || g == "CC" || g == "GA" || g == "GW" || g == "GR"
+        || g == "GX" || g == "SD" || g == "SS"
+}
+
+/// Parses `icacls <path>` output into a list of records
+/// `{ principal, permissions }`. Inheritance flags (`I`, `OI`, `CI`,
+/// `IO`, `NP`) are dropped; the remaining permission groups such as
+/// `M` or `RX` are concatenated.
+pub fn parse_icacls_output(text: str) -> Value {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        if os_find_sub(ln.clone(), ":(") is .Some(idx) {
+            let principal = ln[0u64..idx].clone().trim()
+            if principal.is_empty() {
+                continue
+            }
+            let perms = ""
+            let i = idx + 1u64
+            while i < ln.len() {
+                if ln.byte(i) == 40u8 {
+                    let j = i + 1u64
+                    let grp = ""
+                    while j < ln.len() && ln.byte(j) != 41u8 {
+                        grp = "${grp}${ln[j..(j + 1u64)].clone()}"
+                        j += 1u64
+                    }
+                    if os_is_icacls_perm_group(grp.clone()) {
+                        perms = "${perms}${grp}"
+                    }
+                    i = j + 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let rec: Map<str, Value> = Map.new()
+            rec.insert("principal", Value.Str(principal))
+            rec.insert("permissions", Value.Str(perms))
+            out.push(Value.Record(rec))
+        }
+    }
+    Value.List(out)
+}
+
+/// Parses one CSV line into fields, honoring double-quoted fields with
+/// embedded commas and doubled-quote (`""`) escapes.
+pub fn parse_csv_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_quotes {
+            if b == 34u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 34u8 {
+                    cur.push_byte(34u8)
+                    i += 2u64
+                    continue
+                }
+                in_quotes = false
+                i += 1u64
+                continue
+            }
+            cur.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 34u8 && cur.is_empty() {
+            in_quotes = true
+            i += 1u64
+            continue
+        }
+        if b == 44u8 {
+            out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+            cur.clear()
+            i += 1u64
+            continue
+        }
+        cur.push_byte(b)
+        i += 1u64
+    }
+    out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    out
+}
+
+priv fn os_csv_key(header: str) -> str {
+    let out = ""
+    for i in 0..header.len() {
+        let b = header.byte(i)
+        if b == 32u8 {
+            out = "${out}_"
+        } else if b >= 65u8 && b <= 90u8 {
+            let lower = "abcdefghijklmnopqrstuvwxyz"
+            out = "${out}${lower[(b - 65u8).to_u64()..((b - 64u8).to_u64())].clone()}"
+        } else {
+            out = "${out}${header[i..(i + 1u64)].clone()}"
+        }
+    }
+    out
+}
+
+/// Parses `schtasks /Query /FO CSV` output into a list of records keyed
+/// by normalized (lowercase, snake_case) header names, plus the aliases
+/// `name` (`TaskName`) and `next_run` (`Next Run Time`).
+pub fn parse_schtasks_csv(text: str) -> Value {
+    let out: Vec<Value> = []
+    let headers: Vec<str> = []
+    let have_headers = false
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        if ln.trim().is_empty() {
+            continue
+        }
+        let fields = parse_csv_line(ln.clone())
+        if !have_headers {
+            for h in fields {
+                headers.push(os_csv_key(h.trim()))
+            }
+            have_headers = true
+            continue
+        }
+        let rec: Map<str, Value> = Map.new()
+        for i in 0..headers.len() {
+            let v = if i < fields.len() { fields[i].clone() } else { "" }
+            rec.insert(headers[i].clone(), Value.Str(v))
+        }
+        if rec.lookup("taskname") is .Some(tv) {
+            rec.insert("name", tv.clone())
+        }
+        if rec.lookup("next_run_time") is .Some(nv) {
+            rec.insert("next_run", nv.clone())
+        }
+        out.push(Value.Record(rec))
+    }
+    Value.List(out)
+}
+
+/// Parses `net user` output into the list of user account names,
+/// skipping the header/dashes lines and the trailing
+/// "The command completed successfully." line.
+pub fn parse_net_user_list(text: str) -> Value {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        let t = ln.trim()
+        if t.is_empty() || t.starts_with("User accounts") || t.starts_with("---") {
+            continue
+        }
+        if t.starts_with("The command completed") {
+            break
+        }
+        let names = os_split_ws(t.clone())
+        for name in names {
+            out.push(Value.Str(name.clone()))
+        }
+    }
+    Value.List(out)
+}
+
+/// Parses the member list of `net localgroup <group>` (or the group
+/// name list of bare `net localgroup`) into a list of names: every
+/// non-empty line after the dashed separator line, up to the trailing
+/// "The command completed successfully." line.
+pub fn parse_net_localgroup_list(text: str) -> Value {
+    let out: Vec<Value> = []
+    let past_dashes = false
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        let t = ln.trim()
+        if t.starts_with("---") {
+            past_dashes = true
+            continue
+        }
+        if !past_dashes || t.is_empty() {
+            continue
+        }
+        if t.starts_with("The command completed") {
+            break
+        }
+        let names = os_split_ws(t.clone())
+        for name in names {
+            out.push(Value.Str(name.clone()))
+        }
+    }
+    Value.List(out)
+}
+
+/// Parses `cmdkey /list` output into a list of records
+/// `{ target, type, user }` (missing fields become `""`).
+pub fn parse_cmdkey_list(text: str) -> Value {
+    let out: Vec<Value> = []
+    let cur: Map<str, Value> = Map.new()
+    cur.insert("target", Value.Str(""))
+    cur.insert("type", Value.Str(""))
+    cur.insert("user", Value.Str(""))
+    let has_cur = false
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        let t = ln.trim()
+        if t.starts_with("Target:") {
+            if has_cur {
+                out.push(Value.Record(cur.clone()))
+            }
+            let fresh: Map<str, Value> = Map.new()
+            fresh.insert("target", Value.Str(t[7u64..t.len()].clone().trim()))
+            fresh.insert("type", Value.Str(""))
+            fresh.insert("user", Value.Str(""))
+            cur.clear()
+            for k in fresh.keys_view() {
+                cur.insert(k.clone(), fresh.lookup(k.clone()) ?? Value.Null)
+            }
+            has_cur = true
+        } else if t.starts_with("Type:") && has_cur {
+            cur.insert("type", Value.Str(t[5u64..t.len()].clone().trim()))
+        } else if t.starts_with("User:") && has_cur {
+            cur.insert("user", Value.Str(t[5u64..t.len()].clone().trim()))
+        }
+    }
+    if has_cur {
+        out.push(Value.Record(cur))
+    }
+    Value.List(out)
+}
+
+/// Parses `launchctl list` output into a list of records
+/// `{ pid, status, label }` (all strings; `pid` is `"-"` for jobs that
+/// are not currently running).
+pub fn parse_launchctl_list(text: str) -> Value {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = os_strip_cr(raw_ln.clone())
+        let t = ln.trim()
+        if t.is_empty() {
+            continue
+        }
+        let f = os_split_ws(t.clone())
+        if f.is_empty() || f[0u64] == "PID" || f.len() < 3u64 {
+            continue
+        }
+        let label_parts: Vec<str> = []
+        for i in 2..f.len() {
+            label_parts.push(f[i].clone())
+        }
+        let rec: Map<str, Value> = Map.new()
+        rec.insert("pid", Value.Str(f[0u64].clone()))
+        rec.insert("status", Value.Str(f[1u64].clone()))
+        rec.insert("label", Value.Str(std.text.join(label_parts, " ")))
+        out.push(Value.Record(rec))
+    }
+    Value.List(out)
+}
+
+priv fn os_opt_get(opts: Vec<(str, Value)>, key: str) -> Option<Value> {
+    for pair in opts.clone() {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn os_opt_text(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    match os_opt_get(opts.clone(), key.clone()) {
+        .Some(v) => .Some(Value.to_text(v)),
+        .None => .None,
+    }
+}
+
+priv fn os_opt_bool(opts: Vec<(str, Value)>, key: str) -> bool {
+    match os_opt_get(opts.clone(), key.clone()) {
+        .Some(v) => Value.is_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn os_opt_long(opts: Vec<(str, Value)>, key: str, def: i64) -> i64 {
+    match os_opt_get(opts.clone(), key.clone()) {
+        .Some(.Long(n)) => n,
+        .Some(other) => std.num.parse_i64(Value.to_text(other).trim()) catch { std.Malformed { .. } => def, std.Overflow { .. } => def },
+        .None => def,
+    }
+}
+
+priv fn os_arg_text(vals: Vec<Value>, idx: u64) -> str {
+    if idx < vals.len() {
+        Value.to_text(vals[idx].clone())
+    } else {
+        ""
+    }
+}
+
+priv fn os_require_arg(m: str, op: str, vals: Vec<Value>, idx: u64, what: str) -> str fails { VshError } {
+    let v = os_arg_text(vals.clone(), idx)
+    if v.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires ${what}", trace: [] }
+    }
+    if v.starts_with("-") {
+        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: unsafe ${what} '${v}' (must not start with '-')", trace: [] }
+    }
+    v
+}
+
+priv fn os_secret_bytes(v: Value) -> Vec<u8> {
+    match v {
+        .Secret { bytes, .. } => bytes.clone(),
+        .Binary(b) => b.clone(),
+        other => std.bytes.of_str(Value.to_text(other)),
+    }
+}
+
+priv fn os_bytes_to_secret(bytes: Vec<u8>) -> Value {
+    Value.Secret { bytes: bytes.clone(), is_string: true }
+}
+
+priv fn os_tail(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..argv.len() {
+        out.push(argv[i].clone())
+    }
+    out
+}
+
+priv fn run_os_cmd(m: str, op: str, argv: Vec<str>) -> neotales.exec.Output needs { std.sys.Process } fails { VshError } {
+    let cmd = neotales.exec.Command.new(argv[0u64].clone()).args(os_tail(argv.clone()))
+    try {
+        cmd.output()?
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => fail .RuntimeError { code: 127i64, message: "${m}: ${op}: '${argv[0u64]}' command not found", trace: [] },
+        neotales.exec.ExecError.SpawnFailed { message, .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${message}", trace: [] },
+        neotales.exec.ExecError.NonZeroExit { code, .. } => fail .RuntimeError { code: code.to_i64(), message: "${m}: ${op} failed", trace: [] },
+        neotales.exec.ExecError.Timeout { .. } => fail .RuntimeError { code: 124i64, message: "${m}: ${op}: timed out", trace: [] },
+        neotales.exec.ExecError.IoError { message, .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${message}", trace: [] },
+        neotales.exec.ExecError.InvalidCommand { reason, .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${reason}", trace: [] },
+        neotales.exec.ExecError.EmptyPipeline => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: empty pipeline", trace: [] },
+        neotales.exec.ExecError.Utf8Error { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: invalid UTF-8 output", trace: [] },
+    }
+}
+
+priv fn run_os_cmd_env(m: str, op: str, argv: Vec<str>, env_pairs: Vec<(str, str)>) -> neotales.exec.Output needs { std.sys.Process } fails { VshError } {
+    let cmd = neotales.exec.Command.new(argv[0u64].clone()).args(os_tail(argv.clone()))
+    for pair in env_pairs.clone() {
+        cmd = cmd.env(pair.0.clone(), pair.1.clone())
+    }
+    try {
+        cmd.output()?
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => fail .RuntimeError { code: 127i64, message: "${m}: ${op}: '${argv[0u64]}' command not found", trace: [] },
+        neotales.exec.ExecError.SpawnFailed { message, .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${message}", trace: [] },
+        neotales.exec.ExecError.NonZeroExit { code, .. } => fail .RuntimeError { code: code.to_i64(), message: "${m}: ${op} failed", trace: [] },
+        neotales.exec.ExecError.Timeout { .. } => fail .RuntimeError { code: 124i64, message: "${m}: ${op}: timed out", trace: [] },
+        neotales.exec.ExecError.IoError { message, .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${message}", trace: [] },
+        neotales.exec.ExecError.InvalidCommand { reason, .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: ${reason}", trace: [] },
+        neotales.exec.ExecError.EmptyPipeline => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: empty pipeline", trace: [] },
+        neotales.exec.ExecError.Utf8Error { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: invalid UTF-8 output", trace: [] },
+    }
+}
+
+priv fn os_check_ok(m: str, op: str, move out: neotales.exec.Output) -> neotales.exec.Output fails { VshError } {
+    if out.code.to_i64() != 0i64 {
+        let err_msg = out.error_text().trim()
+        let msg = if err_msg.is_empty() { "${m}: ${op} failed" } else { "${m}: ${op}: ${err_msg}" }
+        fail .RuntimeError { code: out.code.to_i64(), message: msg, trace: [] }
+    }
+    out
+}
+
+// --- linux/libsecret FFI helpers (internal; platform dispatch lives in
+// the public ops below and in the uniform std/keychain facade) ---
+
+priv fn libsecret_raw_get(service: str, account: str) -> (i32, Vec<u8>) needs { VshLibsecret } {
+    let svc_bytes = std.bytes.of_str(service)
+    let acct_bytes = std.bytes.of_str(account)
+    let cap: u64 = 4096u64
+    let attempts = 0u64
+    while attempts < 8u64 {
+        attempts += 1u64
+        let out: Vec<u8> = Vec.zeroed_u8(cap)
+        defer std.mem.volatile_zero(mut out)
+        let need: u64 = 0u64
+        let rc = VshLibsecret.vsh_libsecret_get(svc_bytes.clone(), acct_bytes.clone(), mut out, mut need)
+        if rc == 0i32 {
+            let got: Vec<u8> = []
+            let i = 0u64
+            while i < need && i < out.len() {
+                got.push(out[i])
+                i += 1u64
+            }
+            return (rc, got)
+        }
+        if rc == -3i32 {
+            if need == 0u64 || need > 16777216u64 {
+                return (-1i32, [])
+            }
+            cap = need + 16u64
+            continue
+        }
+        return (rc, [])
+    }
+    (-1i32, [])
+}
+
+priv fn libsecret_get_value(m: str, op: str, service: str, account: str) -> Value needs { VshLibsecret } fails { VshError } {
+    let (rc, bytes) = libsecret_raw_get(service.clone(), account.clone())
+    if rc == 0i32 {
+        return os_bytes_to_secret(bytes)
+    }
+    if rc == 1i32 {
+        return Value.Null
+    }
+    if rc == -2i32 {
+        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
+    }
+    fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
+}
+
+priv fn libsecret_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { VshLibsecret } fails { VshError } {
+    let lbl = if label.is_empty() { "${service}:${account}" } else { label.clone() }
+    let rc = VshLibsecret.vsh_libsecret_set(std.bytes.of_str(service), std.bytes.of_str(account), std.bytes.of_str(lbl), secret)
+    if rc == 0i32 {
+        return ()
+    }
+    if rc == -2i32 {
+        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
+    }
+    fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
+}
+
+priv fn libsecret_delete_value(m: str, op: str, service: str, account: str) -> bool needs { VshLibsecret } fails { VshError } {
+    let rc = VshLibsecret.vsh_libsecret_delete(std.bytes.of_str(service), std.bytes.of_str(account))
+    if rc == 0i32 {
+        return true
+    }
+    if rc == 1i32 {
+        return false
+    }
+    if rc == -2i32 {
+        fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
+    }
+    fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
+}
+
+priv fn os_strip_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+// --- macOS Keychain via /usr/bin/security (internal helpers) ---
+
+priv fn mac_keychain_get_value(m: str, op: str, service: str, account: str) -> Value needs { std.sys.Process } fails { VshError } {
+    let out = run_os_cmd(m, op, ["/usr/bin/security", "find-generic-password", "-a", account.clone(), "-s", service.clone(), "-w"])?
+    if out.code.to_i64() != 0i64 {
+        return Value.Null
+    }
+    os_bytes_to_secret(std.bytes.of_str(os_strip_trailing_newlines(out.text())))
+}
+
+priv fn mac_keychain_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { std.sys.Process } fails { VshError } {
+    let pw = std.text.from_utf8_lossy(secret.clone())
+    let argv: Vec<str> = ["/usr/bin/security", "add-generic-password", "-U", "-a", account.clone(), "-s", service.clone(), "-w", pw]
+    if !label.is_empty() {
+        argv.push("-l")
+        argv.push(label.clone())
+    }
+    let _o = os_check_ok(m, op, run_os_cmd(m, op, argv)?)?
+    ()
+}
+
+priv fn mac_keychain_delete_value(m: str, op: str, service: str, account: str) -> bool needs { std.sys.Process } fails { VshError } {
+    let out = run_os_cmd(m, op, ["/usr/bin/security", "delete-generic-password", "-a", account.clone(), "-s", service.clone()])?
+    out.code.to_i64() == 0i64
+}
+
+// --- Windows Credential Manager via PowerShell CredRead/CredWrite ---
+
+priv fn win_cred_read(m: str, op: str, service: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { VshError } {
+    let script = r#"Add-Type -Namespace Vsh -Name Cred -MemberDefinition '
+using System; using System.Runtime.InteropServices;
+public static class CredMan {
+ [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredRead(string t, uint ty, uint f, out IntPtr c);
+ [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr c);
+ [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL { public uint Flags; public uint Type; public string TargetName; public string Comment; public uint CredentialBlobSize; public IntPtr CredentialBlob; public uint Persist; public uint AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
+ public static int Read(string target, out string pw) { IntPtr p; pw = null; if (!CredRead(target, 1, 0, out p)) return Marshal.GetLastWin32Error(); try { var c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL)); pw = (c.CredentialBlobSize == 0) ? "" : Marshal.PtrToStringUni(c.CredentialBlob, (int)(c.CredentialBlobSize / 2)); return 0; } finally { CredFree(p); } }
+}' -ErrorAction Stop
+$pw = $null
+$rc = [Vsh.CredMan]::Read($env:VSH_CRED_TARGET, [ref]$pw)
+if ($rc -ne 0) { exit 44 }
+[Console]::Out.Write($pw)"#
+    let out = run_os_cmd_env(m, op, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], [("VSH_CRED_TARGET", service.clone())])?
+    if out.code.to_i64() != 0i64 {
+        return .None
+    }
+    .Some(std.bytes.of_str(out.text()))
+}
+
+priv fn win_cred_write(m: str, op: str, service: str, account: str, secret: Vec<u8>) -> () needs { std.sys.Process } fails { VshError } {
+    let pw_text = std.text.from_utf8_lossy(secret.clone())
+    let script = r#"Add-Type -Namespace Vsh -Name CredW -MemberDefinition '
+using System; using System.Runtime.InteropServices;
+public static class CredManW {
+ [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredWrite(ref CREDENTIAL c, uint f);
+ [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL { public uint Flags; public uint Type; public string TargetName; public string Comment; public uint CredentialBlobSize; public byte[] CredentialBlob; public uint Persist; public uint AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
+ public static int Write(string target, string user, byte[] blob) { var c = new CREDENTIAL(); c.Type = 1; c.TargetName = target; c.CredentialBlobSize = (uint)blob.Length; c.CredentialBlob = blob; c.Persist = 2; c.UserName = user; return CredWrite(ref c, 0) ? 0 : Marshal.GetLastWin32Error(); }
+}' -ErrorAction Stop
+$blob = [Text.Encoding]::Unicode.GetBytes($env:VSH_CRED_SECRET)
+$rc = [Vsh.CredManW]::Write($env:VSH_CRED_TARGET, $env:VSH_CRED_USER, $blob)
+if ($rc -ne 0) { Write-Error "CredWrite failed ($rc)"; exit 1 }"#
+    let out = run_os_cmd_env(m, op, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], [("VSH_CRED_TARGET", service.clone()), ("VSH_CRED_USER", account.clone()), ("VSH_CRED_SECRET", pw_text)])?
+    let _o = os_check_ok(m, op, out)?
+    ()
+}
+
+priv fn win_cred_get_value(m: str, op: str, service: str, account: str) -> Value needs { std.sys.Process } fails { VshError } {
+    match win_cred_read(m, op, service.clone())? {
+        .Some(bytes) => os_bytes_to_secret(bytes),
+        .None => Value.Null,
+    }
+}
+
+priv fn win_cred_delete_value(m: str, op: str, service: str) -> bool needs { std.sys.Process } fails { VshError } {
+    let out = run_os_cmd(m, op, ["cmdkey", "/delete:${service}"])?
+    out.code.to_i64() == 0i64
+}
+
+// --- Uniform std/keychain facade dispatch ---
+
+priv fn keychain_get_value(m: str, op: str, service: str, account: str) -> Value needs { std.sys.Process, VshLibsecret } fails { VshError } {
+    if os_is_linux() {
+        return libsecret_get_value(m, op, service, account)?
+    }
+    if os_is_macos() {
+        return mac_keychain_get_value(m, op, service, account)?
+    }
+    if os_is_windows() {
+        return win_cred_get_value(m, op, service, account)?
+    }
+    fail os_platform_error(m, op, "Linux, macOS, or Windows")
+}
+
+priv fn keychain_set_value(m: str, op: str, service: str, account: str, label: str, secret: Vec<u8>) -> () needs { std.sys.Process, VshLibsecret } fails { VshError } {
+    if os_is_linux() {
+        return libsecret_set_value(m, op, service, account, label, secret)?
+    }
+    if os_is_macos() {
+        return mac_keychain_set_value(m, op, service, account, label, secret)?
+    }
+    if os_is_windows() {
+        return win_cred_write(m, op, service, account, secret)?
+    }
+    fail os_platform_error(m, op, "Linux, macOS, or Windows")
+}
+
+priv fn keychain_delete_value(m: str, op: str, service: str, account: str) -> bool needs { std.sys.Process, VshLibsecret } fails { VshError } {
+    if os_is_linux() {
+        return libsecret_delete_value(m, op, service, account)?
+    }
+    if os_is_macos() {
+        return mac_keychain_delete_value(m, op, service, account)?
+    }
+    if os_is_windows() {
+        return win_cred_delete_value(m, op, service)?
+    }
+    fail os_platform_error(m, op, "Linux, macOS, or Windows")
+}
+
+priv fn keychain_exists_value(m: str, op: str, service: str, account: str) -> bool needs { std.sys.Process, VshLibsecret } fails { VshError } {
+    let v = keychain_get_value(m, op, service, account)?
+    !(v is .Null)
+}
+
+/// Evaluates a top-level OS-module builtin (`win/acl`, `win/scheduler`,
+/// `win/accounts`, `win/creds`, `linux/systemd`, `linux/mounts`,
+/// `linux/libsecret`, `darwin/launchd`, `darwin/plists`,
+/// `darwin/keychain`, `std/keychain`) with positional values `vals`
+/// and named options `opts`. Platform mismatches fail with a clean
+/// runtime error naming the required platform.
+pub fn eval_os_module_op(
+    op: str,
+    vals: Vec<Value>,
+    opts: Vec<(str, Value)>,
+) -> Value needs { std.sys.Fs, std.sys.Process, VshLibsecret } fails { VshError } {
+    let mod_name = os_module_for_command(op.clone()) ?? ""
+    let m = eval_os_module_prefix(op.clone())
+
+    // ---- linux/libsecret (FFI) ----
+    if mod_name == "linux/libsecret" {
+        if !os_is_linux() {
+            fail os_platform_error(m.clone(), op.clone(), "Linux")
+        }
+        if op == "libsecret-get" || op == "libsecret-exists" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            if op == "libsecret-exists" {
+                let (rc, _b) = libsecret_raw_get(svc.clone(), acct.clone())
+                if rc == 0i32 { return Value.Bool(true) }
+                if rc == 1i32 { return Value.Bool(false) }
+                if rc == -2i32 {
+                    fail .RuntimeError { code: 1i64, message: "${m}: ${op}: libsecret is unavailable (no Secret Service on this system)", trace: [] }
+                }
+                fail .RuntimeError { code: 1i64, message: "${m}: ${op} failed (libsecret error ${rc})", trace: [] }
+            }
+            return libsecret_get_value(m.clone(), op.clone(), svc, acct)?
+        }
+        if op == "libsecret-set" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            if vals.len() < 3u64 {
+                fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
+            }
+            let label = os_opt_text(opts.clone(), "label") ?? ""
+            libsecret_set_value(m.clone(), op.clone(), svc, acct, label, os_secret_bytes(vals[2u64].clone()))?
+            return Value.Void
+        }
+        if op == "libsecret-delete" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            return Value.Bool(libsecret_delete_value(m.clone(), op.clone(), svc, acct)?)
+        }
+    }
+
+    // ---- std/keychain uniform facade ----
+    if mod_name == "std/keychain" {
+        if op == "keychain-get" || op == "keychain-exists" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            if op == "keychain-exists" {
+                return Value.Bool(keychain_exists_value(m.clone(), op.clone(), svc, acct)?)
+            }
+            return keychain_get_value(m.clone(), op.clone(), svc, acct)?
+        }
+        if op == "keychain-set" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            if vals.len() < 3u64 {
+                fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
+            }
+            let label = os_opt_text(opts.clone(), "label") ?? ""
+            keychain_set_value(m.clone(), op.clone(), svc, acct, label, os_secret_bytes(vals[2u64].clone()))?
+            return Value.Void
+        }
+        if op == "keychain-delete" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            return Value.Bool(keychain_delete_value(m.clone(), op.clone(), svc, acct)?)
+        }
+    }
+
+    // ---- darwin/keychain ----
+    if mod_name == "darwin/keychain" {
+        if !os_is_macos() {
+            fail os_platform_error(m.clone(), op.clone(), "macOS")
+        }
+        if op == "mac-keychain-get" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            return mac_keychain_get_value(m.clone(), op.clone(), svc, acct)?
+        }
+        if op == "mac-keychain-set" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            if vals.len() < 3u64 {
+                fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
+            }
+            let label = os_opt_text(opts.clone(), "label") ?? ""
+            mac_keychain_set_value(m.clone(), op.clone(), svc, acct, label, os_secret_bytes(vals[2u64].clone()))?
+            return Value.Void
+        }
+        if op == "mac-keychain-delete" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            return Value.Bool(mac_keychain_delete_value(m.clone(), op.clone(), svc, acct)?)
+        }
+    }
+
+    // ---- win/creds ----
+    if mod_name == "win/creds" {
+        if !os_is_windows() {
+            fail os_platform_error(m.clone(), op.clone(), "Windows")
+        }
+        if op == "cred-get" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_arg_text(vals.clone(), 1u64)
+            return win_cred_get_value(m.clone(), op.clone(), svc, acct)?
+        }
+        if op == "cred-set" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            let acct = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "an account")?
+            if vals.len() < 3u64 {
+                fail .RuntimeError { code: 1i64, message: "${m}: ${op} requires a secret value", trace: [] }
+            }
+            win_cred_write(m.clone(), op.clone(), svc, acct, os_secret_bytes(vals[2u64].clone()))?
+            return Value.Void
+        }
+        if op == "cred-delete" {
+            let svc = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a service")?
+            return Value.Bool(win_cred_delete_value(m.clone(), op.clone(), svc)?)
+        }
+        if op == "cred-list" {
+            let out = run_os_cmd(m.clone(), op.clone(), ["cmdkey", "/list"])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_cmdkey_list(out.text())
+        }
+    }
+
+    // ---- win/acl ----
+    if mod_name == "win/acl" {
+        if !os_is_windows() {
+            fail os_platform_error(m.clone(), op.clone(), "Windows")
+        }
+        if op == "acl-get" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+            let out = run_os_cmd(m.clone(), op.clone(), ["icacls", path])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_icacls_output(out.text())
+        }
+        if op == "acl-grant" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+            let principal = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "a principal")?
+            let perm = os_opt_text(opts.clone(), "perm") ?? os_opt_text(opts.clone(), "permission") ?? os_arg_text(vals.clone(), 2u64)
+            if perm.is_empty() || !os_is_valid_icacls_perm(perm.clone()) {
+                fail .RuntimeError { code: 1i64, message: "${m}: acl-grant: unsafe or unsupported permissions '${perm}'", trace: [] }
+            }
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["icacls", path, "/grant", "${principal}:${perm}"])?)?
+            return Value.Void
+        }
+        if op == "acl-revoke" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+            let principal = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "a principal")?
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["icacls", path, "/remove", principal])?)?
+            return Value.Void
+        }
+    }
+
+    // ---- win/scheduler ----
+    if mod_name == "win/scheduler" {
+        if !os_is_windows() {
+            fail os_platform_error(m.clone(), op.clone(), "Windows")
+        }
+        if op == "schtask-list" {
+            let out = run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Query", "/FO", "CSV", "/NH"])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_schtasks_csv(out.text())
+        }
+        if op == "schtask-get" {
+            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
+            let out = run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Query", "/TN", tname, "/FO", "CSV", "/NH"])?
+            if out.code.to_i64() != 0i64 {
+                return Value.Null
+            }
+            let parsed = parse_schtasks_csv(out.text())
+            if parsed is .List(xs) {
+                if !xs.is_empty() {
+                    return xs[0u64].clone()
+                }
+            }
+            return Value.Null
+        }
+        if op == "schtask-create" {
+            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
+            let tcmd = os_require_arg(m.clone(), op.clone(), vals.clone(), 1u64, "a command")?
+            let schedule = os_opt_text(opts.clone(), "schedule") ?? "DAILY"
+            let start_time = os_opt_text(opts.clone(), "start-time") ?? os_opt_text(opts.clone(), "start_time") ?? ""
+            let argv: Vec<str> = ["schtasks", "/Create", "/TN", tname.clone(), "/TR", tcmd, "/SC", schedule, "/F"]
+            if !start_time.is_empty() {
+                argv.push("/ST")
+                argv.push(start_time)
+            }
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), argv)?)?
+            return Value.Void
+        }
+        if op == "schtask-delete" {
+            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Delete", "/TN", tname, "/F"])?)?
+            return Value.Void
+        }
+        if op == "schtask-run" {
+            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Run", "/TN", tname])?)?
+            return Value.Void
+        }
+        if op == "schtask-enable" || op == "schtask-disable" {
+            let tname = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a task name")?
+            let sw = if op == "schtask-enable" { "/ENABLE" } else { "/DISABLE" }
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["schtasks", "/Change", "/TN", tname, sw])?)?
+            return Value.Void
+        }
+    }
+
+    // ---- win/accounts ----
+    if mod_name == "win/accounts" {
+        if !os_is_windows() {
+            fail os_platform_error(m.clone(), op.clone(), "Windows")
+        }
+        if op == "win-users" {
+            let out = run_os_cmd(m.clone(), op.clone(), ["net", "user"])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_net_user_list(out.text())
+        }
+        if op == "win-groups" {
+            let out = run_os_cmd(m.clone(), op.clone(), ["net", "localgroup"])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_net_localgroup_list(out.text())
+        }
+        if op == "win-whoami" {
+            let out = run_os_cmd(m.clone(), op.clone(), ["whoami"])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            let f = os_split_ws(out.text().clone())
+            return Value.Str(if f.is_empty() { "" } else { f[0u64].clone() })
+        }
+    }
+
+    // ---- linux/systemd ----
+    if mod_name == "linux/systemd" {
+        if !os_is_linux() {
+            fail os_platform_error(m.clone(), op.clone(), "Linux")
+        }
+        let user = os_opt_bool(opts.clone(), "user") || os_opt_bool(opts.clone(), "u")
+        let base: Vec<str> = ["systemctl"]
+        if user {
+            base.push("--user")
+        }
+        if op == "systemd-status" {
+            let unit = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a unit name")?
+            base.push("show")
+            base.push(unit.clone())
+            base.push("--property=Id,ActiveState,SubState,LoadState,Description")
+            let out = run_os_cmd(m.clone(), op.clone(), base.clone())?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_systemctl_show(out.text())
+        }
+        if op == "systemd-is-active" {
+            let unit = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a unit name")?
+            base.push("is-active")
+            base.push(unit.clone())
+            let out = run_os_cmd(m.clone(), op.clone(), base.clone())?
+            return Value.Bool(out.text().trim() == "active")
+        }
+        if op == "systemd-list" {
+            let utype = os_opt_text(opts.clone(), "type") ?? "service"
+            base.push("list-units")
+            base.push("--type=${utype}")
+            base.push("--all")
+            base.push("--no-pager")
+            let out = run_os_cmd(m.clone(), op.clone(), base.clone())?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_systemctl_list(out.text())
+        }
+        if op == "systemd-logs" {
+            let unit = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a unit name")?
+            let lines = os_opt_long(opts.clone(), "lines", 50i64)
+            let argv: Vec<str> = ["journalctl"]
+            if user {
+                argv.push("--user")
+            }
+            argv.push("-u")
+            argv.push(unit.clone())
+            argv.push("-n")
+            argv.push("${lines}")
+            argv.push("--no-pager")
+            let out = run_os_cmd(m.clone(), op.clone(), argv)?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return Value.Str(out.text())
+        }
+        let verb = ""
+        if op == "systemd-start" { verb = "start" }
+        else if op == "systemd-stop" { verb = "stop" }
+        else if op == "systemd-restart" { verb = "restart" }
+        else if op == "systemd-enable" { verb = "enable" }
+        else if op == "systemd-disable" { verb = "disable" }
+        if !verb.is_empty() {
+            let unit = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a unit name")?
+            base.push(verb.clone())
+            base.push(unit.clone())
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), base.clone())?)?
+            return Value.Void
+        }
+    }
+
+    // ---- linux/mounts (reads /proc/mounts directly; no subprocess) ----
+    if mod_name == "linux/mounts" {
+        if !os_is_linux() {
+            fail os_platform_error(m.clone(), op.clone(), "Linux")
+        }
+        let text = std.sys.Fs.read_text("/proc/mounts") catch {
+            std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: cannot read /proc/mounts", trace: [] },
+            std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "${m}: ${op}: invalid UTF-8 in /proc/mounts", trace: [] },
+        }
+        let mounts = parse_proc_mounts(text)
+        if op == "mount-list" {
+            return mounts
+        }
+        if mounts is .List(recs) {
+            if op == "is-mounted" {
+                let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+                for r in recs.clone() {
+                    if r is .Record(rm) {
+                        if rm.lookup("mountpoint") is .Some(mp) && Value.to_text(mp) == path {
+                            return Value.Bool(true)
+                        }
+                    }
+                }
+                return Value.Bool(false)
+            }
+            if op == "mount-find" {
+                let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a path")?
+                let best: Option<Value> = .None
+                let best_len = 0u64
+                for r in recs.clone() {
+                    if r is .Record(rm) {
+                        if rm.lookup("mountpoint") is .Some(mp) {
+                            let mps = Value.to_text(mp)
+                            if path == mps || path.starts_with("${mps}/") {
+                                if mps.len() > best_len {
+                                    best = .Some(r.clone())
+                                    best_len = mps.len()
+                                }
+                            }
+                        }
+                    }
+                }
+                return best ?? Value.Null
+            }
+        }
+        return mounts
+    }
+
+    // ---- darwin/launchd ----
+    if mod_name == "darwin/launchd" {
+        if !os_is_macos() {
+            fail os_platform_error(m.clone(), op.clone(), "macOS")
+        }
+        if op == "launchd-list" {
+            let out = run_os_cmd(m.clone(), op.clone(), ["launchctl", "list"])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_launchctl_list(out.text())
+        }
+        if op == "launchd-start" || op == "launchd-stop" {
+            let label = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a job label")?
+            let verb = if op == "launchd-start" { "start" } else { "stop" }
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["launchctl", verb, label])?)?
+            return Value.Void
+        }
+        if op == "launchd-load" || op == "launchd-unload" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
+            let verb = if op == "launchd-load" { "load" } else { "unload" }
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["launchctl", verb, path])?)?
+            return Value.Void
+        }
+    }
+
+    // ---- darwin/plists ----
+    if mod_name == "darwin/plists" {
+        if !os_is_macos() {
+            fail os_platform_error(m.clone(), op.clone(), "macOS")
+        }
+        if op == "plist-read" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
+            let out = run_os_cmd(m.clone(), op.clone(), ["plutil", "-convert", "json", "-o", "-", path])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return parse_json_value(out.text().trim())?
+        }
+        if op == "plist-to-json" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
+            let out = run_os_cmd(m.clone(), op.clone(), ["plutil", "-convert", "json", "-o", "-", path])?
+            let _o = os_check_ok(m.clone(), op.clone(), out.clone())?
+            return Value.Str(out.text().trim())
+        }
+        if op == "plist-write" {
+            let path = os_require_arg(m.clone(), op.clone(), vals.clone(), 0u64, "a plist path")?
+            if vals.len() < 2u64 {
+                fail .RuntimeError { code: 1i64, message: "${m}: plist-write requires a value", trace: [] }
+            }
+            let tmp = "${path}.vsh-tmp.json"
+            std.sys.write_text(tmp.clone(), stringify_json_value(vals[1u64].clone())) catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "${m}: plist-write: cannot write temporary JSON file '${tmp}'", trace: [] },
+            }
+            let _o = os_check_ok(m.clone(), op.clone(), run_os_cmd(m.clone(), op.clone(), ["plutil", "-convert", "xml1", "-o", path, tmp])?)?
+            return Value.Void
+        }
+    }
+
+    Value.Undefined
+}
+
+priv fn eval_os_module_prefix(op: str) -> str {
+    match os_module_for_command(op.clone()) {
+        .Some(m) => m,
+        .None => "os",
+    }
+}
+
+/// Returns `true` when `perm` is a safe `icacls /grant` permission
+/// string: non-empty and composed only of permission letters
+/// (`F`, `M`, `R`, `W`, `X`, `D`, `P`, `O`), inheritance flags (`I`,
+/// `O`, `C`, `N`), and `() , :` separators.
+pub fn os_is_valid_icacls_perm(perm: str) -> bool {
+    if perm.is_empty() {
+        return false
+    }
+    for i in 0..perm.len() {
+        let b = perm.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 40u8 || b == 41u8 || b == 44u8 || b == 58u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
