@@ -14,6 +14,14 @@
 #   editors/install.sh --uninstall vscode vim nano
 #   editors/install.sh --force vscode
 #
+# Remote (piped) usage — no checkout needed; when the sibling editors/
+# sources are absent the script shallow-clones this repo (branch/tag from
+# $VSH_REF, default "dev") into a temp dir that is removed on exit:
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- vscode vim
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --all
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | VSH_REF=dev bash -s -- --dry-run vscode
+# (VSH_REF must be on the bash side of the pipe — or exported first — to reach the installer.)
+#
 # Bash 3.2+ compatible (no associative arrays / mapfile / ${,,}).
 set -euo pipefail
 
@@ -22,6 +30,55 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ ! -d "$SCRIPT_DIR/vscode" ] && [ ! -d "$SCRIPT_DIR/vim" ] && [ -d "./editors/vscode" ]; then
   SCRIPT_DIR="$(pwd)/editors"
 fi
+
+# --- remote / piped self-bootstrap detection ---------------------------------
+# When fetched remotely (curl ... | bash -s -- ...), $0 is "bash"/"sh" and
+# ${BASH_SOURCE[0]:-} is empty, and there is no sibling editors/ tree to
+# install from. ensure_sources() (called below, after --list/--help have
+# returned and for non-uninstall runs only) shallow-clones this repository
+# into a mktemp -d directory and points SCRIPT_DIR at its editors/ tree;
+# the EXIT trap removes the clone again. A standalone copy downloaded to
+# e.g. /tmp/install.sh is detected the same way via its missing sources.
+IS_PIPED=0
+case "$0" in
+  bash|sh|-bash|-sh) IS_PIPED=1 ;;
+esac
+set +u
+_bs_src="${BASH_SOURCE[0]:-}"
+set -u
+case "$_bs_src" in
+  ""|bash|sh|-bash|-sh) IS_PIPED=1 ;;
+esac
+unset _bs_src
+
+TMP_CLONE=""
+cleanup_remote_clone() {
+  if [ -n "$TMP_CLONE" ] && [ -d "$TMP_CLONE" ]; then
+    rm -rf "$TMP_CLONE" || true
+  fi
+}
+trap cleanup_remote_clone EXIT
+
+ensure_sources() {
+  # Fast local path: a real checkout (this script beside vim/, nano/, ...)
+  # run as a file needs no clone.
+  if [ "$IS_PIPED" -eq 0 ] && [ -f "$SCRIPT_DIR/vim/syntax/vaelshell.vim" ]; then
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    die "git is required to fetch VaelShell editor sources remotely, but was not found on PATH" 1
+  fi
+  local _ref="${VSH_REF:-dev}"
+  TMP_CLONE="$(mktemp -d)"
+  printf 'vaelshell editors installer: fetching sources (git clone --depth 1 --branch %s https://github.com/vaelworks/vaelshell.git)\n' "$_ref" >&2
+  if ! git clone --depth 1 --branch "$_ref" --recurse-submodules --shallow-submodules https://github.com/vaelworks/vaelshell.git "$TMP_CLONE/repo"; then
+    die "failed to fetch VaelShell sources (git clone of branch/tag '$_ref' failed) — check network access, that git is installed, and that VSH_REF names a valid branch or tag" 1
+  fi
+  SCRIPT_DIR="$TMP_CLONE/repo/editors"
+  if [ ! -f "$SCRIPT_DIR/vim/syntax/vaelshell.vim" ]; then
+    die "remote clone did not contain editors/vim/syntax/vaelshell.vim — cannot install from it" 1
+  fi
+}
 
 ALL_EDITORS="vscode cursor windsurf vscodium visual-studio neovim vim nano fresh ttt helix sublime bat emacs zed jetbrains"
 
@@ -66,6 +123,13 @@ Options:
   --force         Overwrite existing installed VaelShell files
 
 This installer never edits shell profiles (.bashrc, .zshrc, .profile, ...).
+
+Remote (piped) install — no checkout needed (requires git; VSH_REF pins the
+branch/tag to clone, default "dev"; --list/--help/--uninstall never clone):
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- vscode vim
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --all
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | VSH_REF=dev bash -s -- --dry-run vscode
+(VSH_REF must be on the bash side of the pipe — or exported first — to reach the installer.)
 EOF
 }
 
@@ -547,8 +611,10 @@ if [ -z "$HOME_DIR" ]; then
 fi
 
 # Validate every source up front so a missing submodule fails cleanly
-# before anything is installed. Uninstall needs no sources.
+# before anything is installed. Uninstall needs no sources (and never
+# clones); --list/--help have already returned above without cloning.
 if [ "$UNINSTALL" -eq 0 ]; then
+  ensure_sources
   for _editor in $TARGETS; do
     validate_editor "$_editor"
   done

@@ -13,17 +13,27 @@
 //   vjs editors/install.vjs --uninstall vscode vim nano
 //   vjs editors/install.vjs --force vscode
 //
-// VaelJS is deny-by-default, so this script needs fs/env/sys access:
-// editors/vael.jsonc grants it for runs discovered from this directory,
-// and `vjs --allow-all editors/install.vjs ...` works equivalently.
+// Remote (standalone) usage — no checkout needed; when no sibling
+// editors/ sources sit beside this script (e.g. downloaded to /tmp), it
+// shallow-clones this repo (branch/tag from $VSH_REF, default "dev") into
+// a temp dir that is removed on exit:
+//   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs
+//   vjs --allow-all /tmp/vsh-install.vjs vscode neovim
+//
+// VaelJS is deny-by-default, so this script needs fs/env/sys/run access:
+// editors/vael.jsonc grants it for runs discovered from this directory
+// (the run grant is used only for the remote `git clone` above), and
+// `vjs --allow-all editors/install.vjs ...` works equivalently.
 // Written against vjs 0.0.0-alpha.28 (node:fs / node:path / node:os /
-// node:process compat surface); verified with plain `vjs`.
+// node:process / node:child_process compat surface); verified with plain `vjs`.
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import process from "node:process";
+import { spawnSync } from "node:child_process";
 
-const EDITORS_DIR = path.dirname(import.meta.filename);
+// Mutable: ensureRemoteSources() repoints this at a temp clone's editors/.
+let EDITORS_DIR = path.dirname(import.meta.filename);
 
 const ALL_EDITORS = [
   "vscode",
@@ -59,6 +69,9 @@ let targets = [];
 let nanoDst = "";
 let emacsDst = "";
 let jetbrainsDst = "";
+
+// Temp clone created by ensureRemoteSources(); removed in the finally block.
+let tmpClone = "";
 
 function envVar(name) {
   const v = process.env[name];
@@ -135,6 +148,12 @@ function usage() {
     "  --force         Overwrite existing installed VaelShell files",
     "",
     "This installer never edits shell profiles (.bashrc, .zshrc, .profile, ...).",
+    "",
+    "Remote (standalone) install — no checkout needed (requires git and subprocess/run",
+    'permission, e.g. "vjs --allow-all"; $VSH_REF pins the branch/tag, default "dev";',
+    "--list/--help/--uninstall never clone):",
+    "  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs",
+    "  vjs --allow-all /tmp/vsh-install.vjs vscode neovim",
   ].join("\n");
 }
 
@@ -173,6 +192,62 @@ function die(message, code) {
 function fail(code) {
   process.exitCode = code;
   throw new Done();
+}
+
+function cleanupTmpClone() {
+  if (tmpClone !== "") {
+    try {
+      fs.rmSync(tmpClone, { recursive: true, force: true });
+    } catch {
+      // Best effort: the OS temp cleaner reclaims anything left behind.
+    }
+    tmpClone = "";
+  }
+}
+
+function localSourcesPresent() {
+  try {
+    return fs.statSync(path.join(EDITORS_DIR, "vim", "syntax", "vaelshell.vim")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Remote self-bootstrap: a standalone copy (e.g. downloaded to /tmp) has no
+// sibling editors/ tree, so shallow-clone this repo into a temp dir and
+// point EDITORS_DIR at its editors/. Returns immediately for a real
+// checkout. --list/--help/--uninstall never reach this (no clone needed).
+function ensureRemoteSources() {
+  if (localSourcesPresent()) return;
+  const ref = envVar("VSH_REF") ?? "dev";
+  tmpClone = fs.mkdtempSync(path.join(os.tmpdir(), "vaelshell-editors-"));
+  const dest = path.join(tmpClone, "repo");
+  console.error(
+    `vaelshell editors installer: fetching sources (git clone --depth 1 --branch ${ref} https://github.com/vaelworks/vaelshell.git)`,
+  );
+  let res;
+  try {
+    res = spawnSync(
+      "git",
+      ["clone", "--depth", "1", "--branch", ref, "--recurse-submodules", "--shallow-submodules", "https://github.com/vaelworks/vaelshell.git", dest],
+      { stdio: "inherit" },
+    );
+  } catch (e) {
+    die(
+      `failed to fetch VaelShell sources (could not run git clone: ${e && e.message ? e.message : e}) — when running standalone, grant subprocess (run) access with 'vjs --allow-all ...' and make sure git is installed`,
+      1,
+    );
+  }
+  if (!res || res.error || res.status !== 0) {
+    die(
+      `failed to fetch VaelShell sources (git clone of branch/tag '${ref}' failed) — check network access, that git is installed, and that VSH_REF names a valid branch or tag`,
+      1,
+    );
+  }
+  EDITORS_DIR = path.join(dest, "editors");
+  if (!localSourcesPresent()) {
+    die("remote clone did not contain editors/vim/syntax/vaelshell.vim — cannot install from it", 1);
+  }
 }
 
 function allTargets() {
@@ -598,8 +673,10 @@ try {
   const data = dataHome(home);
 
   // Validate every source up front so a missing submodule fails cleanly
-  // before anything is installed. Uninstall needs no sources.
+  // before anything is installed. Uninstall needs no sources (and never
+  // clones); --list/--help have already returned above without cloning.
   if (!uninstall) {
+    ensureRemoteSources();
     for (const editor of targets) validateEditor(editor);
   }
 
@@ -612,4 +689,6 @@ try {
   }
 } catch (e) {
   if (!(e instanceof Done)) throw e;
+} finally {
+  cleanupTmpClone();
 }

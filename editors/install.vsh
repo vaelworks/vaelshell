@@ -14,6 +14,13 @@
 #   ./vsh --clean editors/install.vsh --uninstall vscode vim nano
 #   ./vsh --clean editors/install.vsh --force vscode
 #
+# Remote (standalone) usage — no checkout needed; when no sibling editors/
+# sources sit beside $SCRIPT_DIR (e.g. downloaded to /tmp), the script
+# shallow-clones this repo (branch/tag from $env.VSH_REF, default "dev")
+# into a mktemp --dir directory removed by the top-level defer below:
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh
+#   vsh --clean /tmp/vsh-install.vsh vscode neovim
+#
 # Works from any cwd: sources are located via $SCRIPT_DIR.
 # Note: the vsh CLI consumes its own --dry-run (sandbox) and -h/--help
 # flags before the script runs, so use `-- --dry-run` / `-- --help`
@@ -35,6 +42,17 @@ var data_dir_v = ""
 var nano_dst = ""
 var emacs_dst = ""
 var jetbrains_dst = ""
+# Source tree to install from: normally $SCRIPT_DIR (this script's own
+# editors/ directory); the remote self-bootstrap below repoints it at a
+# temp clone's editors/ when no sibling sources are present.
+var editors_base = ""
+var tmp_clone_v = ""
+
+editors_base = $SCRIPT_DIR
+# Cleanup for the remote clone (tmp_clone_v stays "" on the local fast
+# path). Registered at the top level so it runs at script exit — including
+# exit()/die() paths — after all installs are done.
+defer { if (!is-empty($tmp_clone_v)) { rm-all($tmp_clone_v) } }
 
 let all_editors = ["vscode", "cursor", "windsurf", "vscodium", "visual-studio", "neovim", "vim", "nano", "fresh", "ttt", "helix", "sublime", "bat", "emacs", "zed", "jetbrains"]
 
@@ -160,6 +178,11 @@ fn print-usage() {
   println "  --force         Overwrite existing installed VaelShell files"
   println ""
   println "This installer never edits shell profiles (.bashrc, .zshrc, .profile, ...)."
+  println ""
+  println "Remote (standalone) install — no checkout needed (requires git; \$env.VSH_REF pins"
+  println "the branch/tag to clone, default \"dev\"; --list/--help/--uninstall never clone):"
+  println "  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh"
+  println "  vsh --clean /tmp/vsh-install.vsh vscode neovim"
   println "Note: vsh consumes its own --dry-run/-h/--help before the script runs;"
   println "use '-- --dry-run' or '-- --help' after the script path for this output."
 }
@@ -184,6 +207,11 @@ fn print-list() {
   println "  jetbrains      JetBrains TextMate bundle (\$XDG_DATA_HOME/vaelshell/jetbrains-textmate-bundle)"
 }
 
+fn local-sources-present() bool {
+  let st = stat-file(jp(jp(jp($editors_base, "vim"), "syntax"), "vaelshell.vim"))
+  $st != null && $st.is_file
+}
+
 fn require-dir(p: string) {
   if (!dir-nonempty($p)) {
     die("required source directory '$p' is missing or empty — run 'git submodule update --init --recursive' (or clone with --recursive) and retry", 1)
@@ -200,7 +228,7 @@ fn require-file(p: string) {
 }
 
 fn validate-editor(editor: string) {
-  let base = $SCRIPT_DIR
+  let base = $editors_base
   if (is-one-of($editor, ["vscode", "cursor", "windsurf", "vscodium", "visual-studio", "jetbrains"])) {
     require-dir(join-path($base, "vscode"))
     require-file(jp(jp(join-path($base, "vscode"), "syntaxes"), "vaelshell.tmLanguage.json"))
@@ -303,7 +331,7 @@ fn uninstall-file(p: string) {
 }
 
 fn print-hint(editor: string) {
-  let base = $SCRIPT_DIR
+  let base = $editors_base
   if ($editor == "nano") {
     println "nano: add this line to ~/.nanorc yourself (the installer does not edit it):"
     println "  include \"$nano_dst\""
@@ -342,7 +370,7 @@ fn print-hint(editor: string) {
 }
 
 fn install-editor(editor: string) {
-  let base = $SCRIPT_DIR
+  let base = $editors_base
   let home = $home_dir_v
   let cfg = $config_dir_v
   let data = $data_dir_v
@@ -507,6 +535,24 @@ if (is-empty($home_dir_v)) {
 }
 config_dir_v = xdg-config-dir($home_dir_v)
 data_dir_v = xdg-data-dir($home_dir_v)
+
+# Remote self-bootstrap: a standalone copy (e.g. downloaded to /tmp) has no
+# sibling editors/ sources beside $SCRIPT_DIR, so shallow-clone this repo
+# into a mktemp --dir directory (removed by the top-level defer above) and
+# install from the clone. --list/--help returned earlier and --uninstall
+# needs no sources, so neither clones. The URL is quoted: an unquoted //
+# would start a vsh comment.
+if (!$flag_uninstall && !local-sources-present()) {
+  var ref = $env.VSH_REF
+  if (is-empty($ref)) { ref = "dev" }
+  tmp_clone_v = mktemp(--dir, --prefix "vaelshell-editors-")
+  eprintln "vaelshell editors installer: fetching sources (git clone --depth 1 --branch $ref https://github.com/vaelworks/vaelshell.git)"
+  git clone --depth 1 --branch "$ref" --recurse-submodules --shallow-submodules "https://github.com/vaelworks/vaelshell.git" "$(jp($tmp_clone_v, "repo"))"
+  editors_base = jp(jp($tmp_clone_v, "repo"), "editors")
+  if (!local-sources-present()) {
+    die("failed to fetch VaelShell sources (git clone of branch/tag '$ref' failed or produced no editors/ tree) — check that git is installed, network is reachable, and \$env.VSH_REF names a valid branch or tag. Note: a plain --dry-run is consumed by the vsh CLI sandbox before this script runs (the clone becomes a no-op); use '-- --dry-run' after the script path for this script's own dry-run output", 1)
+  }
+}
 
 # Validate every source up front so a missing submodule fails cleanly
 # before anything is installed. Uninstall needs no sources.

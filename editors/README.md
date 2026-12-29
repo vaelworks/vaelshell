@@ -30,6 +30,56 @@ vjs editors/install.vjs vscode vim nano fresh neovim
 ./vsh --clean editors/install.vsh vscode vim nano fresh neovim
 ```
 
+### Or install remotely — no checkout needed (piped one-liners)
+
+All four installers also work when fetched/piped remotely: when run from
+stdin (`curl … | bash -s -- …`, `irm … | iex`) or as a standalone download
+with no sibling `editors/` sources beside the script, they shallow-clone
+this repository — `git clone --depth 1 --branch <ref>
+--recurse-submodules --shallow-submodules` — into a temp directory, install
+from the clone's `editors/` tree, and remove the temp directory on exit
+(Bash `trap … EXIT`, PowerShell `finally`, VaelJS `finally`, VaelShell
+`defer`). Requires `git` on `PATH` and network access. `--list`, `--help`,
+and `--uninstall` never clone (they need no sources, so they work offline
+even when piped). The cloned branch/tag is pinned with `VSH_REF`
+(default `dev`; set it to a release tag to pin an exact version):
+
+```sh
+# Bash (Linux / macOS) — targets are passed after `bash -s --`
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- vscode neovim vim
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --all
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --dry-run vscode
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --uninstall vscode
+# Pin a branch/tag (VSH_REF must be on the bash side of the pipe, or exported first):
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | VSH_REF=dev bash -s -- vscode
+```
+
+```powershell
+# PowerShell (Windows / cross-platform) — `irm | iex` cannot take positional
+# arguments, so pass targets via $env:VSH_EDITORS (comma/space separated;
+# flags such as --dry-run/--force work there too):
+$env:VSH_EDITORS = 'vscode,visual-studio'
+irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 | iex
+# Pin a branch/tag in the same session:
+$env:VSH_REF = 'dev'
+# Or download & run, which accepts flags directly:
+irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 -OutFile install-editors.ps1
+.\install-editors.ps1 vscode visual-studio --dry-run
+```
+
+```sh
+# VaelJS (vjs) — --allow-all grants the fs/env/sys/run access a standalone
+# copy needs (the run grant drives the `git clone`; see vael.jsonc):
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs
+vjs --allow-all /tmp/vsh-install.vjs vscode neovim
+VSH_REF=dev vjs --allow-all /tmp/vsh-install.vjs vscode   # pin a branch/tag
+
+# VaelShell (vsh):
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh
+vsh --clean /tmp/vsh-install.vsh vscode neovim
+VSH_REF=dev vsh --clean /tmp/vsh-install.vsh vscode       # pin a branch/tag
+```
+
 Shared flags (all four scripts):
 
 | Flag | Meaning |
@@ -51,13 +101,16 @@ Nano it never edits `~/.nanorc` (it only prints the one-line
 
 Runtime notes:
 
-- **VaelJS:** `vjs` is deny-by-default (no fs/env/sys access without a
+- **VaelJS:** `vjs` is deny-by-default (no fs/env/sys/run access without a
   grant), so [`vael.jsonc`](vael.jsonc) in this directory grants
-  exactly the `fs`/`env`/`sys` access `install.vjs` needs for plain
+  exactly the `fs`/`env`/`sys`/`run` access `install.vjs` needs for plain
   `vjs editors/install.vjs …` runs (manifest discovery walks up from
-  the entry file). `vjs --allow-all editors/install.vjs …` is
-  equivalent. The script targets the `node:fs`/`node:path`/
-  `node:os`/`node:process` surface of vjs 0.0.0-alpha.28.
+  the entry file; the `run` grant is only for the remote-bootstrap
+  `git clone`). `vjs --allow-all editors/install.vjs …` is
+  equivalent, and is required for a standalone download in `/tmp`
+  (no manifest beside it). The script targets the
+  `node:fs`/`node:path`/`node:os`/`node:process`/`node:child_process`
+  surface of vjs 0.0.0-alpha.28.
 - **VaelShell:** the `vsh` CLI consumes its own flags before the
   script sees its arguments — notably `--dry-run` (its filesystem
   sandbox flag, which also prevents writes) and `-h`/`--help` (the

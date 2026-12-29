@@ -99,6 +99,30 @@ let raw = unprotect($blob, --key "k")                                         //
 
   Install any of the above from the checkout with the four equivalent cross-platform installers — `editors/install.sh` (Bash 3.2+), `editors/install.ps1` (PowerShell 5.1+/pwsh 7+), `editors/install.vjs` (VaelJS; see `editors/vael.jsonc` for its scoped fs/env/sys permissions, or pass `vjs --allow-all`), and `editors/install.vsh` (VaelShell, works from any cwd via `$SCRIPT_DIR`) — all sharing `--list`, `--help`/`-h`, `<editor>...`/`--all`, `--dry-run`/`-n`, `--uninstall`, and `--force`, never touching shell profiles, using XDG/OS-native paths per editor (e.g. `editors/install.sh vscode vim nano fresh neovim`, `vjs editors/install.vjs --all`, `./vsh --clean editors/install.vsh --uninstall vim`). See [`editors/README.md`](editors/README.md) for the full editor/install-target table and per-runtime notes, and each `editors/<editor>/README.md` for manual setup.
 
+  Remote one-liners (no checkout needed): when an installer is piped/fetched or run standalone with no sibling `editors/` sources beside it, it shallow-clones this repo (`git clone --depth 1 --branch <ref> --recurse-submodules --shallow-submodules`, ref from `VSH_REF`, default `dev` — set it to a tag to pin a version) into a temp directory, installs from the clone, and removes the temp directory on exit; `--list`/`--help`/`--uninstall` never clone. Requires `git` on `PATH`:
+
+  ```sh
+  # Bash (Linux / macOS)
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- vscode neovim vim
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --all
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --dry-run vscode
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --uninstall vscode
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | VSH_REF=dev bash -s -- vscode   # pin branch/tag (env on the bash side of the pipe)
+
+  # VaelJS (vjs) / VaelShell (vsh) — standalone downloads
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs && vjs --allow-all /tmp/vsh-install.vjs vscode neovim
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh && vsh --clean /tmp/vsh-install.vsh vscode neovim
+  ```
+
+  ```powershell
+  # PowerShell (Windows / cross-platform) — irm | iex takes no positional args:
+  $env:VSH_EDITORS = 'vscode,visual-studio'; irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 | iex
+  # Or download & run with flags directly:
+  irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 -OutFile install-editors.ps1; .\install-editors.ps1 vscode visual-studio --dry-run
+  ```
+
+  For `vjs`/`vsh`, pin with `VSH_REF=dev vjs --allow-all /tmp/vsh-install.vjs …` / `VSH_REF=dev vsh --clean /tmp/vsh-install.vsh …`; for PowerShell use `$env:VSH_REF = 'dev'` in the same session before `irm … | iex`.
+
 ## Build & test
 
 ```sh

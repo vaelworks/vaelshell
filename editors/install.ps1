@@ -31,6 +31,17 @@
 
 .EXAMPLE
   .\editors\install.ps1 -Force vscode
+
+.EXAMPLE
+  # Remote install ( irm | iex cannot take positional arguments, so pass
+  # targets through $env:VSH_EDITORS; $env:VSH_REF pins branch/tag, default 'dev' ):
+  $env:VSH_EDITORS = 'vscode,visual-studio'
+  irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 | iex
+
+.EXAMPLE
+  # Or download & run, which accepts flags directly:
+  irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 -OutFile install-editors.ps1
+  .\install-editors.ps1 vscode visual-studio --dry-run
 #>
 [CmdletBinding()]
 param(
@@ -68,6 +79,10 @@ $script:NanoDst = ''
 $script:EmacsDst = ''
 $script:JetbrainsDst = ''
 
+# Temp clone created by the remote self-bootstrap below (empty on the local
+# fast path); removed in its finally block.
+$script:TmpClone = ''
+
 function Get-Usage {
   @(
     'Usage: editors\install.ps1 [options] <editor>...',
@@ -101,7 +116,12 @@ function Get-Usage {
     '  --force         Overwrite existing installed VaelShell files',
     '',
     'PowerShell-style switches (-List, -DryRun, -Uninstall, -Force, -All, -Help) work too.',
-    'This installer never edits shell profiles (.bashrc, .zshrc, .profile, ...).'
+    'This installer never edits shell profiles (.bashrc, .zshrc, .profile, ...).',
+    '',
+    'Remote install (no checkout needed; requires git. $env:VSH_REF pins the branch/tag',
+    'to clone, default ''dev''; --list/--help/--uninstall never clone):',
+    '  $env:VSH_EDITORS=''vscode,visual-studio''; irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 | iex',
+    '  irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 -OutFile install-editors.ps1; .\install-editors.ps1 vscode visual-studio --dry-run'
   )
 }
 
@@ -224,6 +244,12 @@ function Get-AllTargets {
     $result += $t
   }
   return $result
+}
+
+function Test-LocalSources {
+  # Sentinel for "the sibling editors/ tree this script lives in is here".
+  $sentinel = Join-Path $script:EditorsDir 'vim/syntax/vaelshell.vim'
+  return (Test-Path -LiteralPath $sentinel -PathType Leaf)
 }
 
 function Assert-SourceDir {
@@ -485,7 +511,17 @@ function Uninstall-Editor {
 }
 
 # --- argument parsing -------------------------------------------------------
-foreach ($arg in $Remaining) {
+# `irm ... | iex` cannot take positional arguments, so targets (and even
+# flags) may also be supplied through $env:VSH_EDITORS, e.g.
+#   $env:VSH_EDITORS = 'vscode,visual-studio'; irm <url> | iex
+$parseArgs = @()
+if ($null -ne $Remaining) { $parseArgs += @($Remaining) }
+$envEditors = Get-EnvValue 'VSH_EDITORS'
+if (-not [string]::IsNullOrEmpty($envEditors)) {
+  $parseArgs += @($envEditors -split '[,\s]+' | Where-Object { -not [string]::IsNullOrEmpty($_) })
+}
+
+foreach ($arg in $parseArgs) {
   $lower = $arg.ToLowerInvariant()
   switch ($lower) {
     { $_ -in @('--list', '-list') } { $script:WantList = $true }
@@ -538,17 +574,55 @@ if ([string]::IsNullOrEmpty($homeDir)) {
 $configHome = Get-ConfigHome $homeDir
 $dataHome = Get-DataHome $homeDir
 
-# Validate every source up front so a missing submodule fails cleanly
-# before anything is installed. Uninstall needs no sources.
-if (-not $script:Uninstall) {
-  foreach ($editor in $script:Targets) { Test-Editor $editor }
-}
+# Remote self-bootstrap: when invoked as `irm <url> | iex` ($PSScriptRoot is
+# empty) or from a downloaded copy with no sibling editors/ tree, shallow-
+# clone this repo into a temp dir and install from the clone. --list/--help
+# returned above and --uninstall needs no sources, so neither clones.
+# The temp clone is removed in the finally block.
+try {
+  if (-not $script:Uninstall) {
+    $needRemote = $false
+    if ([string]::IsNullOrEmpty($PSScriptRoot)) { $needRemote = $true }
+    if (-not (Test-LocalSources)) { $needRemote = $true }
+    if ($needRemote) {
+      $ref = Get-EnvValue 'VSH_REF'
+      if ([string]::IsNullOrEmpty($ref)) { $ref = 'dev' }
+      if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
+        Stop-WithError 'git is required to fetch VaelShell editor sources remotely, but was not found on PATH' 1
+      }
+      $script:TmpClone = Join-Path ([System.IO.Path]::GetTempPath()) ('vaelshell-editors-' + [guid]::NewGuid().ToString('N'))
+      [Console]::Error.WriteLine("vaelshell editors installer: fetching sources (git clone --depth 1 --branch $ref https://github.com/vaelworks/vaelshell.git)")
+      $prevErrorActionPreference = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      git clone --depth 1 --branch $ref --recurse-submodules --shallow-submodules https://github.com/vaelworks/vaelshell.git $script:TmpClone
+      $cloneExit = $LASTEXITCODE
+      $ErrorActionPreference = $prevErrorActionPreference
+      if ($cloneExit -ne 0) {
+        Stop-WithError "failed to fetch VaelShell sources (git clone of branch/tag '$ref' failed) - check network access, that git is installed, and that VSH_REF names a valid branch or tag" 1
+      }
+      $script:EditorsDir = Join-Path $script:TmpClone 'editors'
+      if (-not (Test-LocalSources)) {
+        Stop-WithError 'remote clone did not contain editors/vim/syntax/vaelshell.vim - cannot install from it' 1
+      }
+    }
+  }
 
-foreach ($editor in $script:Targets) {
-  if ($script:Uninstall) {
-    Uninstall-Editor -Editor $editor -HomeDir $homeDir -ConfigHome $configHome -DataHome $dataHome
-  } else {
-    Install-Editor -Editor $editor -HomeDir $homeDir -ConfigHome $configHome -DataHome $dataHome
+  # Validate every source up front so a missing submodule fails cleanly
+  # before anything is installed. Uninstall needs no sources.
+  if (-not $script:Uninstall) {
+    foreach ($editor in $script:Targets) { Test-Editor $editor }
+  }
+
+  foreach ($editor in $script:Targets) {
+    if ($script:Uninstall) {
+      Uninstall-Editor -Editor $editor -HomeDir $homeDir -ConfigHome $configHome -DataHome $dataHome
+    } else {
+      Install-Editor -Editor $editor -HomeDir $homeDir -ConfigHome $configHome -DataHome $dataHome
+    }
+  }
+} finally {
+  if (-not [string]::IsNullOrEmpty($script:TmpClone) -and (Test-Path -LiteralPath $script:TmpClone)) {
+    Remove-Item -LiteralPath $script:TmpClone -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
 

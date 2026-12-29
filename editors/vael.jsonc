@@ -5,17 +5,22 @@
   // process.argv / environment or touch the filesystem, so the plain
   // invocation `vjs editors/install.vjs ...` would fail immediately.
   // Manifest discovery searches upward from the entry file, so this
-  // file (in editors/) grants exactly the fs/env/sys access the
-  // installer needs to scripts run from this directory. No network,
-  // subprocess, FFI, or native-addon access is granted. Running with
-  // `vjs --allow-all editors/install.vjs ...` is equivalent; running
-  // with `--only-explicit` skips this manifest entirely.
+  // file (in editors/) grants exactly the fs/env/sys/run access the
+  // installer needs to scripts run from this directory. The `run`
+  // domain is used only for the remote self-bootstrap in install.vjs:
+  // when no sibling editors/ sources sit beside the script (e.g. a
+  // standalone download in /tmp), it shallow-clones this repository
+  // with `git clone` into a temp dir; no other subprocess is spawned.
+  // Running with `vjs --allow-all editors/install.vjs ...` is
+  // equivalent; running with `--only-explicit` skips this manifest
+  // entirely (a standalone copy then needs `--allow-all` to clone).
   "name": "@vaelworks/vaelshell-editors",
   "permissions": {
     "allow": [
       { "domain": "fs" },
       { "domain": "env" },
-      { "domain": "sys" }
+      { "domain": "sys" },
+      { "domain": "run" }
     ]
   }
 }
