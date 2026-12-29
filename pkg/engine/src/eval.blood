@@ -623,9 +623,7 @@ priv fn Evaluator.sync_globals_slot(mut ev: Evaluator) {
     let m = ev.globals_map.clone()
     m.insert("args", ev.script_args_val.clone())
     m.insert("host", build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.host_rprompt.clone(), ev.host_transient_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive))
-    let root_m = ev.scopes[0u64].clone()
-    root_m.insert("globals", Slot { kind: .Const, type_hint: .None, value: Value.Record(m), assigned: true })
-    ev.scopes[0u64] = root_m
+    ev.scopes[0u64].insert("globals", Slot { kind: .Const, type_hint: .None, value: Value.Record(m), assigned: true })
 }
 
 fn Evaluator.push_scope(mut ev: Evaluator) {
@@ -638,11 +636,9 @@ fn Evaluator.pop_scope(mut ev: Evaluator) {
     }
 }
 
-fn Evaluator.define_slot(mut ev: Evaluator, name: str, slot: Slot) {
+fn Evaluator.define_slot(mut ev: Evaluator, move name: str, move slot: Slot) {
     let top = ev.scopes.len() - 1u64
-    let m = ev.scopes[top].clone()
-    m.insert(name.clone(), slot.clone())
-    ev.scopes[top] = m
+    ev.scopes[top].insert(move name, move slot)
 }
 
 fn Evaluator.lookup_var(ev: Evaluator, name: str) -> Value {
@@ -680,7 +676,7 @@ priv fn Evaluator.validate_type(ev: Evaluator, val: Value, hint: Option<TypeHint
     }
 }
 
-priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, val: Value) fails { VshError } {
+priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, move val: Value) fails { VshError } {
     let idx = ev.scopes.len()
     while idx > 0u64 {
         idx -= 1u64
@@ -691,15 +687,148 @@ priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, val: Value) fails { V
             if slot.kind == .Let && slot.assigned {
                 fail .RuntimeError { code: 1i64, message: "cannot reassign immutable let '${name}'", trace: [] }
             }
-            ev.validate_type(val.clone(), slot.type_hint.clone(), name)?
-            let updated = Slot { kind: slot.kind, type_hint: slot.type_hint, value: val.clone(), assigned: true }
-            let m = ev.scopes[idx].clone()
-            m.insert(name.clone(), move updated)
-            ev.scopes[idx] = m
+            ev.validate_type(val, slot.type_hint, name)?
+            let updated = Slot { kind: slot.kind, type_hint: slot.type_hint, value: move val, assigned: true }
+            ev.scopes[idx].insert(name.clone(), move updated)
             return
         }
     }
     fail .RuntimeError { code: 1i64, message: "undeclared variable '${name}'", trace: [] }
+}
+
+/// Returns `true` when evaluating `expr` cannot mutate evaluator state
+/// (no calls, commands, blocks, pipelines, or interpolation sub-expressions),
+/// so re-evaluating it on a fallback path is unobservable. Conservative:
+/// anything not plainly read-only answers `false`.
+priv fn expr_is_side_effect_free(expr: Expr) -> bool {
+    match expr {
+        .StrLit(_) => true,
+        .InterpStr(raw) => {
+            let has_subexpr = false
+            let i = 0u64
+            while i + 1u64 < raw.len() {
+                let c = raw.byte(i)
+                let nx = raw.byte(i + 1u64)
+                if c == 36u8 && (nx == 40u8 || nx == 91u8 || nx == 123u8) { has_subexpr = true; break }
+                i += 1u64
+            }
+            !has_subexpr
+        },
+        .LongLit(_) => true,
+        .DoubleLit(_) => true,
+        .BoolLit(_) => true,
+        .DurationLit(_) => true,
+        .NullLit => true,
+        .UndefinedLit => true,
+        .Ident(_) => true,
+        .DollarIdent(_) => true,
+        .EnvField(_) => true,
+        .RootPath(_) => true,
+        .FieldAccess { target, .. } => expr_is_side_effect_free(target.get()),
+        .IndexAccess { target, index } => expr_is_side_effect_free(target.get()) && expr_is_side_effect_free(index.get()),
+        .SliceAccess { target, start, end } => {
+            if !expr_is_side_effect_free(target.get()) { return false }
+            match start {
+                .Some(s) => { if !expr_is_side_effect_free(s.get()) { return false } },
+                .None => (),
+            }
+            match end {
+                .Some(e) => { if !expr_is_side_effect_free(e.get()) { return false } },
+                .None => (),
+            }
+            true
+        },
+        .RangeExpr { start, end, .. } => expr_is_side_effect_free(start.get()) && expr_is_side_effect_free(end.get()),
+        .ListLit(items) => {
+            for it in items {
+                if !expr_is_side_effect_free(it) { return false }
+            }
+            true
+        },
+        .RecordLit(entries) => {
+            for ent in entries {
+                let pure = match ent {
+                    .Field { value, .. } => expr_is_side_effect_free(value),
+                    .Spread(e) => expr_is_side_effect_free(e),
+                }
+                if !pure { return false }
+            }
+            true
+        },
+        .Unary { operand, .. } => expr_is_side_effect_free(operand.get()),
+        .Binary { left, right, .. } => expr_is_side_effect_free(left.get()) && expr_is_side_effect_free(right.get()),
+        .Call { .. } => false,
+        .MethodCall { .. } => false,
+        .Command { .. } => false,
+        .Pipeline(_) => false,
+        .Chain { .. } => false,
+        .TryResult(_) => false,
+        .BlockExpr(_) => false,
+        .ClosureExpr { .. } => false,
+        .Ternary { cond, then_expr, else_expr } => expr_is_side_effect_free(cond.get()) && expr_is_side_effect_free(then_expr.get()) && expr_is_side_effect_free(else_expr.get()),
+        .MatchExpr { subject, arms } => {
+            if !expr_is_side_effect_free(subject.get()) { return false }
+            for arm in arms {
+                for p in arm.patterns {
+                    if !expr_is_side_effect_free(p) { return false }
+                }
+                if !expr_is_side_effect_free(arm.body) { return false }
+            }
+            true
+        },
+    }
+}
+
+/// Appends `rhs` (rendered as text, as `+=` on a string does) in place to the
+/// `Str` slot `name`: the slot is moved out of its scope map, its string is
+/// pushed onto (amortised growth instead of a fresh copy of the whole string
+/// per append), and the slot is put back. Returns `false` — leaving the
+/// generic assign path to handle (or reject) the operation — when `name`
+/// does not resolve to a string slot with no type hint or a plain `string`
+/// hint. Const / immutable-let string slots fail exactly as `assign_var`
+/// would.
+priv fn Evaluator.try_append_str_var(mut ev: Evaluator, name: str, rhs: Value) -> bool fails { VshError } {
+    let idx = ev.scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if ev.scopes[idx].get_view(name) is .Some(slot) {
+            let slot_is_str = match slot.value {
+                .Str(_) => true,
+                _ => false,
+            }
+            let hint_is_str = match slot.type_hint {
+                .None => true,
+                .Some(.Named(t)) => t == "string",
+                _ => false,
+            }
+            if !slot_is_str || !hint_is_str {
+                return false
+            }
+            if slot.kind == .Const {
+                fail .RuntimeError { code: 1i64, message: "cannot reassign const '${name}'", trace: [] }
+            }
+            if slot.kind == .Let && slot.assigned {
+                fail .RuntimeError { code: 1i64, message: "cannot reassign immutable let '${name}'", trace: [] }
+            }
+            let suffix = Value.to_text(rhs)
+            match ev.scopes[idx].shift_remove(name) {
+                .Some(owned) => {
+                    let new_value = match owned.value {
+                        .Str(s) => {
+                            let text = s
+                            text.push(suffix)
+                            Value.Str(text)
+                        },
+                        other => other,
+                    }
+                    ev.scopes[idx].insert(name.clone(), Slot { kind: owned.kind, type_hint: owned.type_hint, value: new_value, assigned: true })
+                    return true
+                },
+                .None => return false,
+            }
+        }
+    }
+    false
 }
 
 /// Zeroizes the variable `name` in place: for a `Secret` slot the bytes held
@@ -726,9 +855,7 @@ priv fn Evaluator.clear_var_in_place(mut ev: Evaluator, name: str) -> Value fail
                 },
                 other => clear_value(other),
             }
-            let m = ev.scopes[idx].clone()
-            m.insert(name.clone(), Slot { kind: slot.kind, type_hint: slot.type_hint, value: cleared.clone(), assigned: true })
-            ev.scopes[idx] = m
+            ev.scopes[idx].insert(name.clone(), Slot { kind: slot.kind, type_hint: slot.type_hint, value: cleared.clone(), assigned: true })
             return cleared
         }
     }
@@ -849,7 +976,7 @@ priv fn stmt_line(stmt: Stmt) -> u64 {
 }
 
 priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd } fails { VshError } {
-    ev.current_line = stmt_line(stmt.clone())
+    ev.current_line = stmt_line(stmt)
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
             if init is .Some(expr) {
@@ -890,20 +1017,53 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             .Normal(Value.Void)
         },
         .Assign { target, op, value, .. } => {
+            // Self-concat fast path ($t = $t + rhs): append rhs in place to
+            // the Str slot instead of copying the whole string through
+            // lookup + binary-op + assign every iteration. Only taken when
+            // rhs is side-effect free, so the generic path below (which
+            // re-evaluates rhs when the slot is not a plain Str) is
+            // unobservable.
+            let self_concat_done = false
+            if op == .Set {
+                match target {
+                    .Ident(name) => {
+                        match value {
+                            .Binary { op: bop, left, right } => {
+                                if bop == "+" {
+                                    let left_is_self = match left.get() {
+                                        .Ident(n2) => n2 == name,
+                                        .DollarIdent(n2) => n2 == name,
+                                        _ => false,
+                                    }
+                                    if left_is_self && expr_is_side_effect_free(right.get()) {
+                                        let rv = ev.eval_expr(right.get(), .None)?
+                                        self_concat_done = ev.try_append_str_var(name, rv)?
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if !self_concat_done {
             let val = ev.eval_expr(value, .None)?
             match target {
                 .Ident(name) => {
                     match op {
-                        .Set => ev.assign_var(name, val)?,
+                        .Set => ev.assign_var(name, move val)?,
                         .AddAssign => {
-                            let cur = ev.lookup_var(name)
-                            let next = apply_add_assign(cur, val)?
-                            ev.assign_var(name, next)?
+                            if !ev.try_append_str_var(name, val)? {
+                                let cur = ev.lookup_var(name)
+                                let next = apply_add_assign(move cur, move val)?
+                                ev.assign_var(name, move next)?
+                            }
                         },
                         .SubAssign => {
                             let cur = ev.lookup_var(name)
-                            let next = apply_sub_assign(cur, val)?
-                            ev.assign_var(name, next)?
+                            let next = apply_sub_assign(move cur, move val)?
+                            ev.assign_var(name, move next)?
                         },
                     }
                 },
@@ -962,9 +1122,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                             ev.host_transient_prompt = s.clone()
                         }
                         let updated_host = build_host_record(ev.host_name.clone(), ev.host_prompt.clone(), ev.host_rprompt.clone(), ev.host_transient_prompt.clone(), ev.config_dir.clone(), ev.state_dir.clone(), ev.history_file.clone(), ev.is_login, ev.is_interactive)
-                        let root_m = ev.scopes[0u64].clone()
-                        root_m.insert("host", Slot { kind: .Const, type_hint: .None, value: updated_host, assigned: true })
-                        ev.scopes[0u64] = root_m
+                        ev.scopes[0u64].insert("host", Slot { kind: .Const, type_hint: .None, value: updated_host, assigned: true })
                         ev.sync_globals_slot()
                     } else {
                         fail .RuntimeError { code: 1i64, message: "host.${key} is read-only", trace: [] }
@@ -978,16 +1136,17 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                         .Set => val,
                         .AddAssign => {
                             let cur = ev.globals_map.lookup(key) ?? Value.Undefined
-                            apply_add_assign(cur, val)?
+                            apply_add_assign(move cur, move val)?
                         },
                         .SubAssign => {
                             let cur = ev.globals_map.lookup(key) ?? Value.Undefined
-                            apply_sub_assign(cur, val)?
+                            apply_sub_assign(move cur, move val)?
                         },
                     }
                     ev.globals_map.insert(key.clone(), next_v)
                     ev.sync_globals_slot()
                 },
+            }
             }
             .Normal(Value.Void)
         },
@@ -1080,38 +1239,79 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             .Normal(last_v)
         },
         .ForStmt { index_var, item_var, iter, body, .. } => {
-            let it_val = ev.eval_expr(iter, .None)?
-            let items: Vec<Value> = match it_val {
-                .List(xs) => xs,
-                .Slice { source_var, offset, len } => ev.materialize_slice(source_var, offset, len),
-                .Str(s) => {
-                    let lines = s.lines()
-                    let out: Vec<Value> = []
-                    for ln in lines { out.push(Value.Str(ln.clone())) }
-                    out
+            // Range fast path: iterate the bounds directly instead of
+            // materialising a Vec<Value> with one element per step (the
+            // bounds are evaluated exactly once, as in RangeExpr eval).
+            let range_bounds: Option<(i64, i64, bool)> = match iter {
+                .RangeExpr { start, end, inclusive } => {
+                    let sv = ev.eval_expr(start.get(), .None)?
+                    let ev_end = ev.eval_expr(end.get(), .None)?
+                    match (sv, ev_end) {
+                        (.Long(a), .Long(b)) => .Some((a, b, inclusive)),
+                        _ => fail .RuntimeError { code: 1i64, message: "range bounds must be long integers", trace: [] },
+                    }
                 },
-                _ => fail .RuntimeError { code: 1i64, message: "for-in expects a list, slice, range, or string", trace: [] },
+                _ => .None,
             }
-            let idx = 0i64
-            let last_v = Value.Void
-            for item in items {
-                ev.push_scope()
-                if index_var is .Some(iv) {
-                    ev.define_slot(iv.clone(), Slot { kind: .Let, type_hint: .None, value: Value.Long(idx), assigned: true })
+            if range_bounds is .Some((lo, hi, inclusive)) {
+                let idx = 0i64
+                let last_v = Value.Void
+                let cur = lo
+                while true {
+                    let in_bounds = if inclusive { cur <= hi } else { cur < hi }
+                    if !in_bounds { break }
+                    ev.push_scope()
+                    if index_var is .Some(iv) {
+                        ev.define_slot(iv.clone(), Slot { kind: .Let, type_hint: .None, value: Value.Long(idx), assigned: true })
+                    }
+                    ev.define_slot(item_var.clone(), Slot { kind: .Let, type_hint: .None, value: Value.Long(cur), assigned: true })
+                    let fl = ev.exec_block_stmts(body, false)?
+                    ev.pop_scope()
+                    idx += 1i64
+                    cur += 1i64
+                    match fl {
+                        .Normal(v) => { last_v = v },
+                        .Breaking => { break },
+                        .Continuing => { continue },
+                        .Returning(v) => return .Returning(v),
+                        .FallingThrough => (),
+                    }
                 }
-                ev.define_slot(item_var.clone(), Slot { kind: .Let, type_hint: .None, value: item.clone(), assigned: true })
-                let fl = ev.exec_block_stmts(body, false)?
-                ev.pop_scope()
-                idx += 1i64
-                match fl {
-                    .Normal(v) => { last_v = v },
-                    .Breaking => { break },
-                    .Continuing => { continue },
-                    .Returning(v) => return .Returning(v),
-                    .FallingThrough => (),
+                .Normal(last_v)
+            } else {
+                let it_val = ev.eval_expr(iter, .None)?
+                let items: Vec<Value> = match it_val {
+                    .List(xs) => xs,
+                    .Slice { source_var, offset, len } => ev.materialize_slice(source_var, offset, len),
+                    .Str(s) => {
+                        let lines = s.lines()
+                        let out: Vec<Value> = []
+                        for ln in lines { out.push(Value.Str(ln.clone())) }
+                        out
+                    },
+                    _ => fail .RuntimeError { code: 1i64, message: "for-in expects a list, slice, range, or string", trace: [] },
                 }
+                let idx = 0i64
+                let last_v = Value.Void
+                for item in items {
+                    ev.push_scope()
+                    if index_var is .Some(iv) {
+                        ev.define_slot(iv.clone(), Slot { kind: .Let, type_hint: .None, value: Value.Long(idx), assigned: true })
+                    }
+                    ev.define_slot(item_var.clone(), Slot { kind: .Let, type_hint: .None, value: item.clone(), assigned: true })
+                    let fl = ev.exec_block_stmts(body, false)?
+                    ev.pop_scope()
+                    idx += 1i64
+                    match fl {
+                        .Normal(v) => { last_v = v },
+                        .Breaking => { break },
+                        .Continuing => { continue },
+                        .Returning(v) => return .Returning(v),
+                        .FallingThrough => (),
+                    }
+                }
+                .Normal(last_v)
             }
-            .Normal(last_v)
         },
         .WhileStmt { cond, body, .. } => {
             let last_v = Value.Void
@@ -1121,7 +1321,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 if guard > 100000u64 {
                     fail .RuntimeError { code: 1i64, message: "loop iteration limit exceeded (100000)", trace: [] }
                 }
-                let cv = ev.eval_expr(cond.clone(), .None)?
+                let cv = ev.eval_expr(cond, .None)?
                 if !Value.is_truthy(cv) {
                     break
                 }
@@ -4086,23 +4286,33 @@ priv fn Evaluator.invoke_user_fn_inner(
         ev.define_slot(p.name.clone(), Slot { kind: .Var, type_hint: p.type_hint.clone(), value: val, assigned: true })
     }
 
-    // If this function belongs to an imported module, temporarily expose its module's private functions
-    let saved_funcs: Option<Map<str, FnDef>> = if !fdef.module_id.is_empty() {
+    // If this function belongs to an imported module, temporarily expose its module's private functions.
+    // Save only the entries the private functions overwrite (usually none), so
+    // a call never clones the whole funcs map.
+    let saved_funcs: Option<Map<str, Option<FnDef>>> = if !fdef.module_id.is_empty() {
         if ev.mod_priv_funcs.lookup(fdef.module_id) is .Some(mpf) {
-            let prev = ev.funcs.clone()
+            let saved: Map<str, Option<FnDef>> = Map.new()
             let mkeys = mpf.keys_view()
             for mk in mkeys {
                 if mpf.lookup(mk) is .Some(mfd) {
+                    saved.insert(mk.clone(), ev.funcs.lookup(mk))
                     ev.funcs.insert(mk.clone(), mfd)
                 }
             }
-            .Some(prev)
+            .Some(saved)
         } else { .None }
     } else { .None }
 
     let fl = ev.exec_block_stmts(fdef.body, false)?
-    if saved_funcs is .Some(prev) {
-        ev.funcs = prev
+    if saved_funcs is .Some(saved) {
+        let skeys = saved.keys_view()
+        for mk in skeys {
+            match saved.lookup(mk) {
+                .Some(.Some(old)) => { ev.funcs.insert(mk.clone(), old) },
+                .Some(.None) => { let _ = ev.funcs.remove(mk.clone()) },
+                .None => (),
+            }
+        }
     }
     ev.pop_scope()
     let ret = match fl {
@@ -4974,26 +5184,26 @@ priv fn ascii_lower(s: str) -> str {
     buf.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
-priv fn apply_add_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
+priv fn apply_add_assign(move cur: Value, move rhs: Value) -> Value fails { VshError } {
     match (cur, rhs) {
         (.List(xs), .List(ys)) => {
-            let out = xs.clone()
+            let out = xs
             for y in ys { out.push(y.clone()) }
             Value.List(out)
         },
         (.List(xs), other) => {
-            let out = xs.clone()
-            out.push(other.clone())
+            let out = xs
+            out.push(move other)
             Value.List(out)
         },
         (.Str(s), other) => Value.Str("${s}${Value.to_text(other)}"),
         (.Secret { bytes, is_string }, .Secret { bytes: rhs_b, .. }) => {
-            let out = bytes.clone()
+            let out = bytes
             for b in rhs_b { out.push(b) }
             Value.Secret { bytes: out, is_string: is_string }
         },
         (.Secret { bytes, is_string }, other) => {
-            let out = bytes.clone()
+            let out = bytes
             let extra = std.bytes.of_str(Value.to_text(other))
             for b in extra { out.push(b) }
             Value.Secret { bytes: out, is_string: is_string }
@@ -5006,14 +5216,14 @@ priv fn apply_add_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
     }
 }
 
-priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
+priv fn apply_sub_assign(move cur: Value, move rhs: Value) -> Value fails { VshError } {
     match (cur, rhs) {
         (.List(xs), .List(ys)) => {
             let out: Vec<Value> = []
             for x in xs {
                 let remove = false
                 for y in ys {
-                    if Value.equals(x.clone(), y.clone()) { remove = true; break }
+                    if Value.equals(x, y) { remove = true; break }
                 }
                 if !remove { out.push(x.clone()) }
             }
@@ -5022,7 +5232,7 @@ priv fn apply_sub_assign(cur: Value, rhs: Value) -> Value fails { VshError } {
         (.List(xs), other) => {
             let out: Vec<Value> = []
             for x in xs {
-                if !Value.equals(x.clone(), other.clone()) {
+                if !Value.equals(x, other) {
                     out.push(x.clone())
                 }
             }
@@ -7035,10 +7245,9 @@ priv fn Evaluator.import_module_stmts(
     }
 
     let top_idx = ev.scopes.len() - 1u64
-    let mod_scope = ev.scopes[top_idx].clone()
     let extracted_slots: Vec<(str, Slot)> = []
     for vn in final_vars {
-        if mod_scope.lookup(vn) is .Some(sl) {
+        if ev.scopes[top_idx].lookup(vn) is .Some(sl) {
             extracted_slots.push((vn.clone(), sl))
         }
     }
@@ -7048,7 +7257,7 @@ priv fn Evaluator.import_module_stmts(
     for pair in extracted_slots {
         if selected.is_empty() || selected.contains(pair.0) {
             imported_vars.push(pair.0.clone())
-            ev.define_slot(pair.0, pair.1)
+            ev.define_slot(pair.0.clone(), pair.1.clone())
         }
     }
 
@@ -7656,10 +7865,8 @@ fn Evaluator.set_script_location(mut ev: Evaluator, file_path: str) {
     let norm = std.path.normalize(file_path)
     ev.current_script_file = norm.clone()
     let dir = std.path.parent(norm) catch { NotFound { .. } => ev.cwd.clone() }
-    let root_m = ev.scopes[0u64].clone()
-    root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(norm), assigned: true })
-    root_m.insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(dir), assigned: true })
-    ev.scopes[0u64] = root_m
+    ev.scopes[0u64].insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(norm), assigned: true })
+    ev.scopes[0u64].insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(dir), assigned: true })
 }
 
 fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_dir: Value) {
@@ -7667,10 +7874,8 @@ fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_d
         .Str(s) => s.clone(),
         _ => "",
     }
-    let root_m = ev.scopes[0u64].clone()
-    root_m.insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_file.clone(), assigned: true })
-    root_m.insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_dir.clone(), assigned: true })
-    ev.scopes[0u64] = root_m
+    ev.scopes[0u64].insert("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_file.clone(), assigned: true })
+    ev.scopes[0u64].insert("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: prev_dir.clone(), assigned: true })
 }
 
 priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, prepend_flag: bool) -> Value fails { VshError } {
