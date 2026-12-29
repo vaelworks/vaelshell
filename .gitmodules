@@ -12,4 +12,7 @@
 	url = https://github.com/vaelworks/tree-sitter-vaelshell.git
 [submodule "editors/visual-studio"]
 	path = editors/visual-studio
-	url = https://github.com/vaelworks/vaelshell-vs.git
+	url = https://github.com/vaelworks/vaelshell-vs-plugin.git
+[submodule "editors/vscode"]
+	path = editors/vscode
+	url = https://github.com/vaelworks/vaelshell-vscode-plugin.git
