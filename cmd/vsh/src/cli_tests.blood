@@ -10,6 +10,43 @@ test "cli help returns 0" {
     }
 }
 
+test "cli vsh - runs stdin script non-interactively with args" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Stdio.Capture.feed_text("println \"stdin:$$($$args[0]):$$IS_INTERACTIVE\"\n")
+        let code = run_cli(["--clean", "-", "hello"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("stdin:hello:false")
+        assert !out.contains("vsh> ")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let help_code = run_cli(["--help"])
+        assert help_code == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert help.contains("vsh - [args...]")
+        assert help.contains("vsh -s [-- args...]")
+    }
+}
+
+test "cli vsh -s -- args runs stdin script non-interactively with args" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
+        std.sys.Stdio.Capture.feed_text("println \"stdin-s:$$($$args[0]):$$($$args[1]):$$IS_INTERACTIVE\"\n")
+        let code = run_cli(["--clean", "-s", "--", "arg1", "arg2"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("stdin-s:arg1:arg2:false")
+        assert !out.contains("vsh> ")
+
+        // Bare `vsh -s <args>` (no `--`) forwards args the same way.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("println \"bare:$$($$args[0])\"\n")
+        let code2 = run_cli(["--clean", "-s", "world"])
+        assert code2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out2.contains("bare:world")
+    }
+}
+
 test "cli vsh complete prints candidates, supports --json and --cursor" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory } {
         let code = run_cli(["complete", "list-", "--clean"])

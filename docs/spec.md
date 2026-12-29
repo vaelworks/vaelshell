@@ -680,6 +680,7 @@ Manage the store with `vsh trust [path]` (defaults to `./.vshrc`; a directory ar
 
 | Flag | Effect |
 | --- | --- |
+| `-`, `-s` | Read the script from stdin and run it non-interactively (`vsh - [args...]`, `vsh -s [-- args...]`): never prompts and never enters the REPL (`$IS_INTERACTIVE` is `false`); everything after `-`/`-s` (with a single leading `--` consumed, so `vsh -s -- --dry-run` passes `--dry-run` to the script) becomes `$args`. Malformed UTF-8 on stdin fails cleanly. In this mode `$SCRIPT_DIR` is the cwd (there is no script file) |
 | `-l`, `--login` | Login shell: source profile files (and logout on exit) |
 | `--rc <file>` (also `--rc=<file>`) | Source `<file>` as the rc instead of the vshrc lookup |
 | `--no-rc`, `--norc` | Do not source any rc file (also skips directory-scoped `.vshrc` files) |
@@ -718,6 +719,10 @@ vsh test --json --clean tests/                   # structured results (exit 0 if
 vsh --no-exec -c 'ls' --error-format=json        # {"kind":"runtime",...,"message":"sandbox: external command execution is disabled",...}
 vsh --readonly-fs --dry-run --timeout 5s run app.vsh
 VSH_CLEAN=1 vsh -c 'println "$APP_ENV"'          # no profile/rc/dir-rc loaded
+printf 'println "hi $($args[0])"\n' | vsh --clean - hello    # stdin script; $args = ["hello"]
+printf 'println "hi $($args[0])"\n' | vsh --clean -s -- world
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh -s -- --dry-run vscode
 ```
 
 ### `vsh complete` (shell completion integration)
@@ -765,7 +770,7 @@ vsh --login script.vsh # script that explicitly opts into profile loading
   - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `semver`, `secret`, `list`, `slice`, `record`, `result`, `error`, `fn`, `null`, `undefined`).
   - `eval` — interpreter, scope/closures, `try`/`catch`/`result`, path traversal `$.`, command & option-flag dispatch.
   - `builtins` — core builtins, `std/*` modules, optional `vaelshell.posix` fallbacks (Windows-default).
-  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh check [--json]`, `vsh inspect [--json]`, `vsh test --json`, `vsh complete`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`, `--error-format=json`, and the `--readonly-fs`/`--allow-dir`/`--no-exec`/`--dry-run`/`--timeout` sandbox flags backed by `RunOptions`).
+  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh -`/`vsh -s` stdin scripts, `vsh check [--json]`, `vsh inspect [--json]`, `vsh test --json`, `vsh complete`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`, `--error-format=json`, and the `--readonly-fs`/`--allow-dir`/`--no-exec`/`--dry-run`/`--timeout` sandbox flags backed by `RunOptions`).
 
 ---
 

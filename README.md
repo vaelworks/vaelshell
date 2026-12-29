@@ -112,6 +112,9 @@ let raw = unprotect($blob, --key "k")                                         //
   # VaelJS (vjs) / VaelShell (vsh) — standalone downloads
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs && vjs --allow-all /tmp/vsh-install.vjs vscode neovim
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh && vsh --clean /tmp/vsh-install.vsh vscode neovim
+  # VaelShell piped via stdin (`vsh -` / `vsh -s` run the script non-interactively, args become $args):
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh -s -- --dry-run vscode
   ```
 
   ```powershell

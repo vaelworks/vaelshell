@@ -20,6 +20,11 @@
 # into a mktemp --dir directory removed by the top-level defer below:
 #   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh
 #   vsh --clean /tmp/vsh-install.vsh vscode neovim
+# Piped via stdin (`vsh -` / `vsh -s`): $SCRIPT_DIR is the cwd rather than
+# the script's directory, so a local editors/ tree under the cwd is used
+# when present and otherwise the same shallow clone bootstraps sources:
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh -s -- --dry-run vscode
 #
 # Works from any cwd: sources are located via $SCRIPT_DIR.
 # Note: the vsh CLI consumes its own --dry-run (sandbox) and -h/--help
@@ -183,6 +188,8 @@ fn print-usage() {
   println "the branch/tag to clone, default \"dev\"; --list/--help/--uninstall never clone):"
   println "  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh"
   println "  vsh --clean /tmp/vsh-install.vsh vscode neovim"
+  println "  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim"
+  println "  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh -s -- --dry-run vscode"
   println "Note: vsh consumes its own --dry-run/-h/--help before the script runs;"
   println "use '-- --dry-run' or '-- --help' after the script path for this output."
 }
@@ -535,6 +542,19 @@ if (is-empty($home_dir_v)) {
 }
 config_dir_v = xdg-config-dir($home_dir_v)
 data_dir_v = xdg-data-dir($home_dir_v)
+
+# Piped via stdin (`vsh -` / `vsh -s`): there is no script file, so
+# $SCRIPT_DIR is the cwd. If the cwd is a checkout root, its editors/ tree
+# holds the sources (editors/vim/syntax/vaelshell.vim) — use it directly
+# instead of cloning. From anywhere else the check below still fails and
+# the clone bootstrap runs as before.
+if (!local-sources-present()) {
+  let nested_base = jp($SCRIPT_DIR, "editors")
+  let nested_st = stat-file(jp(jp(jp($nested_base, "vim"), "syntax"), "vaelshell.vim"))
+  if ($nested_st != null && $nested_st.is_file) {
+    editors_base = $nested_base
+  }
+}
 
 # Remote self-bootstrap: a standalone copy (e.g. downloaded to /tmp) has no
 # sibling editors/ sources beside $SCRIPT_DIR, so shallow-clone this repo

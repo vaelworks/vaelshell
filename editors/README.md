@@ -78,6 +78,9 @@ VSH_REF=dev vjs --allow-all /tmp/vsh-install.vjs vscode   # pin a branch/tag
 curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh
 vsh --clean /tmp/vsh-install.vsh vscode neovim
 VSH_REF=dev vsh --clean /tmp/vsh-install.vsh vscode       # pin a branch/tag
+# Or piped straight into `vsh -` / `vsh -s` (stdin script execution; args after `--` are the script's):
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh -s -- --dry-run vscode
 ```
 
 Shared flags (all four scripts):

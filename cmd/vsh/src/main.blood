@@ -79,7 +79,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh> [--json]\n  vsh inspect <file.vsh> [--json]                    Zero-execution static inspection (never runs the file)\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>] [--json] [--clean]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n  --error-format=json      Print machine-readable JSON diagnostics to stderr (also '--error-format json')\n  --readonly-fs            Sandbox: block filesystem writes, output redirections, and pkg mutations\n  --allow-dir <dir>        Sandbox: restrict file reads/writes/source to <dir> (repeatable)\n  --no-exec                Sandbox: block external OS command execution\n  --dry-run                Sandbox: log external commands and writes to stderr without performing them\n  --timeout <duration>     Default external command timeout (e.g. 500ms, 5s, 2m)\n  (env) VSH_CLEAN=1        Equivalent to --clean (skips startup profiles/rc/dir-rc)\n\nMachine-readable output (for agents/tooling):\n  vsh check <file> --json        {\"ok\":bool,\"file\":\"...\",\"errors\":[{\"kind\",\"line\",\"col\",\"message\"}]} (exit 0/2)\n  vsh inspect <file> [--json]    Declared functions/typedefs/imports (tokenize+parse only; never executes)\n  vsh test --json [paths...]     {\"passed\",\"failed\",\"skipped\",\"total\",\"files\":[...]} (exit 0 if failed==0 else 1)\n  --error-format=json            {\"kind\":\"lex|parse|check|runtime\",\"code\",\"line\",\"col\",\"message\",\"trace\"} on stderr\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh - [args...]                                             Read script from stdin and run it non-interactively (e.g. curl <url> | vsh -)\n  vsh -s [-- args...]                                         Same as 'vsh -' (bash-style -s): read script from stdin, args become $$args\n  vsh run <file.vsh> [args...]\n  vsh check <file.vsh> [--json]\n  vsh inspect <file.vsh> [--json]                    Zero-execution static inspection (never runs the file)\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>] [--json] [--clean]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n  --error-format=json      Print machine-readable JSON diagnostics to stderr (also '--error-format json')\n  --readonly-fs            Sandbox: block filesystem writes, output redirections, and pkg mutations\n  --allow-dir <dir>        Sandbox: restrict file reads/writes/source to <dir> (repeatable)\n  --no-exec                Sandbox: block external OS command execution\n  --dry-run                Sandbox: log external commands and writes to stderr without performing them\n  --timeout <duration>     Default external command timeout (e.g. 500ms, 5s, 2m)\n  (env) VSH_CLEAN=1        Equivalent to --clean (skips startup profiles/rc/dir-rc)\n\nMachine-readable output (for agents/tooling):\n  vsh check <file> --json        {\"ok\":bool,\"file\":\"...\",\"errors\":[{\"kind\",\"line\",\"col\",\"message\"}]} (exit 0/2)\n  vsh inspect <file> [--json]    Declared functions/typedefs/imports (tokenize+parse only; never executes)\n  vsh test --json [paths...]     {\"passed\",\"failed\",\"skipped\",\"total\",\"files\":[...]} (exit 0 if failed==0 else 1)\n  --error-format=json            {\"kind\":\"lex|parse|check|runtime\",\"code\",\"line\",\"col\",\"message\",\"trace\"} on stderr\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -223,6 +223,25 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             target = a.clone()
             i += 1u64
             continue
+        }
+        if (a == "-" || a == "-s") && mode.is_empty() {
+            // `vsh - [args...]` / `vsh -s [-- args...]`: read the script from
+            // stdin and run it non-interactively (never the REPL, never a
+            // prompt). Everything after `-`/`-s` is a script argument
+            // ($args), except that a single leading `--` separator is
+            // consumed, so `vsh -s -- --dry-run` passes `--dry-run` through.
+            mode = "stdin"
+            opts.is_interactive = false
+            opts.non_interactive = true
+            i += 1u64
+            if i < args.len() && args[i] == "--" {
+                i += 1u64
+            }
+            while i < args.len() {
+                opts.script_args.push(args[i].clone())
+                i += 1u64
+            }
+            break
         }
         if a == "--" {
             i += 1u64
@@ -374,8 +393,29 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         }
     }
 
+    let stdin_source = ""
+    if mode == "stdin" {
+        opts.is_interactive = false
+        opts.non_interactive = true
+        match read_stdin_source() {
+            .Some(s) => {
+                stdin_source = s
+            },
+            .None => {
+                if error_json {
+                    emit_vsh_error(true, "runtime", 1i64, 0u64, 0u64, "invalid UTF-8 on stdin", [])
+                } else {
+                    write_err("vsh: invalid UTF-8 on stdin\n")
+                }
+                return 1u8
+            },
+        }
+    }
+
     let source = if mode == "eval" {
         target
+    } else if mode == "stdin" {
+        stdin_source
     } else {
         opts.script_file = target.clone()
         std.sys.Fs.read_text(target) catch {
@@ -616,6 +656,24 @@ priv fn run_complete_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -
         }
     }
     0u8
+}
+
+/// Reads all of stdin until EOF (a `read_in` of 0 bytes) and decodes it as
+/// UTF-8. Returns `None` on malformed UTF-8 so the caller can fail cleanly.
+priv fn read_stdin_source() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            break
+        }
+    }
+    let decoded: Option<str> = try {
+        Option.Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    decoded
 }
 
 priv fn write_out(s: str) needs { std.sys.Stdio } {
