@@ -3,38 +3,38 @@ Lock {
     LockedDep {
       name: "neotales.args"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:d7316ef3d2d9bdd08675517a95f8be5a2a777664de796e27e6c6f30a6208cf3e"
+      version: "0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:1982bb9582088780cc86876aec3357ffbdc915f66f824ef890ca896581107c78"
       path: "lib/args"
     }
     LockedDep {
       name: "neotales.crypto"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:88981464244a184e0799a2eee9f2d2b0c570deeedc78637c0b85ef75f06cfea3"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:75e62cd5186e60bb556c966b7e9d30b6cd02ff6246b7816eca7b665592b7677b"
       path: "lib/crypto"
       caps: [.Random]
     }
     LockedDep {
       name: "neotales.darwin.keychain"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:5f8ffe75f06ee8c58bb4eb6b09df76c0cf179688e09920bf51d9b1b88ba5a0f0"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:a92fab47c8c8881c2405b293acb9149e328294963e61ca561b8583326c5672bb"
       path: "lib/darwin/keychain"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.darwin.launchd"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:01982d81b0f40f590b08de630cf455d787f68cfe3f4649297811eba795ec2192"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:8afe00fe6f925a29dbeb4bc181b95874c0d0796a459ec1217e345f6ad1fed156"
       path: "lib/darwin/launchd"
       deps: ["neotales.darwin.plist", "neotales.exec"]
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
@@ -42,29 +42,29 @@ Lock {
     LockedDep {
       name: "neotales.darwin.plist"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:3a47471fd4203a969c6290c754e67965ac00c02eceb2d2d622d888e3cea3606c"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:bbcac5b4f6a3e24830001f7350f3bdff87f3caff76ce859ad0a27a55f49fd185"
       path: "lib/darwin/plist"
     }
     LockedDep {
       name: "neotales.dotenv"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:a3dc6391508b52c7f8d3133bd3ce82fc70912436f0d5029f276c077897f4fce7"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:ae544eb3f141216b2d8a9d092493b5e807e2e610813d5ddd6bab56f00499e1bb"
       path: "lib/dotenv"
       caps: [.Env, .Fs, .Random]
     }
     LockedDep {
       name: "neotales.exec"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:0f4adb94cb10bb28a3e7f3dbc50a787de63cb609e04f6170aaed7027f12ecd50"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:fbff65e60f8eb31460d3579d0d1cd43e7b1fbcd55ae16c879a53431bb05216eb"
       path: "lib/exec"
       deps: ["neotales.args"]
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
@@ -72,40 +72,40 @@ Lock {
     LockedDep {
       name: "neotales.linux.libsecret"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:0ef5487b0bc12c690e669be5686e3c2045ebcc474b5c98591abe45127c54d123"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:9ea38f02d0adcfe190b893fa7bf55f42c4d2c839c2a1cff25921fbd6ed3dae85"
       path: "lib/linux/libsecret"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.linux.mounts"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:a0d08d593ed705dbad2242503a111c344fda6919ec00f43bf59ce56accd5005f"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:aa29b4e86ca1726c1eac4c4309acc8aa6ec43bb61993ffeac3144f92b45cb51e"
       path: "lib/linux/mounts"
       caps: [.Fs]
     }
     LockedDep {
       name: "neotales.os"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:60bc217fac3c7bf5339e1e345e1ba031cc04cc8a0e167e96993eab567102d797"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:144ac71cab95274d6030e6e82f3e720472e90a7f8c127a19a5c17a7796370c74"
       path: "lib/os/elevated"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.os.env"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:2ad26d25a72001048d70b8b995eb8b71320628434eab3c2784e96a6a69aebbff"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:21b917f211c53a6afb03911aa9a2e294f26bf112c8e8c7a072c736dad2028dff"
       path: "lib/os/env"
       caps: [.Env]
       allow_ffi: true
@@ -113,10 +113,10 @@ Lock {
     LockedDep {
       name: "neotales.os.keyring"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:30ba50e1858d81b7ec5306b5a89a8c42ee7b2e546d72292bf712ad38bacf27b7"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:ecd04f837876cefb70fa127d4f727a7df542eca3e2b468aa452692775099d3e5"
       path: "lib/os/keyring"
       deps: ["neotales.darwin.keychain", "neotales.linux.libsecret", "neotales.win.cred"]
       allow_ffi: true
@@ -124,50 +124,50 @@ Lock {
     LockedDep {
       name: "neotales.win.accounts"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:1c88f845a002aead405b634e0f0768aa7753f06e225af108281834fb5b02373e"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:3f48b322846eee8b9aa8e38ed6c8f2cfed454b19cf45d94485f54de1fd3756c5"
       path: "lib/win/accounts"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.win.acl"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:bf7699efed5be91efa37ec3fe47a10f77f6470b86a57bdc9f21737aab4c2d528"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:59092b84aae5d1cfa46bad6dd93c937b8d9dc65b8e1559b43445c17550043c9d"
       path: "lib/win/acl"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.win.cred"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:e35a237ea472c670af62fa1786fc7a8086bdd15e4acecb78a41f21683b250340"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:4aa1aaa1d44bcd70bb5192b4f21fe454fb7f62d9c6b2083e7b09963f5635cb0d"
       path: "lib/win/cred"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.win.reg"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:871d26ef3de780e3f197b834ccb8ea488b47dbaed81d951c511ad7b6982fcbe3"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:a8898068b2e8e50f8b3dd180c348a5f59323d89276ba0e9abab864dcbfa29ad5"
       path: "lib/win/reg"
       allow_ffi: true
     }
     LockedDep {
       name: "neotales.win.scheduler"
       url: "https://github.com/neotales/blood.git"
-      version: "0.0.3"
-      ref: "refs/tags/v0.0.3"
-      commit: "d8f1658c8823a3f66d2f946677df371b7e09aa82"
-      hash: "blake3:b0bc6cfe5e8c8b60c8162d7147bc0f8ad9df41e27e0002dffcb298345ca46453"
+      version: "0.0.5"
+      ref: "refs/tags/v0.0.5"
+      commit: "f6bd46b7e717f299fb57e5582e511b393961ac62"
+      hash: "blake3:a45326e868b594ab3fb4376a5fbbb1f2f295f8a904e6abcdda598c2beb906931"
       path: "lib/win/scheduler"
       deps: ["neotales.exec"]
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
@@ -176,18 +176,18 @@ Lock {
       name: "toml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:8a6e9b4319d2960b54e8b4e28c98e7ed8ea0cc2a61a0a713363bc9de0174becc"
       path: "pkg/toml"
     }
     LockedDep {
       name: "yaml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:bf2e365b7014d1bb30ebf3a728afa3737206ed4d2d28fd77a3675099433cc750"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:c4c74e25437cc377d12a277de23a9daf5d182fc27fca70f830c40792fa1a5752"
       path: "pkg/yaml"
     }
   ]

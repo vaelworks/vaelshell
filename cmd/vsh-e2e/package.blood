@@ -8,6 +8,6 @@ Package {
     entry: "vaelshell.e2e.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
     ]
 }
