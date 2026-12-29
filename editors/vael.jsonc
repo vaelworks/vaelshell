@@ -1,0 +1,21 @@
+{
+  // Permissions for editors/install.vjs only.
+  //
+  // VaelJS is deny-by-default: without a grant, a script cannot read
+  // process.argv / environment or touch the filesystem, so the plain
+  // invocation `vjs editors/install.vjs ...` would fail immediately.
+  // Manifest discovery searches upward from the entry file, so this
+  // file (in editors/) grants exactly the fs/env/sys access the
+  // installer needs to scripts run from this directory. No network,
+  // subprocess, FFI, or native-addon access is granted. Running with
+  // `vjs --allow-all editors/install.vjs ...` is equivalent; running
+  // with `--only-explicit` skips this manifest entirely.
+  "name": "@vaelworks/vaelshell-editors",
+  "permissions": {
+    "allow": [
+      { "domain": "fs" },
+      { "domain": "env" },
+      { "domain": "sys" }
+    ]
+  }
+}
