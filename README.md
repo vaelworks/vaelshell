@@ -109,8 +109,11 @@ let raw = unprotect($blob, --key "k")                                         //
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | bash -s -- --uninstall vscode
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.sh | VSH_REF=dev bash -s -- vscode   # pin branch/tag (env on the bash side of the pipe)
 
-  # VaelJS (vjs) / VaelShell (vsh) — standalone downloads
+  # VaelJS (vjs) — direct zero-curl one-liner (no download, no checkout):
+  vjs --allow-remote --allow-all https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs vscode neovim vim
+  # Fallback (download first, then run the local copy):
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs && vjs --allow-all /tmp/vsh-install.vjs vscode neovim
+  # VaelShell (vsh) — standalone download
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh -o /tmp/vsh-install.vsh && vsh --clean /tmp/vsh-install.vsh vscode neovim
   # VaelShell piped via stdin (`vsh -` / `vsh -s` run the script non-interactively, args become $args):
   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim
@@ -124,7 +127,7 @@ let raw = unprotect($blob, --key "k")                                         //
   irm https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.ps1 -OutFile install-editors.ps1; .\install-editors.ps1 vscode visual-studio --dry-run
   ```
 
-  For `vjs`/`vsh`, pin with `VSH_REF=dev vjs --allow-all /tmp/vsh-install.vjs …` / `VSH_REF=dev vsh --clean /tmp/vsh-install.vsh …`; for PowerShell use `$env:VSH_REF = 'dev'` in the same session before `irm … | iex`.
+  For `vjs`/`vsh`, pin with `VSH_REF=dev vjs --allow-remote --allow-all https://…/editors/install.vjs …` (or the `/tmp/vsh-install.vjs` fallback) / `VSH_REF=dev vsh --clean /tmp/vsh-install.vsh …`; for PowerShell use `$env:VSH_REF = 'dev'` in the same session before `irm … | iex`.
 
 ## Build & test
 

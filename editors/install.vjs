@@ -14,9 +14,12 @@
 //   vjs editors/install.vjs --force vscode
 //
 // Remote (standalone) usage — no checkout needed; when no sibling
-// editors/ sources sit beside this script (e.g. downloaded to /tmp), it
+// editors/ sources sit beside this script (e.g. downloaded to /tmp, or
+// run directly from an https:// URL via --allow-remote), it
 // shallow-clones this repo (branch/tag from $VSH_REF, default "dev") into
 // a temp dir that is removed on exit:
+//   vjs --allow-remote --allow-all https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs vscode neovim vim
+// Fallback (download first, then run the local copy):
 //   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs
 //   vjs --allow-all /tmp/vsh-install.vjs vscode neovim
 //
@@ -33,7 +36,45 @@ import process from "node:process";
 import { spawnSync } from "node:child_process";
 
 // Mutable: ensureRemoteSources() repoints this at a temp clone's editors/.
-let EDITORS_DIR = path.dirname(import.meta.filename);
+//
+// When run via `vjs --allow-remote https://...`, import.meta.filename is
+// undefined and import.meta.url / process.argv[1] are https:// URLs, so
+// path.dirname(...) on any of those must be avoided. Derive EDITORS_DIR
+// only from a local filesystem path: import.meta.filename or a file://
+// import.meta.url first, then process.argv[1] if it is a non-empty local
+// path (not http:// or https://). Otherwise leave it "" so
+// ensureRemoteSources() triggers cleanly and clones the sources.
+let EDITORS_DIR = (() => {
+  const filename = import.meta.filename;
+  if (
+    typeof filename === "string" &&
+    filename !== "" &&
+    !filename.startsWith("http://") &&
+    !filename.startsWith("https://")
+  ) {
+    return path.dirname(filename);
+  }
+  const url = import.meta.url;
+  if (typeof url === "string" && url.startsWith("file://")) {
+    try {
+      let p = decodeURIComponent(new URL(url).pathname);
+      if (process.platform === "win32" && /^\/[a-zA-Z]:/.test(p)) p = p.slice(1);
+      if (p !== "") return path.dirname(p);
+    } catch {
+      // Fall through to process.argv[1] below.
+    }
+  }
+  const argv1 = process.argv?.[1];
+  if (
+    typeof argv1 === "string" &&
+    argv1 !== "" &&
+    !argv1.startsWith("http://") &&
+    !argv1.startsWith("https://")
+  ) {
+    return path.dirname(argv1);
+  }
+  return "";
+})();
 
 const ALL_EDITORS = [
   "vscode",
@@ -152,8 +193,8 @@ function usage() {
     "Remote (standalone) install — no checkout needed (requires git and subprocess/run",
     'permission, e.g. "vjs --allow-all"; $VSH_REF pins the branch/tag, default "dev";',
     "--list/--help/--uninstall never clone):",
-    "  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs",
-    "  vjs --allow-all /tmp/vsh-install.vjs vscode neovim",
+    "  vjs --allow-remote --allow-all https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs vscode neovim vim",
+    "  # fallback: curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vjs -o /tmp/vsh-install.vjs && vjs --allow-all /tmp/vsh-install.vjs vscode neovim",
   ].join("\n");
 }
 
@@ -206,6 +247,7 @@ function cleanupTmpClone() {
 }
 
 function localSourcesPresent() {
+  if (EDITORS_DIR === "") return false;
   try {
     return fs.statSync(path.join(EDITORS_DIR, "vim", "syntax", "vaelshell.vim")).isFile();
   } catch {
