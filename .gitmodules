@@ -20,3 +20,7 @@
 	path = editors/sublime
 	url = https://github.com/vaelworks/sublime-vaelshell.git
 	branch = main
+[submodule "editors/openidea"]
+	path = editors/openidea
+	url = https://github.com/vaelworks/openidea-vaelshell.git
+	branch = main
