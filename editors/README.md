@@ -144,7 +144,7 @@ Runtime notes:
 | [`fresh/`](fresh/) (submodule) | Fresh (`sinelaw/fresh`) | `$XDG_CONFIG_HOME/fresh/packages/vaelshell-fresh` | Grammar, comment/indent rules, `vsh lsp` (`autoStart`) |
 | [`ttt/`](ttt/) | TTT | `$XDG_CONFIG_HOME/ttt/grammars/vaelshell.tmLanguage.json` | Synced TextMate grammar copy |
 | [`helix/`](helix/) + [`tree-sitter/`](tree-sitter/) (submodule) | Helix | `$XDG_CONFIG_HOME/helix/runtime/queries/vaelshell/highlights.scm` (+ merge `helix/languages.toml` yourself) | Tree-sitter grammar pinned to `vaelworks/tree-sitter-vaelshell` |
-| [`sublime/`](sublime/) | Sublime Text | `Packages/User/vaelshell.sublime-syntax` (Linux `~/.config/sublime-text/…`, macOS `~/Library/Application Support/…`, Windows `%APPDATA%\Sublime Text\…`) | Also drives `bat`/`delta` (next row) |
+| [`sublime/`](sublime/) (submodule) | Sublime Text ([`vaelworks/sublime-vaelshell`](https://github.com/vaelworks/sublime-vaelshell)) | `Packages/User/vaelshell.sublime-syntax` (Linux `~/.config/sublime-text/…`, macOS `~/Library/Application Support/…`, Windows `%APPDATA%\Sublime Text\…`) | Standalone repo consumed as the `editors/sublime` submodule (like the other six editor submodules); also drives `bat`/`delta` (next row) |
 | [`sublime/`](sublime/) (same file) | `bat` / `delta` | `$XDG_CONFIG_HOME/bat/syntaxes/vaelshell.sublime-syntax`, then `bat cache --build` | Verbatim Sublime-syntax grammar |
 | [`emacs/`](emacs/) | Emacs 29+ | `$XDG_CONFIG_HOME/emacs/lisp/vaelshell-ts-mode.el` (or `~/.emacs.d/lisp/`) | `treesit` mode + optional `eglot`/`vsh lsp` |
 | [`zed/`](zed/) (submodule) | Zed | `$XDG_CONFIG_HOME/zed/extensions/work/vaelshell` (or *Install Dev Extension* → `editors/zed`) | Dev-extension manifest + language config |

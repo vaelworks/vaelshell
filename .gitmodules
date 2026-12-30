@@ -16,3 +16,7 @@
 [submodule "editors/vscode"]
 	path = editors/vscode
 	url = https://github.com/vaelworks/vaelshell-vscode-plugin.git
+[submodule "editors/sublime"]
+	path = editors/sublime
+	url = https://github.com/vaelworks/sublime-vaelshell.git
+	branch = main
