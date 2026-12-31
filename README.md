@@ -6,6 +6,32 @@ VaelShell (`vsh`) combines command-first shell ergonomics (pipelines, redirectio
 
 See [docs/spec.md](docs/spec.md) for the full language specification.
 
+## Install
+
+Prebuilt binaries for Linux (glibc/musl), macOS, and Windows (amd64/arm64) are published with each GitHub Release and verified against `SHA256SUMS.txt` before installation:
+
+```sh
+# Bash (Linux / macOS / Git Bash)
+curl -fsSL https://vaelshell.com/install.sh | bash -s --
+# VaelShell (piped via stdin)
+curl -fsSL https://vaelshell.com/install.vsh | vsh -
+# VaelJS (vjs 0.0.0-alpha.28+)
+vjs --allow-remote --allow-all https://vaelshell.com/install.vjs
+```
+
+```powershell
+# PowerShell 5.1+ / pwsh 7+
+irm https://vaelshell.com/install.ps1 | iex
+```
+
+The binary is installed into `VSH_INSTALL_DIR`, else `XDG_BIN_HOME`, else `~/.local/bin` (Linux/macOS) or `%LOCALAPPDATA%\Programs\bin` (Windows); shell profiles are never modified (a `PATH` hint is printed instead). Pin a release or preview the download with `--check` / `--self-test` (all offline):
+
+```sh
+VSH_VERSION=v0.1.0 curl -fsSL https://vaelshell.com/install.sh | bash -s -- --check
+curl -fsSL https://vaelshell.com/install.sh | bash -s -- --self-test
+$env:VSH_VERSION = 'v0.1.0'; irm https://vaelshell.com/install.ps1 | iex   # PowerShell
+```
+
 ## Quick taste
 
 ```vsh
