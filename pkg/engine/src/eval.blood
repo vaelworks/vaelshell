@@ -168,6 +168,7 @@ pub struct Evaluator {
     priv loading_modules: Set<str>,
     priv aliases: Map<str, str>,
     priv completers: Map<str, Value>,
+    priv docopt_completers: Map<str, Value>,
     priv history_items: Vec<str>,
     priv history_entries: Vec<HistoryEntry>,
     priv cd_hooks: Vec<CdHook>,
@@ -349,6 +350,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         loading_modules: Set.new(),
         aliases: Map.new(),
         completers: Map.new(),
+        docopt_completers: Map.new(),
         history_items: [],
         history_entries: [],
         cd_hooks: [],
@@ -3261,6 +3263,79 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         let target = target_opt ?? ""
         return ev.eval_get_module_op(target)
     }
+    if name == "docopt-parse" {
+        let text_opt: Option<str> = if piped_in is .Some(pv) { .Some(Value.to_text(pv)) } else { .None }
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    if text_opt.is_none() {
+                        text_opt = .Some(Value.to_text(ev.eval_expr(e, .None)?))
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "text" || k == "docopt" || k == "doc" {
+                        text_opt = .Some(Value.to_text(v))
+                    } else if text_opt.is_none() {
+                        text_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        return parse_docopt(text_opt ?? "")
+    }
+    if name == "register-docopt-completer" {
+        let target_opt: Option<str> = .None
+        let text_opt: Option<str> = .None
+        let resolvers_opt: Option<Value> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    if target_opt.is_none() { target_opt = .Some(Value.to_text(v.clone())) }
+                    else if text_opt.is_none() { text_opt = .Some(Value.to_text(v.clone())) }
+                    else if resolvers_opt.is_none() { resolvers_opt = .Some(v) }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    if k == "target" || k == "name" || k == "command" {
+                        target_opt = .Some(Value.to_text(v))
+                    } else if k == "resolvers" || k == "resolver" {
+                        resolvers_opt = .Some(v)
+                    } else if k == "text" || k == "docopt" || k == "doc" {
+                        text_opt = .Some(Value.to_text(v))
+                    } else if text_opt.is_none() {
+                        text_opt = .Some(Value.to_text(v))
+                    }
+                },
+            }
+        }
+        let target = target_opt ?? ""
+        if target.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "register-docopt-completer requires a non-empty target command", trace: [] }
+        }
+        let resolvers_v = resolvers_opt ?? Value.Record(Map.new())
+        return Value.Bool(ev.register_docopt_entry(target.clone(), text_opt ?? "", resolvers_v))
+    }
+    if name == "list-completers" {
+        let names: Vec<str> = []
+        for k in ev.completers.keys_view() {
+            if !names.contains(k.clone()) {
+                names.push(k.clone())
+            }
+        }
+        for k in ev.docopt_completers.keys_view() {
+            if !names.contains(k.clone()) {
+                names.push(k.clone())
+            }
+        }
+        let sorted_names = sort_strings(names)
+        let vals2: Vec<Value> = []
+        for n in sorted_names {
+            vals2.push(Value.Str(n.clone()))
+        }
+        return Value.List(vals2)
+    }
     if name == "register-completer" {
         let target_opt: Option<str> = .None
         let handler_opt: Option<Value> = .None
@@ -3319,8 +3394,9 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             }
         }
         let target = target_opt ?? ""
-        let had = ev.completers.lookup(target.clone()).is_some()
+        let had = ev.completers.lookup(target.clone()).is_some() || ev.docopt_completers.lookup(target.clone()).is_some()
         let _ = ev.completers.remove(target.clone())
+        let _ = ev.docopt_completers.remove(target.clone())
         return Value.Bool(had)
     }
     if name == "complete-line" {
@@ -5581,6 +5657,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "get-module"
         || name == "register-completer"
         || name == "unregister-completer"
+        || name == "list-completers"
+        || name == "docopt-parse"
+        || name == "register-docopt-completer"
         || name == "complete-line"
         || name == "test"
         || name == "run-tests"
@@ -5945,6 +6024,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     let skip_flag = false
     let filter_opt: Option<str> = .None
     let cursor_opt: Option<u64> = .None
+    let docopt_resolvers_opt: Option<Value> = .None
     let protect_key_opt: Option<Value> = .None
     let protect_iter_opt: Option<i64> = .None
     let protect_chunk_opt: Option<i64> = .None
@@ -6208,6 +6288,17 @@ priv fn Evaluator.try_value_pipeline_builtin(
                         } else { Value.Str("") }
                     } else { Value.Str("") }
                     filter_opt = .Some(Value.to_text(fv))
+                }
+                if oname == "resolvers" && name == "register-docopt-completer" {
+                    let rv = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if ai + 1u64 < args.len() {
+                        if args[ai + 1u64].clone() is .Positional(ne) {
+                            ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Record(Map.new()) }
+                    } else { Value.Record(Map.new()) }
+                    docopt_resolvers_opt = .Some(rv)
                 }
                 if oname == "cursor" && name == "complete-line" {
                     let cv = if value is .Some(ve) {
@@ -6673,8 +6764,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
             fail .RuntimeError { code: 1i64, message: "unregister-completer requires a target command", trace: [] }
         }
         let target = Value.to_text(vals[0u64].clone())
-        let had = ev.completers.lookup(target.clone()).is_some()
+        let had = ev.completers.lookup(target.clone()).is_some() || ev.docopt_completers.lookup(target.clone()).is_some()
         let _ = ev.completers.remove(target.clone())
+        let _ = ev.docopt_completers.remove(target.clone())
         return .Some(Value.Bool(had))
     }
 
@@ -6698,6 +6790,57 @@ priv fn Evaluator.try_value_pipeline_builtin(
             },
         }
         return .Some(Value.List(ev.complete_input(line, cur)))
+    }
+
+    if name == "docopt-parse" {
+        let text = if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv)
+        } else { "" }
+        return .Some(parse_docopt(text))
+    }
+
+    if name == "register-docopt-completer" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "register-docopt-completer requires (target, docopt-text)", trace: [] }
+        }
+        let target = Value.to_text(vals[0u64].clone())
+        let doc_text = Value.to_text(vals[1u64].clone())
+        if target.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "register-docopt-completer requires a non-empty target command", trace: [] }
+        }
+        let resolvers_v = match docopt_resolvers_opt.clone() {
+            .Some(rv) => rv,
+            .None => {
+                if vals.len() >= 3u64 {
+                    vals[2u64].clone()
+                } else {
+                    Value.Record(Map.new())
+                }
+            },
+        }
+        return .Some(Value.Bool(ev.register_docopt_entry(target.clone(), doc_text, resolvers_v)))
+    }
+
+    if name == "list-completers" {
+        let names: Vec<str> = []
+        for k in ev.completers.keys_view() {
+            if !names.contains(k.clone()) {
+                names.push(k.clone())
+            }
+        }
+        for k in ev.docopt_completers.keys_view() {
+            if !names.contains(k.clone()) {
+                names.push(k.clone())
+            }
+        }
+        let sorted_names = sort_strings(names)
+        let vals2: Vec<Value> = []
+        for n in sorted_names {
+            vals2.push(Value.Str(n.clone()))
+        }
+        return .Some(Value.List(vals2))
     }
 
     if name == "append" || name == "prepend" {

@@ -1,0 +1,7 @@
+export module {
+  name: "completions-docker",
+  version: "0.1.0",
+  files: ["docker.vsh"],
+  functions: ["register-docker-completions"],
+  vars: []
+}

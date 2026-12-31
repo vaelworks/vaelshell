@@ -1,0 +1,7 @@
+export module {
+  name: "completions-k8s",
+  version: "0.1.0",
+  files: ["k8s.vsh"],
+  functions: ["register-k8s-completions"],
+  vars: []
+}

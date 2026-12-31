@@ -1,0 +1,1001 @@
+namespace vaelshell.engine
+
+/// Trims surrounding whitespace from `s` (alias kept for local readability).
+priv fn docopt_trim(s: str) -> str {
+    s.trim()
+}
+
+/// Returns true when `s` contains the substring `needle`.
+priv fn docopt_contains(s: str, needle: str) -> bool {
+    s.contains(needle)
+}
+
+/// Strips Docopt grouping punctuation (`[`, `(`, `]`, `)`, trailing `,`)
+/// from both ends of a usage token, leaving `<placeholder>` brackets intact.
+priv fn docopt_strip_token(tok: str) -> str {
+    let mut_s = tok.clone()
+    while mut_s.starts_with("[") || mut_s.starts_with("(") {
+        mut_s = mut_s[1u64..mut_s.len()].clone()
+    }
+    while mut_s.ends_with("]") || mut_s.ends_with(")") || mut_s.ends_with(",") {
+        mut_s = mut_s[0u64..(mut_s.len() - 1u64)].clone()
+    }
+    if mut_s.ends_with("...") && mut_s.len() > 3u64 {
+        mut_s = mut_s[0u64..(mut_s.len() - 3u64)].clone()
+        while mut_s.ends_with("]") || mut_s.ends_with(")") {
+            mut_s = mut_s[0u64..(mut_s.len() - 1u64)].clone()
+        }
+    }
+    mut_s
+}
+
+/// Normalizes a placeholder fragment to `<name>` form when it contains one,
+/// otherwise returns the trimmed fragment unchanged.
+priv fn docopt_normalize_placeholder(ph: str) -> str {
+    let t = docopt_strip_token(docopt_trim(ph.clone()))
+    let lt = completion_find_byte(t.clone(), 60u8)
+    match lt {
+        .Some(start) => {
+            let gt = completion_find_byte(t.clone(), 62u8)
+            match gt {
+                .Some(end) => {
+                    if end > start {
+                        return t[start..(end + 1u64)].clone()
+                    }
+                    t.clone()
+                },
+                .None => t.clone(),
+            }
+        },
+        .None => t.clone(),
+    }
+}
+
+/// Returns the inner name of a `<name>` placeholder (or the input unchanged).
+priv fn docopt_placeholder_name(ph: str) -> str {
+    let t = docopt_trim(ph.clone())
+    if t.starts_with("<") && t.ends_with(">") && t.len() > 2u64 {
+        return t[1u64..(t.len() - 1u64)].clone()
+    }
+    t
+}
+
+/// Returns true when a placeholder (or flag value name) names a filesystem
+/// path, so completion can fall back to path completion.
+priv fn docopt_is_file_placeholder(ph: str) -> bool {
+    let n = docopt_placeholder_name(ph.clone())
+    n == "file" || n == "path" || n == "dir" || n == "directory" || n == "source" || n == "dest" || n == "destination" || n == "target" || n.ends_with("file") || n.ends_with("path") || n.ends_with("dir") || n.ends_with("directory")
+}
+
+/// Builds a `Value.List` of strings from a `Vec<str>`.
+priv fn docopt_str_list(items: Vec<str>) -> Value {
+    let vals: Vec<Value> = []
+    for it in items {
+        vals.push(Value.Str(it.clone()))
+    }
+    Value.List(vals)
+}
+
+/// Returns field `key` of record `v`, or `Value.Undefined` when absent.
+priv fn docopt_rec_get(v: Value, key: str) -> Value {
+    match v {
+        .Record(m) => match m.lookup(key) {
+            .Some(fv) => fv,
+            .None => Value.Undefined,
+        },
+        _ => Value.Undefined,
+    }
+}
+
+/// Returns field `key` of record `v` as text ("" when absent).
+priv fn docopt_rec_str(v: Value, key: str) -> str {
+    match docopt_rec_get(v.clone(), key) {
+        .Undefined => "",
+        other => Value.to_text(other),
+    }
+}
+
+/// Returns field `key` of record `v` as a list of strings (empty when absent).
+priv fn docopt_rec_strs(v: Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match docopt_rec_get(v.clone(), key) {
+        .List(xs) => {
+            for x in xs {
+                out.push(Value.to_text(x.clone()))
+            }
+        },
+        .Str(s) => out.push(s.clone()),
+        _ => (),
+    }
+    out
+}
+
+/// Returns field `key` of record `v` as a list of records/values.
+priv fn docopt_rec_items(v: Value, key: str) -> Vec<Value> {
+    match docopt_rec_get(v.clone(), key) {
+        .List(xs) => xs,
+        other => {
+            match other {
+                .Undefined => [],
+                _ => [other],
+            }
+        },
+    }
+}
+
+/// Registers `child` under `parent` in a subcommands map whose values are
+/// `list[string]` fields, returning the updated map.
+priv fn docopt_add_subcommand_entry(mut map: Map<str, Value>, parent: str, child: str) {
+    if parent.is_empty() || child.is_empty() {
+        return
+    }
+    let existing: Vec<str> = []
+    match map.lookup(parent.clone()) {
+        .Some(.List(xs)) => {
+            for x in xs {
+                existing.push(Value.to_text(x.clone()))
+            }
+        },
+        _ => (),
+    }
+    if !existing.contains(child.clone()) {
+        existing.push(child.clone())
+    }
+    map.insert(parent.clone(), docopt_str_list(existing))
+}
+
+/// Splits a usage line into whitespace-separated tokens, collapsing each
+/// parenthesized choice group `(a | b)` (spaces included) into a single
+/// `choice:`-prefixed token whose payload is the `|`-joined alternatives.
+priv fn docopt_usage_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 40u8 {
+            let cur_s = cur.to_str() catch { std.Malformed { .. } => "" }
+            if !cur_s.is_empty() {
+                out.push(cur_s.clone())
+            }
+            cur.clear()
+            let group = std.bytes.Bytes.new()
+            let j = i + 1u64
+            while j < n && line.byte(j) != 41u8 {
+                if line.byte(j) != 32u8 && line.byte(j) != 9u8 {
+                    group.push_byte(line.byte(j))
+                }
+                j += 1u64
+            }
+            let g = group.to_str() catch { std.Malformed { .. } => "" }
+            let tok = "choice:${g}"
+            out.push(tok)
+            i = if j < n { j + 1u64 } else { n }
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            let cur_s = cur.to_str() catch { std.Malformed { .. } => "" }
+            if !cur_s.is_empty() {
+                out.push(cur_s.clone())
+            }
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    let cur_s = cur.to_str() catch { std.Malformed { .. } => "" }
+    if !cur_s.is_empty() {
+        out.push(cur_s.clone())
+    }
+    out
+}
+
+/// Parses one `Options:`-section line (already trimmed, starting with `-`)
+/// into an option record `{ short, long, name, placeholder, arg, value_name,
+/// value, description, desc, takes_value, scope, text }`.
+priv fn docopt_parse_option_line(raw: str, scope: str) -> Value {
+    // The description follows the option spec after two or more spaces.
+    let spec_text = raw.clone()
+    let desc = ""
+    let n = raw.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        if raw.byte(i) == 32u8 && raw.byte(i + 1u64) == 32u8 {
+            spec_text = raw[0u64..i].clone()
+            desc = docopt_trim(raw[(i + 2u64)..n].clone())
+            break
+        }
+        i += 1u64
+    }
+    let short = ""
+    let long = ""
+    let placeholder = ""
+    let parts = spec_text.split(",")
+    for part in parts {
+        let p = docopt_trim(part.clone())
+        if p.is_empty() {
+            continue
+        }
+        let fields = p.split(" ")
+        let first = ""
+        let rest = ""
+        let fi = 0u64
+        while fi < fields.len() {
+            let f = fields[fi].clone()
+            if fi == 0u64 {
+                first = docopt_trim(f.clone())
+            } else if f.trim() != "" && rest.is_empty() {
+                rest = docopt_trim(f.clone())
+            }
+            fi += 1u64
+        }
+        let flag = first.clone()
+        let ph = ""
+        match completion_find_byte(flag.clone(), 61u8) {
+            .Some(eq) => {
+                ph = flag[(eq + 1u64)..flag.len()].clone()
+                flag = flag[0u64..eq].clone()
+            },
+            .None => (),
+        }
+        if ph.is_empty() && !rest.is_empty() {
+            ph = rest.clone()
+        }
+        if flag.starts_with("--") {
+            long = flag.clone()
+        } else if flag.starts_with("-") && flag.len() > 1u64 {
+            short = flag.clone()
+        }
+        if !ph.is_empty() {
+            placeholder = docopt_normalize_placeholder(ph.clone())
+        }
+    }
+    let name = if !long.is_empty() {
+        long[2u64..long.len()].clone()
+    } else if !short.is_empty() {
+        short[1u64..short.len()].clone()
+    } else {
+        ""
+    }
+    let m: Map<str, Value> = Map.new()
+    m.insert("short", Value.Str(short.clone()))
+    m.insert("long", Value.Str(long.clone()))
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("placeholder", Value.Str(placeholder.clone()))
+    m.insert("arg", Value.Str(placeholder.clone()))
+    m.insert("value", Value.Str(placeholder.clone()))
+    m.insert("value_name", Value.Str(placeholder.clone()))
+    m.insert("description", Value.Str(desc.clone()))
+    m.insert("desc", Value.Str(desc.clone()))
+    m.insert("takes_value", Value.Bool(!placeholder.is_empty()))
+    m.insert("scope", Value.Str(scope.clone()))
+    m.insert("text", Value.Str(raw.clone()))
+    Value.Record(m)
+}
+
+/// Parses standard Docopt help text into
+/// `{ commands, usages, options, subcommands }`:
+/// - `commands`: unique first tokens of the usage patterns.
+/// - `usages`: one record per usage pattern (`text`, `command`, `name`,
+///   `subcommands`, `path`, `tokens`, `placeholders`, `positionals`, `flags`,
+///   `choices`, `literals`).
+/// - `options`: one record per `Options:` entry (short/long forms, value
+///   `<placeholder>`, and the description text).
+/// - `subcommands`: record mapping a command path (`"docker container"`) to
+///   the list of immediate subcommand names under it.
+pub fn parse_docopt(text: str) -> Value {
+    let lines = text.split("\n")
+    let usage_lines: Vec<str> = []
+    let option_scopes: Vec<str> = []
+    let option_lines: Vec<str> = []
+    // mode: 0 = none, 1 = usage, 2 = options
+    let mode = 0u64
+    let opt_scope = ""
+    for raw_line in lines {
+        let line = docopt_trim(raw_line.clone())
+        if line.is_empty() {
+            if mode == 1u64 {
+                mode = 0u64
+            }
+            continue
+        }
+        if line.starts_with("Usage:") {
+            mode = 1u64
+            let rest = docopt_trim(line[6u64..line.len()].clone())
+            if !rest.is_empty() {
+                usage_lines.push(rest.clone())
+            }
+            continue
+        }
+        if line.starts_with("Options:") || line.starts_with("options:") {
+            mode = 2u64
+            opt_scope = ""
+            continue
+        }
+        if docopt_contains(line.clone(), "Options for ") && line.ends_with(":") {
+            mode = 2u64
+            let idx = line.len() - 1u64
+            opt_scope = docopt_trim(line[12u64..idx].clone())
+            continue
+        }
+        if docopt_contains(line.clone(), "options:") && line.ends_with(":") && !line.starts_with("-") {
+            let words_before = line.split(" ")
+            if words_before.len() >= 2u64 && words_before.len() <= 4u64 {
+                mode = 2u64
+                let colon = completion_find_byte(line.clone(), 58u8) ?? line.len()
+                let head = docopt_trim(line[0u64..colon].clone())
+                let hw = head.split(" ")
+                let scope_words: Vec<str> = []
+                let wi = 0u64
+                while wi < hw.len() {
+                    if wi + 1u64 < hw.len() {
+                        scope_words.push(hw[wi].clone())
+                    }
+                    wi += 1u64
+                }
+                opt_scope = std.text.join(scope_words, " ")
+                continue
+            }
+        }
+        if line.ends_with(":") && !line.starts_with("-") {
+            let lw = line.split(" ")
+            if lw.len() == 1u64 {
+                mode = 0u64
+                continue
+            }
+        }
+        if mode == 1u64 {
+            usage_lines.push(line.clone())
+        } else if mode == 2u64 {
+            if line.starts_with("-") {
+                option_lines.push(line.clone())
+                option_scopes.push(opt_scope.clone())
+            } else if !option_lines.is_empty() && (raw_line.starts_with(" ") || raw_line.starts_with("\t")) {
+                let li = option_lines.len() - 1u64
+                let combined = "${option_lines[li]} ${line}"
+                option_lines[li] = combined
+            }
+        }
+    }
+    // Fallback: with no `Usage:` section, treat bare non-option lines as usage.
+    if usage_lines.is_empty() {
+        for raw_line in text.split("\n") {
+            let line = docopt_trim(raw_line.clone())
+            if line.is_empty() || line.starts_with("-") || line.ends_with(":") {
+                continue
+            }
+            usage_lines.push(line.clone())
+        }
+    }
+
+    let commands: Vec<str> = []
+    let usage_vals: Vec<Value> = []
+    let subcommands_map: Map<str, Value> = Map.new()
+    for uline in usage_lines {
+        let tokens = docopt_usage_tokens(uline.clone())
+        if tokens.is_empty() {
+            continue
+        }
+        let command = docopt_strip_token(tokens[0u64].clone())
+        if command.is_empty() {
+            continue
+        }
+        if !commands.contains(command.clone()) {
+            commands.push(command.clone())
+        }
+        let sub_words: Vec<str> = []
+        let placeholders: Vec<str> = []
+        let positionals: Vec<str> = []
+        let flags: Vec<str> = []
+        let literals: Vec<str> = []
+        let choice_groups: Vec<Value> = []
+        let prev_was_bare_flag = false
+        let ti = 1u64
+        while ti < tokens.len() {
+            let raw_tok = tokens[ti].clone()
+            if raw_tok.starts_with("choice:") {
+                let inner = raw_tok[7u64..raw_tok.len()].clone()
+                let alt_parts = inner.split("|")
+                let alts: Vec<str> = []
+                for ap in alt_parts {
+                    let a = docopt_strip_token(docopt_trim(ap.clone()))
+                    if !a.is_empty() {
+                        alts.push(a.clone())
+                    }
+                }
+                if !alts.is_empty() {
+                    choice_groups.push(docopt_str_list(alts.clone()))
+                    let parent_words: Vec<str> = [command.clone()]
+                    for sw in sub_words.clone() {
+                        parent_words.push(sw.clone())
+                    }
+                    let parent_key = std.text.join(parent_words.clone(), " ")
+                    if was_still_command(parent_words.clone(), placeholders.clone(), flags.clone()) {
+                        for a in alts.clone() {
+                            if !a.starts_with("-") && !a.starts_with("<") {
+                                docopt_add_subcommand_entry(mut subcommands_map, parent_key.clone(), a.clone())
+                            }
+                        }
+                        if !alts[0u64].starts_with("-") && !alts[0u64].starts_with("<") {
+                            sub_words.push(alts[0u64].clone())
+                        } else if alts[0u64].starts_with("<") {
+                            let ph = docopt_normalize_placeholder(alts[0u64].clone())
+                            placeholders.push(ph.clone())
+                            if !prev_was_bare_flag {
+                                positionals.push(ph.clone())
+                            }
+                        } else if alts[0u64].starts_with("-") {
+                            flags.push(alts[0u64].clone())
+                        }
+                    } else {
+                        for a in alts.clone() {
+                            if a.starts_with("<") {
+                                let ph = docopt_normalize_placeholder(a.clone())
+                                if !placeholders.contains(ph.clone()) {
+                                    placeholders.push(ph.clone())
+                                }
+                            } else if a.starts_with("-") {
+                                if !flags.contains(a.clone()) {
+                                    flags.push(a.clone())
+                                }
+                            } else if !literals.contains(a.clone()) {
+                                literals.push(a.clone())
+                            }
+                        }
+                    }
+                }
+                prev_was_bare_flag = false
+                ti += 1u64
+                continue
+            }
+            let tok = docopt_strip_token(raw_tok.clone())
+            if tok.is_empty() || tok == "|" {
+                ti += 1u64
+                continue
+            }
+            if tok == "options" && (raw_tok.contains("[") || raw_tok.contains("]")) {
+                prev_was_bare_flag = false
+                ti += 1u64
+                continue
+            }
+            if tok.starts_with("<") {
+                if tok.contains("|") {
+                    let parent_words: Vec<str> = [command.clone()]
+                    for sw in sub_words.clone() {
+                        parent_words.push(sw.clone())
+                    }
+                    let parent_key = std.text.join(parent_words.clone(), " ")
+                    for ap in tok.split("|") {
+                        let a = docopt_strip_token(docopt_trim(ap.clone()))
+                        if a.starts_with("<") {
+                            let ph = docopt_normalize_placeholder(a.clone())
+                            if !placeholders.contains(ph.clone()) {
+                                placeholders.push(ph.clone())
+                            }
+                        } else if !a.is_empty() && !a.starts_with("-") {
+                            docopt_add_subcommand_entry(mut subcommands_map, parent_key.clone(), a.clone())
+                            if !literals.contains(a.clone()) {
+                                literals.push(a.clone())
+                            }
+                        }
+                    }
+                    prev_was_bare_flag = false
+                    ti += 1u64
+                    continue
+                }
+                let ph = docopt_normalize_placeholder(tok.clone())
+                placeholders.push(ph.clone())
+                if !prev_was_bare_flag {
+                    positionals.push(ph.clone())
+                }
+                prev_was_bare_flag = false
+                ti += 1u64
+                continue
+            }
+            if tok.starts_with("-") && tok.len() > 1u64 {
+                let flag = tok.clone()
+                let ph = ""
+                match completion_find_byte(flag.clone(), 61u8) {
+                    .Some(eq) => {
+                        ph = flag[(eq + 1u64)..flag.len()].clone()
+                        flag = flag[0u64..eq].clone()
+                    },
+                    .None => (),
+                }
+                if !flags.contains(flag.clone()) {
+                    flags.push(flag.clone())
+                }
+                if !ph.is_empty() {
+                    let nph = docopt_normalize_placeholder(ph.clone())
+                    if !placeholders.contains(nph.clone()) {
+                        placeholders.push(nph.clone())
+                    }
+                    prev_was_bare_flag = false
+                } else {
+                    prev_was_bare_flag = true
+                }
+                ti += 1u64
+                continue
+            }
+            // Bareword: a subcommand while still in command position,
+            // otherwise a literal positional value.
+            if placeholders.is_empty() && flags.is_empty() && literals.is_empty() {
+                let parent_words: Vec<str> = [command.clone()]
+                for sw in sub_words.clone() {
+                    parent_words.push(sw.clone())
+                }
+                let parent_key = std.text.join(parent_words.clone(), " ")
+                docopt_add_subcommand_entry(mut subcommands_map, parent_key.clone(), tok.clone())
+                sub_words.push(tok.clone())
+            } else {
+                literals.push(tok.clone())
+            }
+            prev_was_bare_flag = false
+            ti += 1u64
+        }
+        let path_words: Vec<str> = [command.clone()]
+        for sw in sub_words.clone() {
+            path_words.push(sw.clone())
+        }
+        let um: Map<str, Value> = Map.new()
+        um.insert("text", Value.Str(uline.clone()))
+        um.insert("command", Value.Str(command.clone()))
+        um.insert("name", Value.Str(command.clone()))
+        um.insert("subcommands", docopt_str_list(sub_words.clone()))
+        um.insert("path", Value.Str(std.text.join(path_words, " ")))
+        um.insert("tokens", docopt_str_list(tokens.clone()))
+        um.insert("placeholders", docopt_str_list(placeholders.clone()))
+        um.insert("positionals", docopt_str_list(positionals.clone()))
+        um.insert("flags", docopt_str_list(flags.clone()))
+        um.insert("choices", Value.List(choice_groups.clone()))
+        um.insert("literals", docopt_str_list(literals.clone()))
+        usage_vals.push(Value.Record(um))
+    }
+
+    let option_vals: Vec<Value> = []
+    let oi = 0u64
+    while oi < option_lines.len() {
+        option_vals.push(docopt_parse_option_line(option_lines[oi].clone(), option_scopes[oi].clone()))
+        oi += 1u64
+    }
+
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("commands", docopt_str_list(commands.clone()))
+    rec.insert("usages", Value.List(usage_vals.clone()))
+    rec.insert("options", Value.List(option_vals.clone()))
+    rec.insert("subcommands", Value.Record(subcommands_map.clone()))
+    Value.Record(rec)
+}
+
+/// Returns true when a usage pattern is still in subcommand position
+/// (no placeholder or flag consumed yet). Helper for `parse_docopt`.
+priv fn was_still_command(_path_words: Vec<str>, placeholders: Vec<str>, flags: Vec<str>) -> bool {
+    placeholders.is_empty() && flags.is_empty()
+}
+
+/// Finds the option record matching `token` (a `-s`/`--long` spelling, with an
+/// optional `=value` suffix already stripped by the caller when needed).
+priv fn docopt_find_option(options: Vec<Value>, token: str) -> Option<Value> {
+    let wanted = token.clone()
+    match completion_find_byte(wanted.clone(), 61u8) {
+        .Some(eq) => {
+            wanted = wanted[0u64..eq].clone()
+        },
+        .None => (),
+    }
+    for o in options.clone() {
+        if docopt_rec_str(o.clone(), "long") == wanted && !wanted.is_empty() {
+            return .Some(o.clone())
+        }
+        if docopt_rec_str(o.clone(), "short") == wanted && !wanted.is_empty() {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+/// Builds the augmented option list for a parsed Docopt spec: the `Options:`
+/// records plus synthesized records for flags that appear only in usage
+/// patterns (e.g. `[-b <branch>]`, `--format=<fmt>`).
+priv fn docopt_all_options(spec: Value) -> Vec<Value> {
+    let out: Vec<Value> = docopt_rec_items(spec.clone(), "options")
+    for u in docopt_rec_items(spec.clone(), "usages") {
+        for f in docopt_rec_strs(u.clone(), "flags") {
+            let flag = f.clone()
+            let ph = ""
+            match completion_find_byte(flag.clone(), 61u8) {
+                .Some(eq) => {
+                    ph = docopt_normalize_placeholder(flag[(eq + 1u64)..flag.len()].clone())
+                    flag = flag[0u64..eq].clone()
+                },
+                .None => (),
+            }
+            let exists = docopt_find_option(out.clone(), flag.clone()).is_some()
+            if !exists {
+                let m: Map<str, Value> = Map.new()
+                let is_long = flag.starts_with("--")
+                m.insert("short", Value.Str(if is_long { "" } else { flag.clone() }))
+                m.insert("long", Value.Str(if is_long { flag.clone() } else { "" }))
+                let nm = if is_long && flag.len() > 2u64 { flag[2u64..flag.len()].clone() } else if flag.len() > 1u64 { flag[1u64..flag.len()].clone() } else { flag.clone() }
+                m.insert("name", Value.Str(nm))
+                m.insert("placeholder", Value.Str(ph.clone()))
+                m.insert("arg", Value.Str(ph.clone()))
+                m.insert("value", Value.Str(ph.clone()))
+                m.insert("value_name", Value.Str(ph.clone()))
+                m.insert("description", Value.Str(""))
+                m.insert("desc", Value.Str(""))
+                m.insert("takes_value", Value.Bool(!ph.is_empty()))
+                m.insert("scope", Value.Str(""))
+                m.insert("text", Value.Str(flag.clone()))
+                out.push(Value.Record(m))
+            }
+        }
+        // Flags taking a following `<placeholder>` in usage (`-b <branch>`):
+        // the placeholder follows the flag in the token stream.
+        let toks = docopt_rec_strs(u.clone(), "tokens")
+        let ti = 0u64
+        while ti + 1u64 < toks.len() {
+            let t = docopt_strip_token(toks[ti].clone())
+            let nxt = docopt_strip_token(toks[ti + 1u64].clone())
+            if t.starts_with("-") && t.len() > 1u64 && nxt.starts_with("<") {
+                match docopt_find_option(out.clone(), t.clone()) {
+                    .Some(existing) => {
+                        if docopt_rec_str(existing.clone(), "placeholder").is_empty() {
+                            let ph = docopt_normalize_placeholder(nxt.clone())
+                            let m: Map<str, Value> = match existing.clone() {
+                                .Record(em) => em,
+                                _ => Map.new(),
+                            }
+                            m.insert("placeholder", Value.Str(ph.clone()))
+                            m.insert("arg", Value.Str(ph.clone()))
+                            m.insert("value", Value.Str(ph.clone()))
+                            m.insert("value_name", Value.Str(ph.clone()))
+                            m.insert("takes_value", Value.Bool(true))
+                            let key = docopt_rec_str(existing.clone(), "long")
+                            let key2 = docopt_rec_str(existing.clone(), "short")
+                            let replacement = Value.Record(m.clone())
+                            let ri = 0u64
+                            while ri < out.len() {
+                                let cand = out[ri].clone()
+                                if docopt_rec_str(cand.clone(), "long") == key && !key.is_empty() {
+                                    out[ri] = replacement.clone()
+                                }
+                                if docopt_rec_str(cand.clone(), "short") == key2 && !key2.is_empty() {
+                                    out[ri] = replacement.clone()
+                                }
+                                ri += 1u64
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            ti += 1u64
+        }
+    }
+    out
+}
+
+/// Builds the Docopt resolver context record:
+/// `{ line, words, command, prefix, current, arg_index, index, param, cursor }`.
+priv fn docopt_build_ctx(line: str, words: Vec<str>, command: str, prefix: str, arg_index: u64, param: str, cursor: u64) -> Value {
+    let word_vals: Vec<Value> = []
+    for w in words {
+        word_vals.push(Value.Str(w.clone()))
+    }
+    let m: Map<str, Value> = Map.new()
+    m.insert("line", Value.Str(line.clone()))
+    m.insert("words", Value.List(word_vals.clone()))
+    m.insert("command", Value.Str(command.clone()))
+    m.insert("prefix", Value.Str(prefix.clone()))
+    m.insert("current", Value.Str(prefix.clone()))
+    m.insert("arg_index", Value.Long(arg_index.to_i64()))
+    m.insert("index", Value.Long(arg_index.to_i64()))
+    m.insert("param", Value.Str(param.clone()))
+    m.insert("cursor", Value.Long(cursor.to_i64()))
+    Value.Record(m)
+}
+
+/// Looks up a resolver handler in `resolvers` by any of `keys` (plus the
+/// `<name>`-stripped spellings), returning the handler value when present.
+priv fn docopt_find_resolver(resolvers: Value, keys: Vec<str>) -> Option<Value> {
+    match resolvers.clone() {
+        .Record(rm) => {
+            for k in keys.clone() {
+                if !k.is_empty() {
+                    match rm.lookup(k.clone()) {
+                        .Some(h) => return .Some(h),
+                        .None => (),
+                    }
+                    let stripped = docopt_placeholder_name(k.clone())
+                    if stripped != k {
+                        match rm.lookup(stripped.clone()) {
+                            .Some(h) => return .Some(h),
+                            .None => (),
+                        }
+                    }
+                    let wrapped = "<${stripped}>"
+                    match rm.lookup(wrapped.clone()) {
+                        .Some(h) => return .Some(h),
+                        .None => (),
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Invokes a Docopt resolver handler (closure, function reference, script
+/// string, or plain list) and normalizes its result against `prefix`.
+fn Evaluator.docopt_invoke_resolver(mut ev: Evaluator, handler: Value, ctx: Value, prefix: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } {
+    match handler.clone() {
+        .List(_) => completion_normalize_result(handler.clone(), prefix.clone()),
+        .ClosureVal { .. } => completion_normalize_result(ev.completion_invoke_handler(handler.clone(), ctx.clone()), prefix.clone()),
+        .FnRef(_) => completion_normalize_result(ev.completion_invoke_handler(handler.clone(), ctx.clone()), prefix.clone()),
+        .Str(_) => completion_normalize_result(ev.completion_invoke_handler(handler.clone(), ctx.clone()), prefix.clone()),
+        _ => [],
+    }
+}
+
+/// Parses `docopt_text` and registers a live Docopt completer for `target`
+/// (an entry record `{ spec, resolvers, text }` in `ev.docopt_completers`).
+/// Non-record `resolvers` values are treated as no resolvers. Returns true.
+fn Evaluator.register_docopt_entry(mut ev: Evaluator, target: str, docopt_text: str, resolvers: Value) -> bool {
+    let spec = parse_docopt(docopt_text.clone())
+    let resolvers_rec: Value = match resolvers.clone() {
+        .Record(_) => resolvers.clone(),
+        _ => Value.Record(Map.new()),
+    }
+    let entry: Map<str, Value> = Map.new()
+    entry.insert("spec", spec.clone())
+    entry.insert("resolvers", resolvers_rec.clone())
+    entry.insert("text", Value.Str(docopt_text.clone()))
+    ev.docopt_completers.insert(target.clone(), Value.Record(entry))
+    true
+}
+
+/// Computes Docopt completion candidates for one registered entry
+/// (`{ spec, resolvers }`). Returns `Some(candidates)` when the Docopt
+/// completer handles this position (possibly with no candidates) and `None`
+/// to let the caller fall through to other handlers.
+fn Evaluator.docopt_complete_candidates(mut ev: Evaluator, entry: Value, line: str, words: Vec<str>, command: str, prefix: str, arg_index: u64, cursor: u64) -> Option<Vec<Value>> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } {
+    let spec = docopt_rec_get(entry.clone(), "spec")
+    let resolvers = docopt_rec_get(entry.clone(), "resolvers")
+    let options = docopt_all_options(spec.clone())
+    let usages = docopt_rec_items(spec.clone(), "usages")
+    let subcommands = docopt_rec_get(spec.clone(), "subcommands")
+
+    // `--name=<partial>` / `-n=<partial>`: complete the flag's value.
+    if prefix.starts_with("-") {
+        match completion_find_byte(prefix.clone(), 61u8) {
+            .Some(eq) => {
+                let flag_part = prefix[0u64..eq].clone()
+                let value_prefix = if eq + 1u64 >= prefix.len() { "" } else { prefix[(eq + 1u64)..prefix.len()].clone() }
+                let opt = docopt_find_option(options.clone(), flag_part.clone())
+                let placeholder = match opt.clone() {
+                    .Some(o) => docopt_rec_str(o.clone(), "placeholder"),
+                    .None => "",
+                }
+                let flag_name = match opt.clone() {
+                    .Some(o) => docopt_rec_str(o.clone(), "name"),
+                    .None => "",
+                }
+                let keys: Vec<str> = [placeholder.clone(), flag_name.clone()]
+                match docopt_find_resolver(resolvers.clone(), keys) {
+                    .Some(handler) => {
+                        let ctx = docopt_build_ctx(line.clone(), words.clone(), command.clone(), value_prefix.clone(), arg_index, placeholder.clone(), cursor)
+                        return .Some(ev.docopt_invoke_resolver(handler.clone(), ctx, value_prefix.clone()))
+                    },
+                    .None => (),
+                }
+                if docopt_is_file_placeholder(placeholder.clone()) || docopt_is_file_placeholder(flag_name.clone()) {
+                    return .Some(ev.completion_path_candidates(value_prefix.clone()))
+                }
+                return .Some([])
+            },
+            .None => (),
+        }
+    }
+
+    // Previous word is a value-taking option (`--theme <Tab>`, `-n <Tab>`).
+    if arg_index >= 1u64 && arg_index - 1u64 < words.len() {
+        let prev_word = words[arg_index - 1u64].clone()
+        if prev_word.starts_with("-") && prev_word.len() > 1u64 && !prev_word.contains("=") {
+            match docopt_find_option(options.clone(), prev_word.clone()) {
+                .Some(popt) => {
+                    let takes = match docopt_rec_get(popt.clone(), "takes_value") {
+                        .Bool(b) => b,
+                        _ => !docopt_rec_str(popt.clone(), "placeholder").is_empty(),
+                    }
+                    if takes {
+                        let placeholder = docopt_rec_str(popt.clone(), "placeholder")
+                        let pname = docopt_rec_str(popt.clone(), "name")
+                        let keys: Vec<str> = [placeholder.clone(), pname.clone()]
+                        match docopt_find_resolver(resolvers.clone(), keys.clone()) {
+                            .Some(handler) => {
+                                let ctx = docopt_build_ctx(line.clone(), words.clone(), command.clone(), prefix.clone(), arg_index, placeholder.clone(), cursor)
+                                return .Some(ev.docopt_invoke_resolver(handler.clone(), ctx, prefix.clone()))
+                            },
+                            .None => (),
+                        }
+                        if docopt_is_file_placeholder(placeholder.clone()) || docopt_is_file_placeholder(pname.clone()) {
+                            return .Some(ev.completion_path_candidates(prefix.clone()))
+                        }
+                        return .Some([])
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+
+    // Current word starts with `-`: complete flag names with descriptions.
+    if prefix.starts_with("-") {
+        let out: Vec<Value> = []
+        for o in options.clone() {
+            let desc = docopt_rec_str(o.clone(), "description")
+            let long = docopt_rec_str(o.clone(), "long")
+            let short = docopt_rec_str(o.clone(), "short")
+            if !long.is_empty() && long.starts_with(prefix.clone()) {
+                out.push(completion_make_candidate(long.clone(), desc.clone(), "option"))
+            }
+            if !short.is_empty() && short.starts_with(prefix.clone()) {
+                out.push(completion_make_candidate(short.clone(), desc.clone(), "option"))
+            }
+        }
+        return .Some(completion_sort_dedup(out))
+    }
+
+    // Typed barewords before the current word, skipping flags and flag values.
+    let barewords: Vec<str> = []
+    let wi = 1u64
+    let wlim = if arg_index < words.len() { arg_index } else { words.len() }
+    while wi < wlim {
+        let w = words[wi].clone()
+        if w.starts_with("-") && w.len() > 1u64 {
+            if w.contains("=") {
+                wi += 1u64
+                continue
+            }
+            let skip_val = match docopt_find_option(options.clone(), w.clone()) {
+                .Some(fo) => match docopt_rec_get(fo.clone(), "takes_value") {
+                    .Bool(b) => b,
+                    _ => !docopt_rec_str(fo.clone(), "placeholder").is_empty(),
+                },
+                .None => false,
+            }
+            wi += if skip_val { 2u64 } else { 1u64 }
+            continue
+        }
+        barewords.push(w.clone())
+        wi += 1u64
+    }
+
+    // Walk the subcommand chain typed so far.
+    let chain_words: Vec<str> = [command.clone()]
+    let consumed_sub = 0u64
+    let bi = 0u64
+    while bi < barewords.len() {
+        let key = std.text.join(chain_words.clone(), " ")
+        let children = docopt_rec_strs(subcommands.clone(), key.clone())
+        if children.contains(barewords[bi].clone()) {
+            chain_words.push(barewords[bi].clone())
+            consumed_sub += 1u64
+            bi += 1u64
+            continue
+        }
+        break
+    }
+
+    // Subcommand position: every typed bareword joined the chain and the
+    // current path has known children.
+    let chain_key = std.text.join(chain_words.clone(), " ")
+    let children_here = docopt_rec_strs(subcommands.clone(), chain_key.clone())
+    if consumed_sub == barewords.len() && !children_here.is_empty() {
+        let out: Vec<Value> = []
+        for ch in children_here.clone() {
+            if ch.starts_with(prefix.clone()) {
+                out.push(completion_make_candidate(ch.clone(), "", "subcommand"))
+            }
+        }
+        return .Some(completion_sort_dedup(out))
+    }
+
+    // Positional slot: match usages by the typed subcommand path.
+    let matched: Vec<Value> = []
+    for u in usages.clone() {
+        if docopt_rec_str(u.clone(), "path") == chain_key {
+            matched.push(u.clone())
+        }
+    }
+    let positional_index = barewords.len() - consumed_sub
+    let merged_positionals: Vec<str> = []
+    for u in matched.clone() {
+        let pos = docopt_rec_strs(u.clone(), "positionals")
+        let src = if pos.is_empty() { docopt_rec_strs(u.clone(), "placeholders") } else { pos }
+        for p in src.clone() {
+            if !merged_positionals.contains(p.clone()) {
+                merged_positionals.push(p.clone())
+            }
+        }
+    }
+    if positional_index < merged_positionals.len() {
+        let placeholder = merged_positionals[positional_index].clone()
+        // Resolver search order: the exact slot placeholder first; a
+        // file-like exact placeholder then falls back to path completion;
+        // only then do later positional placeholders (and, at the first
+        // slot, every placeholder of the matched usages) get a chance.
+        // This makes `git checkout [-b <branch>] <ref>` honour a
+        // `<branch>` resolver at the first free argument while keeping
+        // `bat <file>` on the filesystem fallback.
+        let exact_keys: Vec<str> = [placeholder.clone()]
+        match docopt_find_resolver(resolvers.clone(), exact_keys.clone()) {
+            .Some(handler) => {
+                let ctx = docopt_build_ctx(line.clone(), words.clone(), command.clone(), prefix.clone(), arg_index, placeholder.clone(), cursor)
+                return .Some(ev.docopt_invoke_resolver(handler.clone(), ctx, prefix.clone()))
+            },
+            .None => (),
+        }
+        if docopt_is_file_placeholder(placeholder.clone()) {
+            return .Some(ev.completion_path_candidates(prefix.clone()))
+        }
+        let keys: Vec<str> = []
+        let ki = positional_index + 1u64
+        while ki < merged_positionals.len() {
+            keys.push(merged_positionals[ki].clone())
+            ki += 1u64
+        }
+        if positional_index == 0u64 {
+            for u in matched.clone() {
+                for p in docopt_rec_strs(u.clone(), "placeholders") {
+                    if !keys.contains(p.clone()) {
+                        keys.push(p.clone())
+                    }
+                }
+            }
+        }
+        match docopt_find_resolver(resolvers.clone(), keys.clone()) {
+            .Some(handler) => {
+                let matched_key = if keys.is_empty() { placeholder.clone() } else { keys[0u64].clone() }
+                let ctx = docopt_build_ctx(line.clone(), words.clone(), command.clone(), prefix.clone(), arg_index, matched_key, cursor)
+                return .Some(ev.docopt_invoke_resolver(handler.clone(), ctx, prefix.clone()))
+            },
+            .None => (),
+        }
+        return .Some([])
+    }
+    if !matched.is_empty() {
+        // Known usage with no placeholder left at this position.
+        // Offer literal choice alternatives from the matched usages.
+        let out: Vec<Value> = []
+        for u in matched.clone() {
+            for lit in docopt_rec_strs(u.clone(), "literals") {
+                if lit.starts_with(prefix.clone()) {
+                    out.push(completion_make_candidate(lit.clone(), "", "choice"))
+                }
+            }
+            for grp in docopt_rec_items(u.clone(), "choices") {
+                match grp.clone() {
+                    .List(xs) => {
+                        for x in xs {
+                            let a = Value.to_text(x.clone())
+                            if !a.is_empty() && !a.starts_with("-") && !a.starts_with("<") && a.starts_with(prefix.clone()) {
+                                out.push(completion_make_candidate(a.clone(), "", "subcommand"))
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        if !out.is_empty() {
+            return .Some(completion_sort_dedup(out))
+        }
+        return .Some([])
+    }
+    .None
+}

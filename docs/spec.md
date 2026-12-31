@@ -315,7 +315,41 @@ Completion (via `complete-line`, `vsh complete`, or REPL Tab) resolves, in order
 2. **Command position** completes user functions (with their `@help` as description), aliases, global builtins, imported `std/*` builtins, and executable files on `$PATH`; a `./`, `../`, `/`, or `~/` prefix completes file/directory paths instead (directories end with `/`).
 3. **Argument position** first uses a completer registered for the command (see below); then, for user functions: if the previous word is `--<name>` / `-<alias>` (or the word is `--<name>=<prefix>`), that parameter's `@tab` handler runs with `param` set to the parameter name; if the current word starts with `-`, `--<param>` and `-<alias>` flag names complete (with `@help`/`@desc` as description); otherwise the positional parameter for this argument position (respecting `@index` or declaration order) supplies its `@tab` handler. Anything unmatched falls back to file/directory path completion relative to the current directory.
 
-External commands (and whole commands) can register a completer with the global builtins `register-completer <target> <block>` and `unregister-completer <target>` (both call styles work: `register-completer "git" { |ctx| ... }` and `register-completer("git", { |ctx| ... })`; unregister returns whether one was registered). Completers registered by a directory-scoped `.vshrc` are rolled back when that layer unloads on `cd` out (see §10).
+External commands (and whole commands) can register a completer with the global builtins `register-completer <target> <block>` and `unregister-completer <target>` (both call styles work: `register-completer "git" { |ctx| ... }` and `register-completer("git", { |ctx| ... })`; unregister returns whether one was registered and also removes any Docopt completer for the target). `list-completers` returns the sorted names of all commands with a registered completer (plain or Docopt). Completers registered by a directory-scoped `.vshrc` are rolled back when that layer unloads on `cd` out (see §10).
+
+#### Docopt completers (`docopt-parse`, `register-docopt-completer`)
+
+Commands that ship Docopt-style help text can register completion from that text directly. `docopt-parse <text>` (call, command, and piped forms) parses the `Usage:` and `Options:` sections into a record `{ commands, usages, options, subcommands }`:
+
+- `commands` — the unique command names heading the usage patterns.
+- `usages` — one record per usage pattern: `{ text, command, subcommands, path, tokens, placeholders, positionals, flags, choices, literals }`. Multi-line patterns, `[...]` optional groups, `(a|b)` choice groups, flags (`-b`, `--format=<fmt>`), and `<placeholder>` positionals are all extracted; barewords in command position become the subcommand path (including nested paths such as `docker container ls`).
+- `options` — one record per `Options:` entry (`-s`, `--long`, `-s, --long`, `-s <arg>, --long=<arg>`): `{ short, long, name, placeholder, description, takes_value, scope, text }`, preserving the `<arg>` value placeholder (`arg`/`value`/`value_name` aliases included) and the description text after two or more spaces. `Options:` blocks for a subcommand (`git checkout options:`) carry their scope in the `scope` field.
+- `subcommands` — a record mapping each command path (`"git"`, `"git remote"`, `"docker container"`) to its immediate subcommand names.
+
+`register-docopt-completer <cmd> <docopt-text> [--resolvers <record>] -> bool` parses the text and registers a live completer for `<cmd>` (kept in a dedicated `docopt_completers` table consulted by `complete_input` before plain completers; directory `.vshrc` layers roll it back like plain completers). Both call forms work: `register-docopt-completer("git", $doc, resolvers: { ... })` and `register-docopt-completer "git" $doc --resolvers { ... }`. When completing `<cmd> ...`:
+
+1. At a subcommand position (`git <Tab>`, `docker container <Tab>`) it suggests the matching subcommands with kind `"subcommand"`.
+2. When the current word starts with `-` it suggests short/long flags from the `Options:` section (plus usage-only flags) with their Docopt descriptions and kind `"option"`.
+3. When the previous word is a value-taking option (`bat --theme <Tab>`, `kubectl -n <Tab>`, `--name=<Tab>`) or the current slot is a `<placeholder>` positional (`git checkout <Tab>`, `docker exec <Tab>`), it looks up `--resolvers` by `"<placeholder>"` first and by the bare placeholder/option name second; a found resolver is invoked with the context record `{ line, words, command, prefix, current, arg_index, index, param, cursor }` (`current`/`index` mirror `prefix`/`arg_index`) and its candidates are normalized like `@tab` handlers. With no resolver, `<file>`/`<path>`/`<dir>`-style placeholders fall back to filesystem path completion; other unresolvable placeholders yield no candidates instead of misleading paths.
+
+```vsh
+let git_doc = <<DOC
+Usage:
+  git checkout [-b <branch>] <ref>
+  git commit -m <msg> [--amend]
+
+Options:
+  -m <msg>, --message=<msg>    commit message
+  --amend                      amend the previous commit
+DOC
+let parsed = docopt-parse $git_doc
+register-docopt-completer "git" $git_doc --resolvers {
+  "<branch>": { |ctx| ["feat/demo", "main"] },
+}
+let cands = complete-line("git checkout fe")   // [{ text: "feat/demo", ... }]
+```
+
+Ready-made packs live under `modules/` at the repository root (`modules/completions-{posix,git,docker,k8s,bat,zoxide}`): standard `module.vshm` packages whose `register-<name>-completions()` functions register Docopt specs (with dynamic resolvers for git branches/remotes/tags, docker containers/images/networks/volumes, kubectl namespaces/pods/contexts and resource kinds, bat themes/languages, and zoxide directories). Import a pack with `import completions-git` (after pointing `VSH_MODULES_DIR` at `modules/`, or via `vsh pkg add gh:vaelworks/vaelshell@v0.1.0 --path modules/completions-git --name completions-git`); importing auto-registers. See `modules/README.md`.
 
 `complete-line <line> [--cursor <n>]` returns the candidate records (`{ text, description, kind }`) for a command line without executing it. The same engine backs the `vsh complete` CLI subcommand and interactive REPL Tab completion (§10).
 
@@ -411,7 +445,7 @@ let ok = $count > 0 ? true : false
     - `get-module <name>` — returns the module metadata record (`name`, `version`, `kind`, `path`, `functions`, `vars`) if loaded in scope, or `null` otherwise.
   - Secrets: `secret(...)`, `unprotect($secret)` (unmasks a secret to string/binary), plus the `protect` / `unprotect` encrypted-envelope builtins (see §8.2).
   - Shell & interactive: `cd`, `pwd`, `cwd`, `pushd`, `popd`, `add-cd-hook(fn, pre: bool = false) -> long`, `rm-cd-hook(handle: long) -> bool`, `source <file>`, `alias`, `readline`, `history [--cwd] [--ok] [--as-records]`, `prompt-string`, `prompt-choice`, `prompt-secret`.
-  - Completion: `register-completer <target> <block>`, `unregister-completer <target> -> bool`, `complete-line <line> [--cursor <n>] -> list[record]` (see §5 "Parameter Completion").
+  - Completion: `register-completer <target> <block>`, `unregister-completer <target> -> bool`, `list-completers`, `docopt-parse <text> -> { commands, usages, options, subcommands }`, `register-docopt-completer <cmd> <docopt-text> [--resolvers <record>] -> bool`, `complete-line <line> [--cursor <n>] -> list[record]` (see §5 "Parameter Completion" and "Docopt completers").
     - `cd` hooks receive `(oldpath, newpath)` and may return `void`, `null`, or `string`. When `pre = true` and a `string` is returned, it overrides the actual destination path.
     - `$PWD`, `$CWD`, `$LAST_EXIT_CODE` (and `$env.LAST_EXIT_CODE`) are updated automatically; `~` expands to the user's home directory in paths.
   - Modules & imports: `module std/help { ... }` and `import std/json`, `import std/util`, or local file paths.

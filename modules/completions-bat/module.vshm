@@ -1,0 +1,7 @@
+export module {
+  name: "completions-bat",
+  version: "0.1.0",
+  files: ["bat.vsh"],
+  functions: ["register-bat-completions"],
+  vars: []
+}

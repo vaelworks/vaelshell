@@ -1871,7 +1871,109 @@ let cl = complete-line "list-" --cursor 5
 for x in $cl { print "CL:$($x.text);" }
 println ""
 "#, test_opts())?
-        assert out.stdout == "G:checkout;G:cherry-pick;\nM:alpha:first:word;M:alpine::;\nFN:grace;FN:greg;\nUN:true|false|0\nCL:list-functions;CL:list-modules;\n"
+        assert out.stdout == "G:checkout;G:cherry-pick;\nM:alpha:first:word;M:alpine::;\nFN:grace;FN:greg;\nUN:true|false|0\nCL:list-completers;CL:list-functions;CL:list-modules;\n"
+    }
+}
+
+test "docopt-parse extracts usages, subcommands, choices, options and placeholders" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let out = eval_source(r##"
+let doc = <<DOC
+Usage:
+  git checkout [-b <branch>] <ref>
+  git remote add <name> <url>
+  git commit -m <msg> [--amend]
+  git cherry-pick <commit>
+  git (push|pull) [<remote>]
+  docker container ls [options]
+  docker container rm <container>
+  docker exec <container> <command>
+
+Options:
+  -m <msg>, --message=<msg>    commit message
+  --format=<fmt>               output format
+  -a, --all                    show all
+DOC
+let p = docopt-parse $doc
+println "CMD:$($p.commands | join ',')|U:$($p.usages | length)"
+for u in $p.usages { println "U:$($u.path)|ph=$($u.placeholders | join ',')|flags=$($u.flags | join ',')|choices=$($u.choices | length)" }
+println "GITSUBS:$($p.subcommands['git'] | join ',')"
+println "REMOTESUBS:$($p.subcommands['git remote'] | join ',')"
+println "DOCKERSUBS:$($p.subcommands['docker'] | join ',')"
+println "CONTSUBS:$($p.subcommands['docker container'] | join ',')"
+for o in $p.options { println "O:$($o.short)/$($o.long)/$($o.name)/$($o.placeholder)/$($o.takes_value)/$($o.description)" }
+let choice_u = $p.usages | where { |u| $u.path == "git push" }
+println "CHOICES:$($choice_u.0.choices.0 | join '|')"
+let piped = "Usage:\n  bat <file>\n\nOptions:\n  --plain    plain output\n" | docopt-parse
+println "PIPED:$($piped.commands.0)/$($piped.options.0.long)/$($piped.options.0.description)"
+"##, test_opts())?
+        assert out.stdout == "CMD:git,docker|U:8\nU:git checkout|ph=<branch>,<ref>|flags=-b|choices=0\nU:git remote add|ph=<name>,<url>|flags=|choices=0\nU:git commit|ph=<msg>|flags=-m,--amend|choices=0\nU:git cherry-pick|ph=<commit>|flags=|choices=0\nU:git push|ph=<remote>|flags=|choices=1\nU:docker container ls|ph=|flags=|choices=0\nU:docker container rm|ph=<container>|flags=|choices=0\nU:docker exec|ph=<container>,<command>|flags=|choices=0\nGITSUBS:checkout,remote,commit,cherry-pick,push,pull\nREMOTESUBS:add\nDOCKERSUBS:container,exec\nCONTSUBS:ls,rm\nO:-m/--message/message/<msg>/true/commit message\nO:/--format/format/<fmt>/true/output format\nO:-a/--all/all//false/show all\nCHOICES:push|pull\nPIPED:bat/--plain/plain output\n"
+    }
+}
+
+test "register-docopt-completer drives subcommand, flag, resolver and file completion" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/readme.txt", "x")?
+        let out = eval_source(r##"
+let gitdoc = <<DOC
+Usage:
+  git status [options]
+  git checkout [-b <branch>] <ref>
+  git cherry-pick <commit>
+  git commit -m <msg> [--amend] [--message=<msg>]
+  git remote add <name> <url>
+
+Options:
+  -m <msg>, --message=<msg>    commit message
+  --amend                      amend the previous commit
+DOC
+let ok1 = register-docopt-completer "git" $gitdoc --resolvers { "<branch>": { |ctx| [$ctx.current, "feat/demo", "feature/x", "main"] } }
+println "REG1:$ok1"
+let c1 = complete-line("git ch")
+for x in $c1 { print "C1:$($x.text):$($x.kind);" }
+println ""
+let c2 = complete-line("git commit --")
+for x in $c2 { print "C2:$($x.text):$($x.description);" }
+println ""
+let c3 = complete-line("git checkout fe")
+for x in $c3 { print "C3:$($x.text);" }
+println ""
+let c4 = complete-line("git checkout ")
+for x in $c4 { print "C4:$($x.text);" }
+println ""
+let docker_doc = "Usage:\n  docker container ls [options]\n  docker container rm <container>\n  docker exec <container> <command>\n\nOptions:\n  -a, --all    show all containers\n"
+register-docopt-completer("docker", $docker_doc)
+let c5 = complete-line("docker container ")
+for x in $c5 { print "C5:$($x.text):$($x.kind);" }
+println ""
+let bat_doc = "Usage:\n  bat [--theme=<theme>] [--language=<language>] <file>\n\nOptions:\n  --theme=<theme>       theme to use\n  --language=<language> syntax language\n  --plain               plain output\n"
+register-docopt-completer "bat" $bat_doc --resolvers { "<theme>": { |ctx| ["base16", "bat-one"] }, "language": { |ctx| ["rust", "python"] } }
+let c6 = complete-line("bat --theme b")
+for x in $c6 { print "C6:$($x.text);" }
+println ""
+let c7 = complete-line("bat --language p")
+for x in $c7 { print "C7:$($x.text);" }
+println ""
+let c8 = complete-line("bat read")
+for x in $c8 { print "C8:$($x.text);" }
+println ""
+println "LIST:$(list-completers | join ',')"
+let un = unregister-completer "git"
+let c9 = complete-line("git ch")
+println "UN:$un|N:$(length $c9)"
+"##, test_opts())?
+        assert out.stdout.contains("REG1:true\n")
+        assert out.stdout.contains("C1:checkout:subcommand;C1:cherry-pick:subcommand;\n")
+        assert out.stdout.contains("C2:--amend:amend the previous commit;C2:--message:commit message;\n")
+        assert out.stdout.contains("C3:feat/demo;C3:feature/x;\n")
+        assert out.stdout.contains("C4:feat/demo;C4:feature/x;C4:main;\n")
+        assert out.stdout.contains("C5:ls:subcommand;C5:rm:subcommand;\n")
+        assert out.stdout.contains("C6:base16;C6:bat-one;\n")
+        assert out.stdout.contains("C7:python;\n")
+        assert out.stdout.contains("C8:readme.txt;\n")
+        assert out.stdout.contains("LIST:bat,docker,git\n")
+        assert out.stdout.contains("UN:true|N:0\n")
     }
 }
 
@@ -1898,7 +2000,7 @@ alias("mycmd", "println")
         assert completion_candidate_texts(alias_cands.clone()) == ["mycmd"]
         assert completion_first_kind(alias_cands.clone()) == "alias"
         let builtin_cands = ev.complete_input("list-", 5u64)
-        assert completion_candidate_texts(builtin_cands.clone()) == ["list-functions", "list-modules"]
+        assert completion_candidate_texts(builtin_cands.clone()) == ["list-completers", "list-functions", "list-modules"]
         assert completion_first_kind(builtin_cands.clone()) == "builtin"
         let new_cands = ev.complete_input("reg", 3u64)
         assert completion_candidate_texts(new_cands.clone()).contains("register-completer")
@@ -1923,7 +2025,7 @@ alias("mycmd", "println")
         assert completion_candidate_texts(deep_cands.clone()) == ["sub/deep.txt"]
         // Cursor in the middle of the line only completes up to the cursor.
         let mid_cands = ev.complete_input("list-xyz", 5u64)
-        assert completion_candidate_texts(mid_cands.clone()) == ["list-functions", "list-modules"]
+        assert completion_candidate_texts(mid_cands.clone()) == ["list-completers", "list-functions", "list-modules"]
     }
 }
 

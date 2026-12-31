@@ -1,0 +1,7 @@
+export module {
+  name: "completions-zoxide",
+  version: "0.1.0",
+  files: ["zoxide.vsh"],
+  functions: ["register-zoxide-completions"],
+  vars: []
+}

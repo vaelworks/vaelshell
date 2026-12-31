@@ -106,6 +106,7 @@ let raw = unprotect($blob, --key "k")                                         //
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
 - **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh inspect`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
+- **`modules/`**: Standalone Docopt-based completion packs (`completions-posix`, `completions-git`, `completions-docker`, `completions-k8s`, `completions-bat`, `completions-zoxide`), each a `module.vshm` package exporting `register-<name>-completions()`. See [`modules/README.md`](modules/README.md).
 - **`editors/`**: Editor integrations for VaelShell under `editors/` (all fourteen, plus the cross-platform installers below):
   - **`editors/vscode`** (git submodule → [`vaelworks/vaelshell-vscode-plugin`](https://github.com/vaelworks/vaelshell-vscode-plugin)): VS Code, Cursor, Windsurf, and VSCodium language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`), with setup guides for Neovim, Helix, and Zed. Also the bundle reused directly by JetBrains TextMate Bundles and Visual Studio (below). VS Code Marketplace publishing uses OIDC trusted publishing (`vsce publish --oidc`, no PAT); Open VSX publishing is disabled until namespace/initial-release setup is complete.
   - **`editors/fresh`** (git submodule → [`vaelworks/fresh-vaelshell`](https://github.com/vaelworks/fresh-vaelshell)): Fresh (`sinelaw/fresh`) language pack — `grammars/vaelshell.sublime-syntax` grammar, `fresh.language` comment/indent rules, and `vsh lsp` (`autoStart`) wiring.
@@ -222,7 +223,9 @@ docker run --rm vsh --version
 
 ## Completion
 
-Parameters declare their own completion with `@tab(expr)` — a `{ |ctx| ... }` closure, a zero-arg `{ ... }` block, a list literal, or a function reference. Handlers receive a `{ line, words, command, prefix, arg_index, param, cursor }` record and return candidate strings or `{ text, description?, kind? }` records. External commands register handlers with `register-completer "git" { |ctx| [...] }` (removed by `unregister-completer`); directory `.vshrc` completers unload on `cd` out. The `complete-line <line> [--cursor <n>]` builtin and the `vsh complete` CLI subcommand expose the same engine (command/alias/builtin/`$PATH` completion, `$variable`/`$env.KEY` completion, flag-name completion, and file-path fallback) to shells and scripts:
+Parameters declare their own completion with `@tab(expr)` — a `{ |ctx| ... }` closure, a zero-arg `{ ... }` block, a list literal, or a function reference. Handlers receive a `{ line, words, command, prefix, arg_index, param, cursor }` record and return candidate strings or `{ text, description?, kind? }` records. External commands register handlers with `register-completer "git" { |ctx| [...] }` (removed by `unregister-completer`; `list-completers` lists registered targets); directory `.vshrc` completers unload on `cd` out. The `complete-line <line> [--cursor <n>]` builtin and the `vsh complete` CLI subcommand expose the same engine (command/alias/builtin/`$PATH` completion, `$variable`/`$env.KEY` completion, flag-name completion, and file-path fallback) to shells and scripts.
+
+Commands with Docopt-style help text get completion straight from that text: `docopt-parse <text>` returns `{ commands, usages, options, subcommands }` (usage patterns with nested subcommand paths, `(a|b)` choices, flags and `<placeholder>`s; `Options:` entries with short/long forms, value placeholders, and descriptions), and `register-docopt-completer <cmd> <docopt-text> [--resolvers <record>]` registers a live completer from it — subcommands at command position, described flags after `-`, and dynamic resolver closures (keyed by `"<placeholder>"` or placeholder name, invoked with a `{ line, words, command, prefix, current, arg_index, index, param, cursor }` context) for option values and positional slots, with filesystem fallback for `<file>`/`<path>`/`<dir>`. Ready-made packs for POSIX utilities, `git`, `docker`, `kubectl`, `bat`, and `zoxide` (with live branch/container/namespace/theme/directory resolvers) live in [`modules/`](modules/README.md):
 
 ```vsh
 fn deploy(
@@ -234,6 +237,21 @@ fn deploy(
 
 register-completer "git" { |ctx| ["checkout", "cherry-pick", "commit", "status"] }
 let cands = complete-line("git ch")   // checkout, cherry-pick, ...
+
+// Or derive the completer from Docopt help text, with dynamic resolvers:
+let git_doc = <<DOC
+Usage:
+  git checkout [-b <branch>] <ref>
+  git commit -m <msg> [--amend]
+
+Options:
+  -m <msg>, --message=<msg>    commit message
+  --amend                      amend the previous commit
+DOC
+register-docopt-completer "git" $git_doc --resolvers {
+  "<branch>": { |ctx| ["feat/demo", "main"] },
+}
+let branches = complete-line("git checkout fe")   // feat/demo, ...
 ```
 
 ```sh

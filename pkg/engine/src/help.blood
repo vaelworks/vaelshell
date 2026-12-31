@@ -231,7 +231,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "protect", "unprotect", "ok", "fail", "exit",
         "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
-        "register-completer", "unregister-completer", "complete-line",
+        "register-completer", "unregister-completer", "list-completers", "docopt-parse", "register-docopt-completer", "complete-line",
         "timeout",
         "map", "reduce", "sort-by", "unique", "keys", "values",
         "reverse", "flatten", "take", "skip",
@@ -500,6 +500,19 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     }
     if name == "unregister-completer" {
         return [builtin_param_record("target", "string", [], false, 0i64, false, "command or function whose completer is removed")]
+    }
+    if name == "list-completers" {
+        return []
+    }
+    if name == "docopt-parse" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "Docopt help text to parse (piped input binds here)")]
+    }
+    if name == "register-docopt-completer" {
+        return [
+            builtin_param_record("target", "string", [], false, 0i64, false, "command to complete for"),
+            builtin_param_record("text", "string", [], false, 1i64, false, "Docopt help text (Usage:/Options: sections)"),
+            builtin_param_record("resolvers", "record", [], false, -1i64, true, "dynamic value resolvers keyed by <placeholder> or placeholder name"),
+        ]
     }
     if name == "complete-line" {
         return [
@@ -967,7 +980,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
         return "bool"
     }
     if name == "font-remove" || name == "icon-remove" || name == "menu-remove" || name == "shortcut-remove" || name == "filetype-remove" {
@@ -1003,10 +1016,10 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "env-list" || name == "env-backend" || name == "win-svc-status" || name == "schedule-backend" || name == "schedule-create" {
         return "record"
     }
-    if name == "complete-line" || name == "list-functions" || name == "list-modules" {
+    if name == "complete-line" || name == "list-functions" || name == "list-modules" || name == "list-completers" {
         return "list"
     }
-    if name == "get-function" || name == "get-module" || name == "get-work-info" || name == "mount-find" || name == "systemd-status" || name == "help-info" {
+    if name == "get-function" || name == "get-module" || name == "get-work-info" || name == "mount-find" || name == "systemd-status" || name == "help-info" || name == "docopt-parse" {
         return "record"
     }
     if is_format_parse_builtin(name) || is_format_stringify_builtin(name) || name == "read-file" || name == "pwd" || name == "cwd" || name == "history" {
@@ -1279,6 +1292,9 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "get-module" { return .Some("get-module <name> — Return metadata record for a loaded module, or null if not loaded.") }
     if name == "register-completer" { return .Some("register-completer <target> <block> — Register a completion handler `{ |ctx| ... }` for a command or function name.") }
     if name == "unregister-completer" { return .Some("unregister-completer <target> — Remove the completion handler registered for <target>; returns true if one existed.") }
+    if name == "list-completers" { return .Some("list-completers — List command names with a registered completer (register-completer and Docopt completers).") }
+    if name == "docopt-parse" { return .Some("docopt-parse <text> — Parse Docopt help text into { commands, usages, options, subcommands } (Usage: patterns, Options: flags with descriptions, subcommand paths, <placeholders>).") }
+    if name == "register-docopt-completer" { return .Some("register-docopt-completer <cmd> <docopt-text> [--resolvers <record>] — Parse Docopt text and register a live completer for <cmd>; --resolvers maps <placeholder> names to dynamic candidate closures. Returns true.") }
     if name == "complete-line" { return .Some("complete-line <line> [--cursor <n>] — Return completion candidates (records with text/description/kind) for a command line.") }
     if name == "reg-get" { return .Some("reg-get <key> [--name <n>] — Read a Windows registry value (std/winreg or win/registry; Windows only).") }
     if name == "acl-get" { return .Some("acl-get <path> — List ACL entries ({principal, permissions}) for a path via icacls (win/acl; Windows only).") }

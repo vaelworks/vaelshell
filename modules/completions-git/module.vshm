@@ -1,0 +1,7 @@
+export module {
+  name: "completions-git",
+  version: "0.1.0",
+  files: ["git.vsh"],
+  functions: ["register-git-completions"],
+  vars: []
+}

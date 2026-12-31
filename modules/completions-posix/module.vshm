@@ -1,0 +1,7 @@
+export module {
+  name: "completions-posix",
+  version: "0.1.0",
+  files: ["posix.vsh"],
+  functions: ["register-posix-completions"],
+  vars: []
+}
