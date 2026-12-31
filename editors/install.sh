@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VaelShell (.vsh/.vshm) editor integrations installer (Bash).
+# VaelShell (.vsh/.vash/.vshm) editor integrations installer (Bash).
 #
 # Installs the in-tree editor files from this repository checkout into
 # per-editor config/extension directories (XDG / OS-native paths).
@@ -458,7 +458,7 @@ print_hint() {
       log "$1: restart $1 (or reopen the file) to pick up filetype/syntax detection."
       ;;
     ttt)
-      log "ttt: restart TTT and reopen a .vsh/.vshm file to verify highlighting."
+      log "ttt: restart TTT and reopen a .vsh/.vash/.vshm file to verify highlighting."
       ;;
   esac
 }

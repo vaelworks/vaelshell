@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  VaelShell (.vsh/.vshm) editor integrations installer (PowerShell).
+  VaelShell (.vsh/.vash/.vshm) editor integrations installer (PowerShell).
 
 .DESCRIPTION
   Installs the in-tree editor files from this repository checkout into
@@ -428,7 +428,7 @@ function Show-Hint {
     'fresh' { Write-Output 'fresh: restart Fresh to pick up the vaelshell-fresh language package.' }
     'neovim' { Write-Output 'neovim: restart neovim (or reopen the file) to pick up filetype/syntax detection.' }
     'vim' { Write-Output 'vim: restart vim (or reopen the file) to pick up filetype/syntax detection.' }
-    'ttt' { Write-Output 'ttt: restart TTT and reopen a .vsh/.vshm file to verify highlighting.' }
+    'ttt' { Write-Output 'ttt: restart TTT and reopen a .vsh/.vash/.vshm file to verify highlighting.' }
     default { }
   }
 }

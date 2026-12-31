@@ -1,10 +1,10 @@
 # VaelShell (`vsh`) for Emacs 29+
 
-A `treesit`-based major mode for VaelShell (`.vsh`, `.vshm`) in Emacs 29+, with optional LSP via the built-in `eglot` client and the `vsh lsp` server. Highlighting comes from the standalone Tree-sitter grammar in [`editors/tree-sitter/`](../tree-sitter/) (`vaelworks/tree-sitter-vaelshell`); until that grammar is installed the mode falls back to a small regexp font-lock table.
+A `treesit`-based major mode for VaelShell (`.vsh`, `.vash`, `.vshm`) in Emacs 29+, with optional LSP via the built-in `eglot` client and the `vsh lsp` server. Highlighting comes from the standalone Tree-sitter grammar in [`editors/tree-sitter/`](../tree-sitter/) (`vaelworks/tree-sitter-vaelshell`); until that grammar is installed the mode falls back to a small regexp font-lock table.
 
 ## Contents
 
-- `vaelshell-ts-mode.el` — the mode: registers the `vaelshell` Tree-sitter grammar source, defines `vaelshell-ts-mode` (`//` line comments and `/* ... */` block comments, Tree-sitter font-lock rules, regexp fallback), maps `\.vshm?$` files and `vsh` shebang scripts to it, and (optionally, only when `eglot` is loaded) registers `("vsh" "lsp")` in `eglot-server-programs`.
+- `vaelshell-ts-mode.el` — the mode: registers the `vaelshell` Tree-sitter grammar source, defines `vaelshell-ts-mode` (`//` line comments and `/* ... */` block comments, Tree-sitter font-lock rules, regexp fallback), maps `\.v\(a?sh\|shm\)\'` files and `vsh` shebang scripts to it, and (optionally, only when `eglot` is loaded) registers `("vsh" "lsp")` in `eglot-server-programs`.
 
 ## Prerequisites
 
@@ -32,7 +32,7 @@ ln -s "$PWD/editors/emacs/vaelshell-ts-mode.el" ~/.config/emacs/lisp/vaelshell-t
 (require 'vaelshell-ts-mode)
 ```
 
-Opening a `.vsh` or `.vshm` file (or an extensionless file with `#!/usr/bin/env vsh` in its first line, via `interpreter-mode-alist`) now activates `vaelshell-ts-mode`.
+Opening a `.vsh`, `.vash`, or `.vshm` file (or an extensionless file with `#!/usr/bin/env vsh` in its first line, via `interpreter-mode-alist`) now activates `vaelshell-ts-mode`.
 
 ## Install the Tree-sitter grammar
 

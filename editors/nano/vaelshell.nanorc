@@ -1,6 +1,6 @@
-# VaelShell (.vsh, .vshm) syntax highlighting for GNU Nano.
+# VaelShell (.vsh, .vash, .vshm) syntax highlighting for GNU Nano.
 # Install: include "~/.nano/vaelshell.nanorc" in ~/.nanorc (see README.md).
-syntax "vaelshell" "\.vshm?$"
+syntax "vaelshell" "\.(vsh|vash|vshm)$"
 header "^#!.*\bvsh\b"
 comment "//"
 

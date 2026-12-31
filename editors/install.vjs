@@ -1,4 +1,4 @@
-// VaelShell (.vsh/.vshm) editor integrations installer (VaelJS).
+// VaelShell (.vsh/.vash/.vshm) editor integrations installer (VaelJS).
 //
 // Installs the in-tree editor files from this repository checkout into
 // per-editor config/extension directories (XDG / OS-native paths).
@@ -510,7 +510,7 @@ function printHint(editor, cfg) {
       console.log(`${editor}: restart ${editor} (or reopen the file) to pick up filetype/syntax detection.`);
       break;
     case "ttt":
-      console.log("ttt: restart TTT and reopen a .vsh/.vshm file to verify highlighting.");
+      console.log("ttt: restart TTT and reopen a .vsh/.vash/.vshm file to verify highlighting.");
       break;
     default:
       break;

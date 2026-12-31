@@ -12,7 +12,7 @@ args = ["lsp"]
 [[language]]
 name = "vaelshell"
 scope = "source.vsh"
-file-types = ["vsh", "vshm"]
+file-types = ["vsh", "vash", "vshm"]
 shebangs = ["vsh"]
 comment-token = "//"
 grammar = "vaelshell"

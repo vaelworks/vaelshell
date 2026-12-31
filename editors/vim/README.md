@@ -1,13 +1,13 @@
 # VaelShell (`vsh`) for classic Vim
 
-Editor support for VaelShell (`.vsh`, `.vshm`) in classic Vim: filetype
+Editor support for VaelShell (`.vsh`, `.vash`, `.vshm`) in classic Vim: filetype
 detection, syntax highlighting, and comment/indent settings — in pure
 Vimscript, with no Lua dependency, so it works in every Vim version
 that has a syntax engine.
 
 ## Contents
 
-- `ftdetect/vaelshell.vim` — maps `*.vsh`/`*.vshm` and the
+- `ftdetect/vaelshell.vim` — maps `*.vsh`/`*.vash`/`*.vshm` and the
   `^#!.*\bvsh\b` shebang (e.g. `#!/usr/bin/env vsh`; written in
   Vimscript regex as `^#!.*\<vsh\>`, since `\b` means a literal
   backspace in Vim whereas `\<`/`\>` are its word boundaries) to the
@@ -45,7 +45,7 @@ editors/install.sh vim
 editors/install.sh --dry-run vim   # preview the exact paths first
 ```
 
-Restart Vim and open a `.vsh`/`.vshm` file (or a script whose first
+Restart Vim and open a `.vsh`/`.vash`/`.vshm` file (or a script whose first
 line is `#!/usr/bin/env vsh`) to verify highlighting. To uninstall,
 delete the three `vaelshell.vim` files again, or run
 `editors/install.sh --uninstall vim`.
@@ -89,7 +89,7 @@ endif
 
 Either way the server spawned is `vsh lsp` (so `vsh` must be on your
 `PATH`), providing diagnostics, completions, hover, and document
-symbols for `.vsh`/`.vshm` files.
+symbols for `.vsh`/`.vash`/`.vshm` files.
 
 ## A note on `vi`, `nvi`, and BusyBox `vi`
 

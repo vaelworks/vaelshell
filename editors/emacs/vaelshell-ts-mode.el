@@ -9,7 +9,7 @@
 ;;; Commentary:
 
 ;; A lightweight major mode for VaelShell (`vsh`) scripts (`.vsh`,
-;; `.vshm`) for Emacs 29+ built on the built-in `treesit' and `eglot'
+;; `.vash`, `.vshm`) for Emacs 29+ built on the built-in `treesit' and `eglot'
 ;; support.
 ;;
 ;; Grammar: the registration below points `treesit' at
@@ -151,8 +151,8 @@ font-lock otherwise), and `eglot' support via `vsh lsp'."
     (when settings
       (setq-local treesit-font-lock-settings settings))))
 
-;; `.vsh'/`.vshm' files, and extensionless scripts run via `vsh'.
-(add-to-list 'auto-mode-alist '("\\.vshm?\\'" . vaelshell-ts-mode))
+;; `.vsh'/`.vash'/`.vshm' files, and extensionless scripts run via `vsh'.
+(add-to-list 'auto-mode-alist '("\\.v\\(a?sh\\|shm\\)\\'" . vaelshell-ts-mode))
 (add-to-list 'interpreter-mode-alist '("vsh" . vaelshell-ts-mode))
 
 ;; Optional LSP: register ("vsh" "lsp") with eglot when it is loaded.

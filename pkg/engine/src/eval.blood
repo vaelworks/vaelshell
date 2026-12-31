@@ -1497,10 +1497,14 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             // 2. Fallback: single-file module in modules dir or local path
             let candidates: Vec<str> = [
                 std.path.join(std.path.join(mod_dir, path), "mod.vsh"),
+                std.path.join(std.path.join(mod_dir, path), "mod.vash"),
                 std.path.join(std.path.join(mod_dir, path), "index.vsh"),
+                std.path.join(std.path.join(mod_dir, path), "index.vash"),
                 std.path.join(mod_dir, "${path}.vsh"),
+                std.path.join(mod_dir, "${path}.vash"),
                 ev.resolve_user_path(path),
                 ev.resolve_user_path("${path}.vsh"),
+                ev.resolve_user_path("${path}.vash"),
             ]
             let found_path = ""
             for cand in candidates {

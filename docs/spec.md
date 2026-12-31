@@ -13,7 +13,7 @@ It builds on the portable execution lessons of `neotales/blood/lib/exec_script` 
 - **Portable without pretending to be Bash:** Builtins and external tools resolve predictably; POSIX fallback commands exist for Windows/minimal hosts without shadowing real tools on Unix.
 
 ### Roadmap
-1. **Milestone 1 — Script Runner & Checker:** `.vsh` lexer, parser, static checker (`vsh check`), interpreter (`vsh run`, `vsh -c`), builtins, JSON/YAML/TOML, `neotales.exec`/`env`/`dotenv`.
+1. **Milestone 1 — Script Runner & Checker:** `.vsh`/`.vash` lexer, parser, static checker (`vsh check`), interpreter (`vsh run`, `vsh -c`), builtins, JSON/YAML/TOML, `neotales.exec`/`env`/`dotenv`. Script files use the `.vsh` or `.vash` extension (`.vash` avoids collisions with shader and V scripts); module manifests keep the `.vshm` extension.
 2. **Milestone 2 — Interactive REPL:** Interactive prompt, history, completion (`@tab`, `register-completer`, `complete-line`, `vsh complete`, REPL Tab/history), job control, signals.
 3. **Milestone 3 — Package Manager & Help Docs:** Git / `github.com`-first package manager (`vsh.toml`, `vsh.lock`) and auto-generated `--help` from function attributes/doc comments.
 
@@ -550,7 +550,7 @@ let plain = unprotect($blob, --key "k")                                     // b
 
 ## 9. Modules (`module.vshm`) & Package Manager (`vsh pkg`)
 
-A VaelShell module is a directory with a `module.vshm` manifest and one or more flat `.vsh` files:
+A VaelShell module is a directory with a `module.vshm` manifest and one or more flat `.vsh`/`.vash` files:
 
 ```vsh
 // module.vshm
@@ -587,7 +587,7 @@ A `module.vshm` manifest may declare dependencies under `dep`, `deps`, or `depen
 When a module is imported, `vsh` validates `std` engine version constraints against the current engine version (`$host.version.SEMVER`), resolves `git`/`github` dependencies to the highest installed SemVer matching `version`, loads `path` dependencies relative to `module.vshm`, and detects circular dependencies.
 
 ### Visibility Rules (Manifest + `export` Keyword)
-- Inside `.vsh` files, `export fn`, `export let`, `export var`, and `export const` mark public symbols; plain `fn`/`let`/`var` stay private to the module (shared across files listed in `files`).
+- Inside `.vsh`/`.vash` files, `export fn`, `export let`, `export var`, and `export const` mark public symbols; plain `fn`/`let`/`var` stay private to the module (shared across files listed in `files`).
 - If `module.vshm` specifies `functions: [...]` or `vars: [...]`, those lists act as the strict public allowlist (`"*"` exports all functions/vars in `files`).
 - If `functions` or `vars` is omitted (or empty), all `export fn` / `export let`/`var`/`const` items from `files` are exported automatically.
 
@@ -616,7 +616,7 @@ import std/ansi                           // std/* always ships with vsh (works 
 import std/json@^0.1.0                    // validates current vsh engine SemVer against ^0.1.0
 ```
 
-`import <name>` resolves in order: (1) built-in `std/*` modules (validating `@<range>` against `$host.version.SEMVER` when specified), (2) `<modules_dir>/<name>@<ver>/module.vshm` (exact match, highest installed SemVer satisfying `@<range>`, or latest SemVer `<name>@*`), (3) local `<name>/module.vshm`, and (4) local `.vsh` files.
+`import <name>` resolves in order: (1) built-in `std/*` modules (validating `@<range>` against `$host.version.SEMVER` when specified), (2) `<modules_dir>/<name>@<ver>/module.vshm` (exact match, highest installed SemVer satisfying `@<range>`, or latest SemVer `<name>@*`), (3) local `<name>/module.vshm`, and (4) local `.vsh`/`.vash` files (`mod.vsh`/`mod.vash`, `index.vsh`/`index.vash`, or `<name>.vsh`/`<name>.vash`).
 
 ---
 
@@ -635,20 +635,20 @@ import std/json@^0.1.0                    // validates current vsh engine SemVer
 
 ### File lookup order (first existing regular file wins, per level)
 
-- **Login profile** (only for login shells, unless `--no-profile`): optional system `<sys>/profile.vsh`, then `<sys>/profile`; then user `<config>/profile.vsh`, `<config>/profile`, `~/.profile.vsh`.
-- **Interactive rc** (interactive shells, unless `--no-rc`): optional system `<sys>/vshrc.vsh`, `<sys>/vshrc.sh`, `<sys>/vshrc`; then user `<config>/vshrc.vsh`, `<config>/vshrc.sh`, `~/.vshrc`. With `--rc <file>`, that file is sourced instead of the lookup (an unreadable `--rc` file is reported on stderr without aborting).
-- **Logout** (login shells only, on clean exit, unless `--no-profile`): first existing of `<config>/logout.vsh`, `<config>/logout`, `~/.logout.vsh`.
+- **Login profile** (only for login shells, unless `--no-profile`): optional system `<sys>/profile.vsh`, then `<sys>/profile.vash`, then `<sys>/profile`; then user `<config>/profile.vsh`, `<config>/profile.vash`, `<config>/profile`, `~/.profile.vsh`, `~/.profile.vash`.
+- **Interactive rc** (interactive shells, unless `--no-rc`): optional system `<sys>/vshrc.vsh`, `<sys>/vshrc.vash`, `<sys>/vshrc.sh`, `<sys>/vshrc`; then user `<config>/vshrc.vsh`, `<config>/vshrc.vash`, `<config>/vshrc.sh`, `~/.vshrc`. With `--rc <file>`, that file is sourced instead of the lookup (an unreadable `--rc` file is reported on stderr without aborting).
+- **Logout** (login shells only, on clean exit, unless `--no-profile`): first existing of `<config>/logout.vsh`, `<config>/logout.vash`, `<config>/logout`, `~/.logout.vsh`, `~/.logout.vash`.
 
 Each startup file runs in the current evaluator with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at it (restored afterwards); errors are reported on stderr and never crash the shell. System-level and user-level files both run when present (system first, then user).
 
-**Scripts stay clean by default (profile/global rc):** `vsh <file.vsh>` and `vsh -c ...` load neither profile nor the global interactive rc unless `--login` or `--rc <file>` is passed explicitly. Directory-scoped `.vshrc` files are considered for scripts and `-c` too, but only load when trusted (see the trust policy below) unless `--no-rc`, `--no-profile`, or `--clean` is used.
+**Scripts stay clean by default (profile/global rc):** `vsh <file.vsh|.vash>` and `vsh -c ...` load neither profile nor the global interactive rc unless `--login` or `--rc <file>` is passed explicitly. Directory-scoped `.vshrc` files are considered for scripts and `-c` too, but only load when trusted (see the trust policy below) unless `--no-rc`, `--no-profile`, or `--clean` is used.
 
 ### Directory-scoped `.vshrc` files (direnv-style)
 
 On startup and on every directory change (`cd`, `pushd`, `popd`), `vsh` synchronizes a stack of directory-scoped `.vshrc` layers with the current directory:
 
 - **Discovery:** all ancestor directories of the cwd, from the filesystem root down to the cwd itself, are checked outermost-first; every directory containing a regular `.vshrc` file contributes one layer. The home directory itself is skipped, so `~/.vshrc` remains the user-global interactive rc rather than a project overlay.
-- **Loading:** newly applicable layers are sourced outermost → innermost, on top of any login profile / interactive rc, with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at the `.vshrc` while it runs (errors are reported on stderr without aborting). This applies to the interactive REPL, `vsh <file.vsh>` / `vsh run <file.vsh>`, and `vsh -c ...` alike — a child directory inherits its ancestors' layers, and the innermost layer wins on conflicts.
+- **Loading:** newly applicable layers are sourced outermost → innermost, on top of any login profile / interactive rc, with `$SCRIPT_FILE`/`$SCRIPT_DIR` pointing at the `.vshrc` while it runs (errors are reported on stderr without aborting). This applies to the interactive REPL, `vsh <file.vsh|.vash>` / `vsh run <file.vsh|.vash>`, and `vsh -c ...` alike — a child directory inherits its ancestors' layers, and the innermost layer wins on conflicts.
 - **Unloading:** when a directory (or branch) is left, its layers unload innermost-first (LIFO). Everything the `.vshrc` changed — exported environment variables, variables, functions, aliases, and completers registered with `register-completer` — is rolled back to its pre-load state: keys it added are removed, and keys it shadowed get their previous values back. Moving into a child or sibling subdirectory keeps the common ancestor layers loaded and only loads/unloads the differing tail of the chain. A project `.vshrc` can thus register project-specific CLI/function completers that cleanly unload on `cd` out.
 - **Opt-out:** directory `.vshrc` loading/unloading is skipped entirely while `--no-rc`/`--norc`, `--no-profile`/`--noprofile`, or `--clean` (both) is active.
 - **Trust:** before a directory `.vshrc` is sourced, its SHA-256 (pure-Blood `sha256_hex`) must be trusted — see below. Untrusted layers are recorded as empty layers (nothing sourced, nothing to roll back) so the layer stack stays consistent.
@@ -777,6 +777,6 @@ vsh --login script.vsh # script that explicitly opts into profile loading
 ## 12. TODO / Planned Security & Features
 
 - [ ] **Code signing & signed-only execution policy:**
-  - Sign individual `.vsh` scripts and `module.vshm` module bundles (verifying `module.vshm` + all listed `files`).
+  - Sign individual `.vsh`/`.vash` scripts and `module.vshm` module bundles (verifying `module.vshm` + all listed `files`).
   - Enforce a signed-only execution policy (e.g. `AllSigned` / `--require-signed` / system policy config) that refuses to run or `import`/`source` any unsigned or tampered script/module.
   - Trusted public-key / keyring management (`vsh sign ...`), backed by audited cryptography (do not rely on Blood's pre-alpha unaudited `std.crypto`). (The SHA-256 `.vshrc` trust store in §10 is implemented as a stop-gap, not code signing.)

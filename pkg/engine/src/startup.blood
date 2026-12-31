@@ -1145,12 +1145,12 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
 /// Runs the login profile and interactive rc startup files for this evaluator.
 ///
 /// - Login profile (only when `is_login && !no_profile`): first existing
-///   system `<sys>/profile.vsh`|`profile`, then first existing user
-///   `<config>/profile.vsh`, `<config>/profile`, `~/.profile.vsh`.
+///   system `<sys>/profile.vsh`|`profile.vash`|`profile`, then first existing user
+///   `<config>/profile.vsh`|`profile.vash`|`profile`, `~/.profile.vsh`|`~/.profile.vash`.
 /// - Interactive rc (when `(is_interactive && !no_rc) || custom_rc` set):
 ///   `custom_rc` if given (error reported cleanly when unreadable), else
-///   first existing system `<sys>/vshrc.vsh`|`vshrc.sh`|`vshrc`, then first
-///   existing user `<config>/vshrc.vsh`, `<config>/vshrc.sh`, `~/.vshrc`.
+///   first existing system `<sys>/vshrc.vsh`|`vshrc.vash`|`vshrc.sh`|`vshrc`, then first
+///   existing user `<config>/vshrc.vsh`|`vshrc.vash`, `<config>/vshrc.sh`, `~/.vshrc`.
 ///
 /// Scripts are clean by default: neither file loads unless the matching
 /// flags are set. Errors in a startup file are reported and never abort.
@@ -1169,6 +1169,7 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
     if ev.is_login && !ev.no_profile {
         let sys_profile = ev.first_existing_startup_file([
             std.path.join(sys_dir.clone(), "profile.vsh"),
+            std.path.join(sys_dir.clone(), "profile.vash"),
             std.path.join(sys_dir.clone(), "profile"),
         ])
         if !sys_profile.is_empty() {
@@ -1176,8 +1177,10 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
         }
         let user_profile = ev.first_existing_startup_file([
             std.path.join(config_dir.clone(), "profile.vsh"),
+            std.path.join(config_dir.clone(), "profile.vash"),
             std.path.join(config_dir.clone(), "profile"),
             std.path.join(home.clone(), ".profile.vsh"),
+            std.path.join(home.clone(), ".profile.vash"),
         ])
         if !user_profile.is_empty() {
             ev.source_startup_file(user_profile)
@@ -1196,6 +1199,7 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
         } else {
             let sys_rc = ev.first_existing_startup_file([
                 std.path.join(sys_dir.clone(), "vshrc.vsh"),
+                std.path.join(sys_dir.clone(), "vshrc.vash"),
                 std.path.join(sys_dir.clone(), "vshrc.sh"),
                 std.path.join(sys_dir.clone(), "vshrc"),
             ])
@@ -1204,6 +1208,7 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
             }
             let user_rc = ev.first_existing_startup_file([
                 std.path.join(config_dir.clone(), "vshrc.vsh"),
+                std.path.join(config_dir.clone(), "vshrc.vash"),
                 std.path.join(config_dir.clone(), "vshrc.sh"),
                 std.path.join(home.clone(), ".vshrc"),
             ])
@@ -1217,7 +1222,7 @@ pub fn Evaluator.run_startup_files(mut ev: Evaluator) needs { std.sys.Fs, std.sy
 }
 
 /// Runs the logout file for a login shell on clean exit: first existing of
-/// `<config>/logout.vsh`, `<config>/logout`, `~/.logout.vsh`. No-op unless
+/// `<config>/logout.vsh`, `<config>/logout.vash`, `<config>/logout`, `~/.logout.vsh`, `~/.logout.vash`. No-op unless
 /// `is_login && !no_profile`. Errors are reported, never fatal.
 pub fn Evaluator.run_logout_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client } {
     if !ev.is_login || ev.no_profile {
@@ -1227,8 +1232,10 @@ pub fn Evaluator.run_logout_files(mut ev: Evaluator) needs { std.sys.Fs, std.sys
     let home = startup_home_dir(ev.env_vars.clone())
     let logout_file = ev.first_existing_startup_file([
         std.path.join(config_dir.clone(), "logout.vsh"),
+        std.path.join(config_dir.clone(), "logout.vash"),
         std.path.join(config_dir.clone(), "logout"),
         std.path.join(home.clone(), ".logout.vsh"),
+        std.path.join(home.clone(), ".logout.vash"),
     ])
     if !logout_file.is_empty() {
         ev.source_startup_file(logout_file)

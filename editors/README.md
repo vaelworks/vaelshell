@@ -1,6 +1,6 @@
 # VaelShell (`vsh`) editor integrations
 
-Editor support for VaelShell (`.vsh`, `.vshm`) across many editors:
+Editor support for VaelShell (`.vsh`, `.vash`, `.vshm`) across many editors:
 syntax highlighting (TextMate / Sublime Syntax / Tree-sitter / Vim
 syntax / Nano / Emacs), filetype detection, and LSP via `vsh lsp`
 (diagnostics, completions, hover, document symbols) wherever the
@@ -149,7 +149,7 @@ Runtime notes:
 | [`emacs/`](emacs/) | Emacs 29+ | `$XDG_CONFIG_HOME/emacs/lisp/vaelshell-ts-mode.el` (or `~/.emacs.d/lisp/`) | `treesit` mode + optional `eglot`/`vsh lsp` |
 | [`zed/`](zed/) (submodule) | Zed | `$XDG_CONFIG_HOME/zed/extensions/work/vaelshell` (or *Install Dev Extension* → `editors/zed`) | Dev-extension manifest + language config |
 | [`jetbrains/`](jetbrains/) (in-tree guide) | JetBrains IDEs | `$XDG_DATA_HOME/vaelshell/jetbrains-textmate-bundle` (Windows `%LOCALAPPDATA%\vaelshell\jetbrains-textmate-bundle`), then add that exact path under *Settings → Editor → TextMate Bundles* | Built-in TextMate Bundles pointed at the VS Code bundle; LSP via LSP4IJ |
-| [`openidea/`](openidea/) (submodule) | OpenIDEA ([`vaelworks/openidea-vaelshell`](https://github.com/vaelworks/openidea-vaelshell)) | Linked locally via `openidea-plugin link` from this checkout (or packaged as a `.oiplugin` for [`l0ng-ai/openidea-plugins`](https://github.com/l0ng-ai/openidea-plugins)) — not installed by copying loose files | Language definition (`.vsh`/`.vshm` + `vsh` shebang), `vsh lsp` wiring, snippets, and file templates; standalone repo consumed as the `editors/openidea` submodule (one of eight editor submodules) |
+| [`openidea/`](openidea/) (submodule) | OpenIDEA ([`vaelworks/openidea-vaelshell`](https://github.com/vaelworks/openidea-vaelshell)) | Linked locally via `openidea-plugin link` from this checkout (or packaged as a `.oiplugin` for [`l0ng-ai/openidea-plugins`](https://github.com/l0ng-ai/openidea-plugins)) — not installed by copying loose files | Language definition (`.vsh`/`.vash`/`.vshm` + `vsh` shebang), `vsh lsp` wiring, snippets, and file templates; standalone repo consumed as the `editors/openidea` submodule (one of eight editor submodules) |
 
 Each linked directory's README has the full manual setup (settings,
 LSP wiring, troubleshooting) for that editor.

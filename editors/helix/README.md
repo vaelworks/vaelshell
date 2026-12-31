@@ -1,10 +1,10 @@
 # VaelShell (`vsh`) for Helix
 
-Tree-sitter syntax highlighting and LSP support for VaelShell (`.vsh`, `.vshm`) in [Helix](https://helix-editor.com), reusing the standalone Tree-sitter grammar in [`editors/tree-sitter/`](../tree-sitter/) (`vaelworks/tree-sitter-vaelshell`) and the `vsh lsp` server.
+Tree-sitter syntax highlighting and LSP support for VaelShell (`.vsh`, `.vash`, `.vshm`) in [Helix](https://helix-editor.com), reusing the standalone Tree-sitter grammar in [`editors/tree-sitter/`](../tree-sitter/) (`vaelworks/tree-sitter-vaelshell`) and the `vsh lsp` server.
 
 ## Contents
 
-- `languages.toml` — ready-to-merge Helix config: the `vaelshell` language (`vsh`/`vshm` file-types, `vsh` shebang, `//` comment-token), the `vaelshell-lsp` language server (`vsh lsp`), and the `vaelshell` grammar pinned to `vaelworks/tree-sitter-vaelshell` at rev `3860f06c699d2eafa66b967ecfacea210a6c7c4a`.
+- `languages.toml` — ready-to-merge Helix config: the `vaelshell` language (`vsh`/`vash`/`vshm` file-types, `vsh` shebang, `//` comment-token), the `vaelshell-lsp` language server (`vsh lsp`), and the `vaelshell` grammar pinned to `vaelworks/tree-sitter-vaelshell` at rev `3860f06c699d2eafa66b967ecfacea210a6c7c4a`.
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ args = ["lsp"]
 [[language]]
 name = "vaelshell"
 scope = "source.vsh"
-file-types = ["vsh", "vshm"]
+file-types = ["vsh", "vash", "vshm"]
 shebangs = ["vsh"]
 comment-token = "//"
 grammar = "vaelshell"
@@ -60,6 +60,6 @@ mkdir -p ~/.config/helix/runtime/queries/vaelshell
 cp editors/tree-sitter/queries/highlights.scm ~/.config/helix/runtime/queries/vaelshell/highlights.scm
 ```
 
-Restart Helix and open a `.vsh`/`.vshm` file (or a `#!/usr/bin/env vsh` script) to verify highlighting; `vsh lsp` then provides diagnostics, completions, hover, and document symbols.
+Restart Helix and open a `.vsh`/`.vash`/`.vshm` file (or a `#!/usr/bin/env vsh` script) to verify highlighting; `vsh lsp` then provides diagnostics, completions, hover, and document symbols.
 
 > To move to a newer grammar rev, bump `rev` in `[[grammar]]`, re-run `hx --grammar fetch && hx --grammar build`, and re-copy `highlights.scm` from the updated [`editors/tree-sitter/`](../tree-sitter/) submodule.

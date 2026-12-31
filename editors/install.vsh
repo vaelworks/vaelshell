@@ -1,5 +1,5 @@
 #!/usr/bin/env vsh
-# VaelShell (.vsh/.vshm) editor integrations installer (VaelShell).
+# VaelShell (.vsh/.vash/.vshm) editor integrations installer (VaelShell).
 #
 # Installs the in-tree editor files from this repository checkout into
 # per-editor config/extension directories (XDG / OS-native paths).
@@ -372,7 +372,7 @@ fn print-hint(editor: string) {
   } else if ($editor == "vim") {
     println "vim: restart vim (or reopen the file) to pick up filetype/syntax detection."
   } else if ($editor == "ttt") {
-    println "ttt: restart TTT and reopen a .vsh/.vshm file to verify highlighting."
+    println "ttt: restart TTT and reopen a .vsh/.vash/.vshm file to verify highlighting."
   }
 }
 

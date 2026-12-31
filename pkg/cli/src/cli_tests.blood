@@ -261,3 +261,35 @@ test "cli runtime errors print stack trace in text and json modes" {
         assert !err2.contains("\"trace\":[]")
     }
 }
+
+test "cli vsh test discovers *_test.vash and .test.vash; check/run accept .vash" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/work/tash")?
+        std.sys.write_text("/work/tash/sample_test.vash", "import std/assert\ntest \"alpha passes\" { assert-ok(true) }\n")?
+        std.sys.write_text("/work/tash/other.test.vash", "import std/assert\ntest \"beta passes\" { assert-ok(true) }\n")?
+        std.sys.write_text("/work/tash/prog.vash", "println \"ran-vash\"\n")?
+
+        let code = run_cli(["test", "--json", "--clean", "/work/tash"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("\"passed\":2")
+        assert out.contains("\"failed\":0")
+        assert out.contains("/work/tash/sample_test.vash")
+        assert out.contains("/work/tash/other.test.vash")
+        assert out.contains("\"name\":\"alpha passes\"")
+        assert out.contains("\"name\":\"beta passes\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let code_check = run_cli(["check", "/work/tash/prog.vash", "--json"])
+        assert code_check == 0u8
+        let check_out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert check_out.contains("\"ok\":true")
+        assert check_out.contains("\"file\":\"/work/tash/prog.vash\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let code_run = run_cli(["--clean", "run", "/work/tash/prog.vash"])
+        assert code_run == 0u8
+        let run_out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert run_out.contains("ran-vash")
+    }
+}

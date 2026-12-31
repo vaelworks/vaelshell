@@ -1,6 +1,6 @@
 # VaelShell (`vsh`) for JetBrains IDEs
 
-Syntax highlighting and LSP support for VaelShell (`.vsh`, `.vshm`) in JetBrains IDEs — IntelliJ IDEA, Rider, WebStorm, CLion, GoLand, RustRover, and PyCharm. No JetBrains-specific grammar or server is needed: both pieces reuse what already ships in this repo.
+Syntax highlighting and LSP support for VaelShell (`.vsh`, `.vash`, `.vshm`) in JetBrains IDEs — IntelliJ IDEA, Rider, WebStorm, CLion, GoLand, RustRover, and PyCharm. No JetBrains-specific grammar or server is needed: both pieces reuse what already ships in this repo.
 
 - **Highlighting:** the built-in **TextMate Bundles** plugin, pointed at [`editors/vscode/`](../vscode/).
 - **LSP:** the **LSP4IJ** plugin, pointed at `vsh lsp`.
@@ -29,7 +29,7 @@ That directory's `package.json` already declares everything JetBrains needs:
 {
   "contributes": {
     "languages": [
-      { "id": "vaelshell", "extensions": [".vsh", ".vshm"], "firstLine": "^#!.*\\bvsh\\b" }
+      { "id": "vaelshell", "extensions": [".vsh", ".vash", ".vshm"], "firstLine": "^#!.*\\bvsh\\b" }
     ],
     "grammars": [
       { "language": "vaelshell", "scopeName": "source.vsh", "path": "./syntaxes/vaelshell.tmLanguage.json" }
@@ -38,7 +38,7 @@ That directory's `package.json` already declares everything JetBrains needs:
 }
 ```
 
-So `.vsh`/`.vshm` files (and `#!/usr/bin/env vsh` scripts) are highlighted directly from `editors/vscode/syntaxes/vaelshell.tmLanguage.json`.
+So `.vsh`/`.vash`/`.vshm` files (and `#!/usr/bin/env vsh` scripts) are highlighted directly from `editors/vscode/syntaxes/vaelshell.tmLanguage.json`.
 
 ## 2. LSP (LSP4IJ plugin)
 
@@ -49,9 +49,9 @@ Install **LSP4IJ** (by Red Hat) from **Settings/Preferences → Plugins → Mark
    - **Name:** `vaelshell-lsp` (any label you like)
    - **Command:** `vsh lsp` — or the absolute path to your `vsh` binary plus the `lsp` argument (e.g. `/path/to/vsh lsp`, or `C:\path\to\vsh.exe lsp` on Windows) if `vsh` is not on the IDE's `PATH`
    - **Working directory:** `$ProjectFileDir$` (the project root; leave the IDE default)
-3. **Mappings:** add the file extensions **`vsh`** and **`vshm`** (the mapping tab/section in the server dialog) so the server starts for `.vsh`/`.vshm` files.
-4. **OK / Apply**, then open a `.vsh` file. Use the server restart action (**Settings → Languages & Frameworks → Language Servers**, or the LSP4IJ status-bar widget) if you change the command later.
+3. **Mappings:** add the file extensions **`vsh`**, **`vash`**, and **`vshm`** (the mapping tab/section in the server dialog) so the server starts for `.vsh`/`.vash`/`.vshm` files.
+4. **OK / Apply**, then open a `.vsh`/`.vash` file. Use the server restart action (**Settings → Languages & Frameworks → Language Servers**, or the LSP4IJ status-bar widget) if you change the command later.
 
-`vsh lsp` provides **diagnostics, completions, hover, and document symbols** for `.vsh`/`.vshm` files — the same feature set (`completionProvider`, `hoverProvider`, published diagnostics, document symbols) exercised by the tests in `pkg/lsp/`.
+`vsh lsp` provides **diagnostics, completions, hover, and document symbols** for `.vsh`/`.vash`/`.vshm` files — the same feature set (`completionProvider`, `hoverProvider`, published diagnostics, document symbols) exercised by the tests in `pkg/lsp/`.
 
 > The steps above are identical in IntelliJ IDEA, Rider, WebStorm, CLion, GoLand, RustRover, and PyCharm; only the IDE name and some settings labels differ by version.
