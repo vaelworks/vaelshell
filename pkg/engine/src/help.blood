@@ -84,7 +84,7 @@ pub fn all_std_modules() -> Vec<str> {
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
-        "fs", "regex", "http", "env",
+        "fs", "regex", "http", "env", "checksum", "archive",
     ]
 }
 
@@ -184,7 +184,13 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
         return ["regex-match", "regex-find", "regex-find-all", "regex-replace", "regex-split"]
     }
     if mod_name == "http" {
-        return ["http-get", "http-post", "http-request"]
+        return ["http-get", "http-post", "http-request", "http-download"]
+    }
+    if mod_name == "checksum" {
+        return ["checksum-file", "checksum-verify", "checksum-create", "checksum-verify-file"]
+    }
+    if mod_name == "archive" {
+        return ["archive-list", "archive-extract", "archive-create"]
     }
     if mod_name == "env" {
         return ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend"]
@@ -610,6 +616,64 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     if name == "length" {
         return [builtin_param_record("value", "any", [], true, 0i64, false, "value whose length is taken")]
     }
+    if name == "checksum-file" {
+        return [
+            builtin_param_record("path", "string", [], true, 0i64, false, "file to hash (piped input binds here)"),
+            builtin_param_record("algo", "string", [], false, -1i64, true, "digest algorithm (default sha256; also sha512, sha384, sha1, md5, sha3-256, blake3, blake2b, blake2s)"),
+        ]
+    }
+    if name == "checksum-verify" {
+        return [
+            builtin_param_record("path", "string", [], true, 0i64, false, "file to hash (piped input binds here)"),
+            builtin_param_record("expected", "string", [], false, 1i64, false, "expected lowercase/uppercase hex digest"),
+            builtin_param_record("algo", "string", [], false, -1i64, true, "digest algorithm (default sha256)"),
+        ]
+    }
+    if name == "checksum-create" {
+        return [
+            builtin_param_record("paths", "string", [], true, 0i64, false, "files to hash (rest arguments; piped paths bind here)"),
+            builtin_param_record("algo", "string", [], false, -1i64, true, "digest algorithm (default sha256)"),
+            builtin_param_record("output", "string", [], false, -1i64, true, "also write the sums atomically to this file"),
+        ]
+    }
+    if name == "checksum-verify-file" {
+        return [
+            builtin_param_record("sums-file", "string", [], true, 0i64, false, "SHA256SUMS-style file to verify (piped input binds here)"),
+            builtin_param_record("dir", "string", [], false, -1i64, true, "base directory for relative entries (default: sums file directory)"),
+            builtin_param_record("algo", "string", [], false, -1i64, true, "digest algorithm (default sha256)"),
+        ]
+    }
+    if name == "archive-list" {
+        return [builtin_param_record("archive", "string", [], true, 0i64, false, "archive to list (piped input binds here; .zip/.tar/.tar.gz/.tgz/.tar.xz/.txz/.tar.zst/.tzst/.tar.bz2/.tbz2)")]
+    }
+    if name == "archive-extract" {
+        return [
+            builtin_param_record("archive", "string", [], true, 0i64, false, "archive to extract (piped input binds here)"),
+            builtin_param_record("dest", "string", [], false, 1i64, false, "destination directory"),
+            builtin_param_record("strip", "long", [], false, -1i64, true, "strip this many leading path components"),
+            builtin_param_record("overwrite", "bool", [], false, -1i64, true, "allow overwriting existing files"),
+        ]
+    }
+    if name == "archive-create" {
+        return [
+            builtin_param_record("output", "string", [], false, 0i64, false, "output archive path (format inferred from extension)"),
+            builtin_param_record("paths", "string", [], true, 1i64, false, "files/directories to add, walked recursively (piped paths bind here)"),
+        ]
+    }
+    if name == "http-download" {
+        return [
+            builtin_param_record("url", "string", [], true, 0i64, false, "http:// or https:// URL to download (piped input binds here)"),
+            builtin_param_record("dest", "string", [], false, 1i64, false, "destination file path"),
+            builtin_param_record("progress", "bool", [], false, -1i64, true, "show a progress line on stderr (default on when interactive)"),
+            builtin_param_record("no-progress", "bool", [], false, -1i64, true, "suppress the progress line"),
+            builtin_param_record("resume", "bool", [], false, -1i64, true, "resume from <dest>.part via HTTP Range when present"),
+            builtin_param_record("checksum", "string", [], false, -1i64, true, "expected hex digest verified before the file is moved into place"),
+            builtin_param_record("algo", "string", [], false, -1i64, true, "checksum algorithm (default sha256)"),
+            builtin_param_record("headers", "record", [], false, -1i64, true, "extra request headers"),
+            builtin_param_record("timeout", "duration", [], false, -1i64, true, "request timeout"),
+            builtin_param_record("max-redirects", "long", [], false, -1i64, true, "maximum redirects to follow (default 5; HTTPS->HTTP downgrades refused)"),
+        ]
+    }
     if name == "env-get" {
         return [
             builtin_param_record("name", "string", [], false, 0i64, false, "variable name ([A-Za-z_][A-Za-z0-9_]*)"),
@@ -652,6 +716,18 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 pub fn builtin_return_type(name: str) -> str {
     if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" {
         return "bool"
+    }
+    if name == "checksum-verify" {
+        return "bool"
+    }
+    if name == "checksum-file" || name == "checksum-create" {
+        return "string"
+    }
+    if name == "checksum-verify-file" || name == "archive-extract" || name == "archive-create" || name == "http-download" {
+        return "record"
+    }
+    if name == "archive-list" {
+        return "list"
     }
     if name == "env-get" {
         return "string"
@@ -887,7 +963,7 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
-    lines.push("  std/fs, std/regex, std/http, std/env")
+    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive")
     lines.push("OS Modules (top-level imports):")
     lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
@@ -1018,6 +1094,14 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "http-get" { return .Some("http-get <url> [--headers <record>] — GET over native Blood http (https via tls.Tls); {status, body, ok} record (std/http).") }
     if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
     if name == "http-request" { return .Some("http-request <method> <url> [--body <body>] [--headers <record>] — Arbitrary HTTP method over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
+    if name == "http-download" { return .Some("http-download <url> <dest> [--progress|--no-progress] [--resume] [--checksum <hex>] [--algo <a>] [--headers <record>] [--timeout <dur>] [--max-redirects <n>] — Download a file with native Blood http.Client (never curl): redirects followed (HTTPS->HTTP downgrade refused), Range resume from <dest>.part, optional checksum verified before moving into place; {status, bytes, path, resumed, ok} (std/http).") }
+    if name == "checksum-file" { return .Some("checksum-file <path> [--algo <a>] — Lowercase hex digest of a file (std/checksum; default sha256).") }
+    if name == "checksum-verify" { return .Some("checksum-verify <path> <expected> [--algo <a>] — True when the file digest matches (case-insensitive) (std/checksum).") }
+    if name == "checksum-create" { return .Some("checksum-create <paths...> [--algo <a>] [--output <file>] — '<hex>  <file>' lines for each path; --output writes them atomically (std/checksum).") }
+    if name == "checksum-verify-file" { return .Some("checksum-verify-file <sums-file> [--dir <dir>] [--algo <a>] — Verify a sums file; {ok, passed, failed, results:[{file, expected, actual, ok}]} (std/checksum).") }
+    if name == "archive-list" { return .Some("archive-list <archive> — [{path, size, is_dir}] for .zip/.tar/.tar.gz/.tgz/.tar.xz/.txz/.tar.zst/.tzst/.tar.bz2/.tbz2 (std/archive).") }
+    if name == "archive-extract" { return .Some("archive-extract <archive> <dest> [--strip <n>] [--overwrite] — Extract after rejecting any path traversal/symlink escape before writing; {extracted, dest} (std/archive).") }
+    if name == "archive-create" { return .Some("archive-create <output> <paths...> — Create an archive (format from <output> extension), walking directories recursively; {archive, entries} (std/archive).") }
     if name == "env-get" { return .Some("env-get <name> [--scope process|user|machine] [--file <path>] — Read an environment variable; string or null (std/env). Default --scope process reads only the current shell's in-memory environment (immediate, lost on exit). --scope user/machine reads the OS persistence store (see env-backend for the exact file/registry/plist and when changes take effect).") }
     if name == "env-set" { return .Some("env-set <name> <value> [--scope process|user|machine] [--file <path>] [--expand] — Set an environment variable; true (std/env). Default --scope process mutates ONLY this shell's in-memory environment ($$env.NAME and later child processes see it immediately; zero disk/registry side effects; lost on exit). --scope user persists per-user and --scope machine persists machine-wide (root/Administrator): Linux user=$$XDG_CONFIG_HOME/environment.d/90-vaelshell.conf (next systemd user login), Linux machine=/etc/environment via PAM (next login); Windows user=HKCU\\Environment / machine=HKLM\\...\\Environment + WM_SETTINGCHANGE broadcast (newly launched apps only); macOS user=~/Library/LaunchAgents/com.vaelworks.vaelshell.env.plist / machine=/Library/LaunchDaemons/... + launchctl setenv (apps launched afterwards; shell profiles untouched). Inspect with env-backend before writing.") }
     if name == "env-delete" { return .Some("env-delete <name> [--scope process|user|machine] [--file <path>] — Remove an environment variable; true if it was present (std/env). Default --scope process unsets only the in-memory environment. Alias: env-unset.") }

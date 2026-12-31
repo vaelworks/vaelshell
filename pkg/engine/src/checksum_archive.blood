@@ -1,0 +1,1443 @@
+namespace vaelshell.engine
+
+// `std/checksum`, `std/archive`, and `http-download` (`std/http`).
+//
+// Checksums delegate to `std.crypto` (md5/sha1/sha256/sha384/sha512/sha3-*
+// and shake) plus `std.hash` (blake2b/blake2s/blake3) — every digest
+// algorithm Blood 0.0.28 exposes. Archives use the native Blood `zip`,
+// `tar`, and `xz` packages plus `std.compress` gzip/zstd, so they behave
+// identically on Linux (glibc and static musl), macOS, and Windows with no
+// external tools. The one exception is bzip2: Blood 0.0.28 ships no pure
+// bzip2 codec, so `.tar.bz2`/`.tbz2` delegates to an external `tar -cjf` /
+// `tar -xjf` (after the same in-process path-traversal inspection of the
+// entry list). `http-download` uses the native `http.Client` (over
+// `tls.Tls`); no `curl` subprocess is ever spawned.
+
+// --- shared helpers --------------------------------------------------------
+
+/// Returns `true` for the `std/checksum` functions.
+pub fn is_checksum_builtin(name: str) -> bool {
+    name == "checksum-file" || name == "checksum-verify"
+        || name == "checksum-create" || name == "checksum-verify-file"
+}
+
+/// Returns `true` for the `std/archive` functions.
+pub fn is_archive_builtin(name: str) -> bool {
+    name == "archive-list" || name == "archive-extract" || name == "archive-create"
+}
+
+priv fn ca_fail(op: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "std/${op}: ${message}", trace: [] }
+}
+
+priv fn ca_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn ca_trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+priv fn ca_opt_value(opts: Vec<(str, Value)>, key: str) -> Option<Value> {
+    for o in opts.clone() {
+        if o.0 == key {
+            return .Some(o.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn ca_opt_present(opts: Vec<(str, Value)>, key: str) -> bool {
+    ca_opt_value(opts.clone(), key).is_some()
+}
+
+priv fn ca_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
+    match ca_opt_value(opts.clone(), key.clone()) {
+        .Some(v) => Value.is_truthy(v.clone()),
+        .None => false,
+    }
+}
+
+priv fn ca_opt_str(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    match ca_opt_value(opts.clone(), key.clone()) {
+        .Some(.Bool(_)) => .Some(""),
+        .Some(v) => .Some(Value.to_text(v)),
+        .None => .None,
+    }
+}
+
+priv fn ca_parse_long(s: str) -> i64 {
+    let t = ca_trim(s.clone())
+    let neg = false
+    let i = 0u64
+    let val = 0i64
+    if i < t.len() && t.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { -val } else { val }
+}
+
+priv fn ca_basename(path: str) -> str {
+    let p = path.clone()
+    while p.len() > 1u64 && (p.ends_with("/") || p.ends_with("\\")) {
+        p = p[0u64..(p.len() - 1u64)].clone()
+    }
+    let idx = 0i64
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            idx = i.to_i64() + 1i64
+        }
+    }
+    if idx <= 0i64 {
+        p.clone()
+    } else {
+        p[idx.to_u64()..p.len()].clone()
+    }
+}
+
+priv fn ca_read_bytes(op: str, resolved: str, display: str) -> Vec<u8> needs { std.sys.Fs } fails { VshError } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(resolved.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match got {
+        .Some(b) => b,
+        .None => fail ca_fail(op.clone(), "cannot read '${display}'"),
+    }
+}
+
+priv fn ca_write_bytes_atomic(resolved: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(resolved.clone()) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _mk: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let tmp = "${resolved}.tmp-vael"
+    let wrote: Option<()> = try { std.sys.Fs.write(tmp.clone(), data.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if wrote.is_none() {
+        return false
+    }
+    let renamed: Option<()> = try { std.sys.Fs.rename(tmp.clone(), resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if renamed.is_some() {
+        return true
+    }
+    let direct: Option<()> = try { std.sys.Fs.write(resolved.clone(), data.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if direct.is_some() {
+        let _rm: Option<()> = try { std.sys.Fs.remove(tmp.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        true
+    } else {
+        false
+    }
+}
+
+/// Normalizes a checksum algorithm name: lowercases it and strips `-`/`_`,
+/// so `SHA-256`, `sha_256`, and `sha256` all name the same digest. Unknown
+/// names normalize to their stripped form and are rejected by
+/// `ca_digest_vec`.
+pub fn ca_algo_normalize(algo: str) -> str {
+    let lowered = ca_lower(ca_trim(algo.clone()))
+    let out: Vec<u8> = []
+    for i in 0..lowered.len() {
+        let b = lowered.byte(i)
+        if b != 45u8 && b != 95u8 {
+            out.push(b)
+        }
+    }
+    let stripped = std.text.from_utf8_lossy(out)
+    if stripped == "blake2b512" {
+        return "blake2b"
+    }
+    if stripped == "blake2s256" {
+        return "blake2s"
+    }
+    stripped
+}
+
+priv fn ca_algo_from_opts(opts: Vec<(str, Value)>) -> str {
+    match ca_opt_str(opts.clone(), "algo") {
+        .Some(a) => {
+            let t = ca_trim(a.clone())
+            if t.is_empty() { "sha256".clone() } else { t }
+        },
+        .None => "sha256".clone(),
+    }
+}
+
+/// Computes the raw digest bytes of `data` under `algo` (any spelling
+/// accepted by `ca_algo_normalize`). Supported: md5, sha1, sha256, sha384,
+/// sha512, sha3_224/sha3_256/sha3_384/sha3_512, shake128/shake256 (32-byte
+/// output), blake2b (512), blake2s (256), and blake3. Fails on an
+/// unsupported algorithm name.
+pub fn ca_digest_vec(data: Vec<u8>, algo: str) -> Vec<u8> fails { VshError } {
+    let a = ca_algo_normalize(algo.clone())
+    if a == "md5" {
+        let d = std.crypto.md5(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..16u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha1" {
+        let d = std.crypto.sha1(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..20u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha256" {
+        let d = std.crypto.sha256(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..32u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha384" {
+        let d = std.crypto.sha384(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..48u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha512" {
+        let d = std.crypto.sha512(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..64u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha3224" {
+        let d = std.crypto.sha3_224(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..28u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha3256" {
+        let d = std.crypto.sha3_256(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..32u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha3384" {
+        let d = std.crypto.sha3_384(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..48u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "sha3512" {
+        let d = std.crypto.sha3_512(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..64u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "shake128" {
+        return std.crypto.shake128(data.clone(), 32u64)
+    }
+    if a == "shake256" {
+        return std.crypto.shake256(data.clone(), 32u64)
+    }
+    if a == "blake2b" {
+        let d = std.crypto.blake2b_512(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..64u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "blake2s" {
+        let d = std.crypto.blake2s_256(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..32u64 { out.push(d[i]) }
+        return out
+    }
+    if a == "blake3" {
+        let d = std.hash.blake3(data.clone())
+        let out: Vec<u8> = []
+        for i in 0..32u64 { out.push(d[i]) }
+        return out
+    }
+    fail ca_fail("checksum".clone(), "unsupported checksum algorithm '${algo}' (use sha256, sha512, sha384, sha1, md5, sha3-256, blake3, blake2b, or blake2s)")
+}
+
+/// Computes the lowercase hex digest of `data` under `algo`.
+pub fn ca_hash_hex(data: Vec<u8>, algo: str) -> str fails { VshError } {
+    hex_encode(ca_digest_vec(data.clone(), algo.clone())?)
+}
+
+priv fn ca_hex_eq(a: str, b: str) -> bool {
+    ca_lower(ca_trim(a.clone())) == ca_lower(ca_trim(b.clone()))
+}
+
+fn Evaluator.ca_file_digest(ev: Evaluator, op: str, resolved: str, display: str, algo: str) -> str needs { std.sys.Fs } fails { VshError } {
+    ev.sandbox_check_read(resolved.clone())?
+    let data = ca_read_bytes(op.clone(), resolved.clone(), display.clone())?
+    ca_hash_hex(data, algo.clone())?
+}
+
+// --- std/checksum ----------------------------------------------------------
+
+/// Evaluates a `std/checksum` function (call or command/pipeline form),
+/// honoring `--allow-dir` for reads and `--readonly-fs`/`--dry-run` for
+/// `checksum-create --output` writes.
+pub fn Evaluator.eval_checksum_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    let algo = ca_algo_from_opts(opts.clone())
+    if name == "checksum-file" {
+        let raw_path = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
+        if raw_path.is_empty() {
+            fail ca_fail(name.clone(), "checksum-file requires a path")
+        }
+        let resolved = ev.resolve_user_path(raw_path.clone())
+        return Value.Str(ev.ca_file_digest(name.clone(), resolved.clone(), raw_path.clone(), algo.clone())?)
+    }
+    if name == "checksum-verify" {
+        let raw_path = ""
+        let expected = ""
+        if piped_in.is_some() {
+            raw_path = Value.to_text(piped_in.clone() ?? Value.Null)
+            expected = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        } else {
+            raw_path = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+            expected = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+        }
+        if raw_path.is_empty() || expected.is_empty() {
+            fail ca_fail(name.clone(), "checksum-verify requires (path, expected-hex)")
+        }
+        let resolved = ev.resolve_user_path(raw_path.clone())
+        let actual = ev.ca_file_digest(name.clone(), resolved.clone(), raw_path.clone(), algo.clone())?
+        return Value.Bool(ca_hex_eq(actual.clone(), expected.clone()))
+    }
+    if name == "checksum-create" {
+        let paths: Vec<str> = []
+        match piped_in.clone() {
+            .Some(.List(xs)) => {
+                for x in xs.clone() {
+                    paths.push(Value.to_text(x.clone()))
+                }
+            },
+            .Some(pv) => paths.push(Value.to_text(pv)),
+            .None => (),
+        }
+        for v in vals.clone() {
+            paths.push(Value.to_text(v.clone()))
+        }
+        if paths.is_empty() {
+            fail ca_fail(name.clone(), "checksum-create requires at least one path")
+        }
+        let out_buf = std.bytes.Bytes.new()
+        for p in paths.clone() {
+            let resolved = ev.resolve_user_path(p.clone())
+            let hex = ev.ca_file_digest(name.clone(), resolved.clone(), p.clone(), algo.clone())?
+            out_buf.push_str(hex.clone())
+            out_buf.push_str("  ")
+            out_buf.push_str(p.clone())
+            out_buf.push_str("\n")
+        }
+        let text = out_buf.to_str() catch { std.Malformed { .. } => "" }
+        match ca_opt_str(opts.clone(), "output") {
+            .Some(out_raw) => {
+                let out_txt = ca_trim(out_raw.clone())
+                if !out_txt.is_empty() {
+                    let out_resolved = ev.resolve_user_path(out_txt.clone())
+                    if !ev.sandbox_check_write(out_resolved.clone(), "checksum-create ${out_txt}")? {
+                        if !ca_write_bytes_atomic(out_resolved.clone(), std.bytes.of_str(text.clone())) {
+                            fail ca_fail(name.clone(), "cannot write checksum file '${out_txt}'")
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        return Value.Str(text.clone())
+    }
+    // checksum-verify-file
+    let raw_sums = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
+    if raw_sums.is_empty() {
+        fail ca_fail(name.clone(), "checksum-verify-file requires a sums file")
+    }
+    let sums_resolved = ev.resolve_user_path(raw_sums.clone())
+    ev.sandbox_check_read(sums_resolved.clone())?
+    let sums_data = ca_read_bytes(name.clone(), sums_resolved.clone(), raw_sums.clone())?
+    let sums_text = std.text.from_utf8_lossy(sums_data.clone())
+    let base_dir = match ca_opt_str(opts.clone(), "dir") {
+        .Some(d) => {
+            let t = ca_trim(d.clone())
+            if t.is_empty() { std.path.parent(sums_resolved.clone()) catch { NotFound { .. } => ev.cwd.clone() } } else { ev.resolve_user_path(t.clone()) }
+        },
+        .None => std.path.parent(sums_resolved.clone()) catch { NotFound { .. } => ev.cwd.clone() },
+    }
+    let results: Vec<Value> = []
+    let passed = 0i64
+    let failed = 0i64
+    for raw_line in sums_text.split("\n") {
+        let line = ca_trim(raw_line.clone())
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        // Parse "<hex>  <file>" or "<hex> *<file>".
+        let hex_end = 0u64
+        while hex_end < line.len() {
+            let b = line.byte(hex_end)
+            if b == 32u8 || b == 9u8 {
+                break
+            }
+            hex_end += 1u64
+        }
+        let expected = if hex_end > 0u64 { line[0u64..hex_end].clone() } else { "" }
+        let mut_rest = if hex_end < line.len() { ca_trim(line[hex_end..line.len()].clone()) } else { "" }
+        let file = if mut_rest.starts_with("*") { ca_trim(mut_rest[1u64..mut_rest.len()].clone()) } else { mut_rest.clone() }
+        let rec: Map<str, Value> = Map.new()
+        if expected.is_empty() || file.is_empty() {
+            failed += 1i64
+            rec.insert("file", Value.Str(file.clone()))
+            rec.insert("expected", Value.Str(expected.clone()))
+            rec.insert("actual", Value.Str(""))
+            rec.insert("ok", Value.Bool(false))
+            results.push(Value.Record(rec))
+            continue
+        }
+        let target = if file.starts_with("/") || file.starts_with("\\") {
+            ev.resolve_user_path(file.clone())
+        } else {
+            std.path.join(base_dir.clone(), file.clone())
+        }
+        let actual_opt: Option<str> = try { Option.Some(ev.ca_file_digest(name.clone(), target.clone(), file.clone(), algo.clone())?) } catch {
+            _ => Option.None,
+        }
+        let actual = actual_opt ?? ""
+        let ok = actual_opt.is_some() && ca_hex_eq(actual.clone(), expected.clone())
+        if ok {
+            passed += 1i64
+        } else {
+            failed += 1i64
+        }
+        rec.insert("file", Value.Str(file.clone()))
+        rec.insert("expected", Value.Str(expected.clone()))
+        rec.insert("actual", Value.Str(actual.clone()))
+        rec.insert("ok", Value.Bool(ok))
+        results.push(Value.Record(rec))
+    }
+    let summary: Map<str, Value> = Map.new()
+    summary.insert("ok", Value.Bool(failed == 0i64))
+    summary.insert("passed", Value.Long(passed))
+    summary.insert("failed", Value.Long(failed))
+    summary.insert("results", Value.List(results.clone()))
+    Value.Record(summary)
+}
+
+// --- std/archive -----------------------------------------------------------
+
+/// One parsed or to-be-written archive entry (`data` is empty for dirs).
+pub struct CaEntry {
+    pub path: str,
+    pub size: u64,
+    pub is_dir: bool,
+    pub data: Vec<u8>,
+    pub link: str,
+    pub is_link: bool,
+}
+
+priv fn ca_archive_fail(op: str, message: str) -> VshError {
+    ca_fail("archive".clone(), "${op}: ${message}")
+}
+
+/// Returns the archive format tag for `path` by (lowercased) extension:
+/// `zip`, `tar`, `gz`, `xz`, `zst`, or `bz2` (empty when unsupported).
+pub fn ca_archive_format(path: str) -> str {
+    let lower = ca_lower(path.clone())
+    if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        return "bz2"
+    }
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return "gz"
+    }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        return "xz"
+    }
+    if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        return "zst"
+    }
+    if lower.ends_with(".tar") {
+        return "tar"
+    }
+    if lower.ends_with(".zip") {
+        return "zip"
+    }
+    ""
+}
+
+priv fn ca_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Returns a non-empty rejection reason when `path` is unsafe to extract
+/// (absolute, Windows-drive, backslash-led, contains a `..` segment split
+/// on `/` or `\`, contains NUL, or is empty); empty when safe.
+pub fn ca_path_unsafe_reason(path: str) -> str {
+    if path.is_empty() {
+        return "empty entry path"
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            return "entry path contains NUL"
+        }
+    }
+    if path.starts_with("/") || path.starts_with("\\") {
+        return "absolute entry path"
+    }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 && ca_is_alpha(path.byte(0u64)) {
+        return "windows drive entry path"
+    }
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= path.len() {
+        let at_end = i == path.len()
+        let b = if at_end { 47u8 } else { path.byte(i) }
+        if at_end || b == 47u8 || b == 92u8 {
+            let seg = if i > seg_start { path[seg_start..i].clone() } else { "" }
+            if seg == ".." {
+                return "path traversal ('..' segment)"
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn ca_split_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm: Vec<u8> = []
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 92u8 {
+            norm.push(47u8)
+        } else {
+            norm.push(b)
+        }
+    }
+    let text = std.text.from_utf8_lossy(norm.clone())
+    for seg in text.split("/") {
+        if !seg.is_empty() && seg != "." {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` when a tar link target (`target` stored at `entry_path`)
+/// is absolute or escapes the extraction root when resolved against the
+/// entry's containing directory.
+pub fn ca_link_unsafe(entry_path: str, target: str) -> bool {
+    if target.is_empty() {
+        return false
+    }
+    if target.starts_with("/") || target.starts_with("\\") {
+        return true
+    }
+    if target.len() >= 2u64 && target.byte(1u64) == 58u8 && ca_is_alpha(target.byte(0u64)) {
+        return true
+    }
+    let parent_segs = ca_split_segments(entry_path.clone())
+    let mut_depth = 0i64
+    if parent_segs.len() > 1u64 {
+        mut_depth = (parent_segs.len() - 1u64).to_i64()
+    }
+    let norm: Vec<u8> = []
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b == 92u8 {
+            norm.push(47u8)
+        } else {
+            norm.push(b)
+        }
+    }
+    let text = std.text.from_utf8_lossy(norm.clone())
+    for seg in text.split("/") {
+        if seg == ".." {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 {
+                return true
+            }
+        } else if !seg.is_empty() && seg != "." {
+            mut_depth += 1i64
+        }
+    }
+    false
+}
+
+priv fn ca_strip_components(path: str, strip: u64) -> Option<str> {
+    let segs = ca_split_segments(path.clone())
+    if segs.len() <= strip {
+        return .None
+    }
+    let kept: Vec<str> = []
+    let trailing = path.ends_with("/") || path.ends_with("\\")
+    let i = strip
+    while i < segs.len() {
+        kept.push(segs[i].clone())
+        i += 1u64
+    }
+    let joined = std.text.join(kept.clone(), "/")
+    if trailing {
+        .Some("${joined}/")
+    } else {
+        .Some(joined)
+    }
+}
+
+priv fn ca_parse_zip(op: str, data: Vec<u8>) -> Vec<CaEntry> fails { VshError } {
+    let arch_opt: Option<zip.Archive> = try { Option.Some(zip.Archive.from_bytes(data.clone())?) } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => Option.None,
+    }
+    let arch = match arch_opt {
+        .Some(a) => a,
+        .None => fail ca_archive_fail(op.clone(), "invalid zip archive"),
+    }
+    let metas = arch.entries()
+    let count = metas.len()
+    let entries: Vec<CaEntry> = []
+    let i = 0u64
+    while i < count {
+        let path = metas[i].path.clone()
+        let size = metas[i].uncompressed_size
+        let is_dir = path.ends_with("/")
+        let bytes: Vec<u8> = if is_dir {
+            []
+        } else {
+            let got: Option<Vec<u8>> = try { Option.Some(arch.bytes_at(i, zip.Options.default())?) } catch {
+                zip.Error.Truncated | zip.Error.Malformed | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => Option.None,
+            }
+            match got {
+                .Some(b) => b,
+                .None => fail ca_archive_fail(op.clone(), "cannot decode zip entry '${path}'"),
+            }
+        }
+        entries.push(CaEntry { path: path.clone(), size: size, is_dir: is_dir, data: bytes.clone(), link: "", is_link: false })
+        i += 1u64
+    }
+    entries
+}
+
+priv fn ca_parse_tar(op: str, data: Vec<u8>) -> Vec<CaEntry> fails { VshError } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    r.push(data.clone())
+    r.finish()
+    let entries: Vec<CaEntry> = []
+    let cur_path = ""
+    let cur_link = ""
+    let cur_is_dir = false
+    let cur_is_link = false
+    let cur_data: Vec<u8> = []
+    let done = false
+    let guard = 0u64
+    while !done {
+        guard += 1u64
+        if guard > 10000000u64 {
+            fail ca_archive_fail(op.clone(), "tar archive entry limit exceeded")
+        }
+        let step_opt: Option<tar.Step> = try { Option.Some(r.next()?) } catch {
+            tar.Error.Truncated { .. } | tar.Error.Checksum { .. } | tar.Error.BadNumber { .. } | tar.Error.NumberOverflow { .. } | tar.Error.BadMagic { .. } | tar.Error.UnsupportedType { .. } | tar.Error.EntryOverrun { .. } | tar.Error.EntryUnderrun { .. } | tar.Error.TooLarge { .. } | tar.Error.PaxMalformed { .. } | tar.Error.PathRejected { .. } | tar.Error.LinkRejected { .. } | tar.Error.WrongState { .. } => Option.None,
+        }
+        let step = match step_opt {
+            .Some(s) => s,
+            .None => fail ca_archive_fail(op.clone(), "invalid tar archive"),
+        }
+        match step {
+            .Entry(header) => {
+                cur_path = header.path.clone()
+                cur_link = header.link.clone()
+                cur_is_dir = header.kind == tar.Kind.Directory
+                cur_is_link = header.kind == tar.Kind.Symlink || header.kind == tar.Kind.Hardlink
+                cur_data = []
+            },
+            .Data { at, len } => {
+                cur_data.push_bytes(r.buffer()[at..(at + len)])
+            },
+            .EntryEnd => {
+                let sz = cur_data.len()
+                entries.push(CaEntry { path: cur_path.clone(), size: sz, is_dir: cur_is_dir, data: cur_data.clone(), link: cur_link.clone(), is_link: cur_is_link })
+                cur_path = ""
+                cur_link = ""
+                cur_is_dir = false
+                cur_is_link = false
+                cur_data = []
+            },
+            .End => done = true,
+            .NeedMore => fail ca_archive_fail(op.clone(), "truncated tar archive"),
+        }
+    }
+    entries
+}
+
+priv fn ca_decompress(op: str, format: str, data: Vec<u8>) -> Vec<u8> fails { VshError } {
+    if format == "tar" {
+        return data.clone()
+    }
+    if format == "gz" {
+        let got: Option<Vec<u8>> = try { Option.Some(std.compress.gzip.decompress(data.clone(), std.u64.MAX)?) } catch {
+            _ => Option.None,
+        }
+        return match got {
+            .Some(b) => b,
+            .None => fail ca_archive_fail(op.clone(), "invalid gzip archive"),
+        }
+    }
+    if format == "xz" {
+        let got: Option<Vec<u8>> = try { Option.Some(xz.decompress(data.clone(), std.u64.MAX)?) } catch {
+            _ => Option.None,
+        }
+        return match got {
+            .Some(b) => b,
+            .None => fail ca_archive_fail(op.clone(), "invalid xz archive"),
+        }
+    }
+    if format == "zst" {
+        let got: Option<Vec<u8>> = try { Option.Some(std.compress.zstd.decompress(data.clone(), std.u64.MAX)?) } catch {
+            _ => Option.None,
+        }
+        return match got {
+            .Some(b) => b,
+            .None => fail ca_archive_fail(op.clone(), "invalid zstd archive"),
+        }
+    }
+    fail ca_archive_fail(op.clone(), "unsupported archive compression")
+}
+
+priv fn ca_parse_archive(op: str, format: str, data: Vec<u8>) -> Vec<CaEntry> fails { VshError } {
+    if format == "zip" {
+        return ca_parse_zip(op.clone(), data.clone())?
+    }
+    let tar_bytes = ca_decompress(op.clone(), format.clone(), data.clone())?
+    ca_parse_tar(op.clone(), tar_bytes.clone())?
+}
+
+priv fn ca_serialize_zip(op: str, entries: Vec<CaEntry>) -> Vec<u8> fails { VshError } {
+    let arch = zip.Archive.new()
+    for e in entries.clone() {
+        if e.is_dir {
+            let dir_path = if e.path.ends_with("/") { e.path.clone() } else { "${e.path}/" }
+            let put_ok: Option<()> = try { arch.put(dir_path.clone(), [], zip.Method.Stored)?; Option.Some(()) } catch {
+                zip.Error.Truncated | zip.Error.Malformed | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => Option.None,
+            }
+            let _ = put_ok
+        } else {
+            let put_ok2: Option<()> = try { arch.put(e.path.clone(), e.data.clone(), zip.Method.Deflated)?; Option.Some(()) } catch {
+                zip.Error.Truncated | zip.Error.Malformed | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => Option.None,
+            }
+            if put_ok2.is_none() {
+                fail ca_archive_fail(op.clone(), "cannot add zip entry '${e.path}'")
+            }
+        }
+    }
+    arch.to_bytes()
+}
+
+priv fn ca_serialize_tar(op: str, format: str, entries: Vec<CaEntry>) -> Vec<u8> fails { VshError } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    for e in entries.clone() {
+        if e.is_dir {
+            let wrote: Option<()> = try { w.write_entry(tar.Header.dir(e.path.clone()), [], mut out)?; Option.Some(()) } catch {
+                tar.Error.Truncated { .. } | tar.Error.Checksum { .. } | tar.Error.BadNumber { .. } | tar.Error.NumberOverflow { .. } | tar.Error.BadMagic { .. } | tar.Error.UnsupportedType { .. } | tar.Error.EntryOverrun { .. } | tar.Error.EntryUnderrun { .. } | tar.Error.TooLarge { .. } | tar.Error.PaxMalformed { .. } | tar.Error.PathRejected { .. } | tar.Error.LinkRejected { .. } | tar.Error.WrongState { .. } => Option.None,
+            }
+            if wrote.is_none() {
+                fail ca_archive_fail(op.clone(), "cannot add tar entry '${e.path}'")
+            }
+        } else {
+            let wrote2: Option<()> = try { w.write_entry(tar.Header.file(e.path.clone(), e.data.len()), e.data.clone(), mut out)?; Option.Some(()) } catch {
+                tar.Error.Truncated { .. } | tar.Error.Checksum { .. } | tar.Error.BadNumber { .. } | tar.Error.NumberOverflow { .. } | tar.Error.BadMagic { .. } | tar.Error.UnsupportedType { .. } | tar.Error.EntryOverrun { .. } | tar.Error.EntryUnderrun { .. } | tar.Error.TooLarge { .. } | tar.Error.PaxMalformed { .. } | tar.Error.PathRejected { .. } | tar.Error.LinkRejected { .. } | tar.Error.WrongState { .. } => Option.None,
+            }
+            if wrote2.is_none() {
+                fail ca_archive_fail(op.clone(), "cannot add tar entry '${e.path}'")
+            }
+        }
+    }
+    let finished: Option<()> = try { w.finish(mut out)?; Option.Some(()) } catch {
+        tar.Error.Truncated { .. } | tar.Error.Checksum { .. } | tar.Error.BadNumber { .. } | tar.Error.NumberOverflow { .. } | tar.Error.BadMagic { .. } | tar.Error.UnsupportedType { .. } | tar.Error.EntryOverrun { .. } | tar.Error.EntryUnderrun { .. } | tar.Error.TooLarge { .. } | tar.Error.PaxMalformed { .. } | tar.Error.PathRejected { .. } | tar.Error.LinkRejected { .. } | tar.Error.WrongState { .. } => Option.None,
+    }
+    if finished.is_none() {
+        fail ca_archive_fail(op.clone(), "cannot finish tar archive")
+    }
+    if format == "tar" {
+        return out.clone()
+    }
+    if format == "gz" {
+        return std.compress.gzip.compress(out.clone())
+    }
+    if format == "xz" {
+        return xz.compress(out.clone())
+    }
+    if format == "zst" {
+        return std.compress.zstd.compress(out.clone())
+    }
+    fail ca_archive_fail(op.clone(), "unsupported archive format")
+}
+
+fn Evaluator.ca_collect_into(ev: Evaluator, fs_path: str, arc_name: str, mut out: Vec<CaEntry>) needs { std.sys.Fs } fails { VshError } {
+    if check_is_dir(ev.cwd.clone(), fs_path.clone()) {
+        out.push(CaEntry { path: arc_name.clone(), size: 0u64, is_dir: true, data: [], link: "", is_link: false })
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(fs_path.clone()) catch {
+            std.sys.IoError { .. } => fail ca_archive_fail("archive-create".clone(), "cannot read directory '${fs_path}'"),
+        }
+        let names: Vec<str> = []
+        for e in entries.clone() {
+            names.push(e.name.clone())
+        }
+        for n in sort_strings(names.clone()) {
+            let child_fs = std.path.join(fs_path.clone(), n.clone())
+            let child_arc = "${arc_name}/${n}"
+            ev.ca_collect_into(child_fs.clone(), child_arc.clone(), mut out)?
+        }
+        return
+    }
+    let data = ca_read_bytes("archive-create".clone(), fs_path.clone(), arc_name.clone())?
+    let sz = data.len()
+    out.push(CaEntry { path: arc_name.clone(), size: sz, is_dir: false, data: data.clone(), link: "", is_link: false })
+}
+
+fn Evaluator.ca_collect_inputs(ev: Evaluator, inputs: Vec<str>) -> Vec<CaEntry> needs { std.sys.Fs } fails { VshError } {
+    let out: Vec<CaEntry> = []
+    for raw in inputs.clone() {
+        let resolved = ev.resolve_user_path(raw.clone())
+        ev.sandbox_check_read(resolved.clone())?
+        let ex = std.sys.Fs.exists(resolved.clone()) catch { std.sys.IoError { .. } => false }
+        if !ex {
+            fail ca_archive_fail("archive-create".clone(), "no such file or directory '${raw}'")
+        }
+        let top = ca_basename(resolved.clone())
+        let arc_name = if top.is_empty() { "root" } else { top }
+        ev.ca_collect_into(resolved.clone(), arc_name.clone(), mut out)?
+    }
+    out
+}
+
+fn Evaluator.ca_run_tar(mut ev: Evaluator, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    if ev.no_exec {
+        fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+    }
+    let out_opt = ev.run_external_command("tar".clone(), args.clone(), [], .None, false)?
+    match out_opt {
+        .Some(o) => o.text(),
+        .None => fail ca_archive_fail(op.clone(), "'tar' was not found (required for .tar.bz2/.tbz2 archives)"),
+    }
+}
+
+fn Evaluator.ca_bz2_list(mut ev: Evaluator, op: str, archive_resolved: str) -> Vec<CaEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    let listing = ev.ca_run_tar(op.clone(), ["-tvjf".clone(), archive_resolved.clone()])?
+    let entries: Vec<CaEntry> = []
+    for line in listing.split("\n") {
+        let t = ca_trim(line.clone())
+        if t.is_empty() {
+            continue
+        }
+        // `tar -tvjf` columns: mode owner size date time name...
+        let modes_tok: Vec<str> = []
+        let cur = std.bytes.Bytes.new()
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b == 32u8 || b == 9u8 {
+                if cur.len() > 0u64 {
+                    modes_tok.push(cur.to_str() catch { std.Malformed { .. } => "" })
+                    cur.clear()
+                }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        if cur.len() > 0u64 {
+            modes_tok.push(cur.to_str() catch { std.Malformed { .. } => "" })
+        }
+        if modes_tok.len() < 6u64 {
+            continue
+        }
+        let nm: Vec<str> = []
+        let ti = 5u64
+        while ti < modes_tok.len() {
+            nm.push(modes_tok[ti].clone())
+            ti += 1u64
+        }
+        let entry_name = std.text.join(nm.clone(), " ")
+        let size_val = ca_parse_long(modes_tok[2u64].clone())
+        let sz = if size_val < 0i64 { 0u64 } else { size_val.to_u64() }
+        let is_dir = modes_tok[0u64].starts_with("d") || entry_name.ends_with("/")
+        entries.push(CaEntry { path: entry_name.clone(), size: sz, is_dir: is_dir, data: [], link: "", is_link: false })
+    }
+    entries
+}
+
+priv fn ca_validate_entries(op: str, entries: Vec<CaEntry>, strip: u64) -> Vec<str> fails { VshError } {
+    // Returns the stripped relative path per entry ("" = skip entry).
+    let stripped_paths: Vec<str> = []
+    for e in entries.clone() {
+        let raw = e.path.clone()
+        let segs = ca_split_segments(raw.clone())
+        if segs.is_empty() {
+            stripped_paths.push("")
+            continue
+        }
+        let reason = ca_path_unsafe_reason(raw.clone())
+        if !reason.is_empty() {
+            fail ca_archive_fail(op.clone(), "refusing unsafe entry '${raw}': ${reason}")
+        }
+        if e.is_link && ca_link_unsafe(raw.clone(), e.link.clone()) {
+            fail ca_archive_fail(op.clone(), "refusing unsafe link entry '${raw}' -> '${e.link}': link escapes destination")
+        }
+        match ca_strip_components(raw.clone(), strip.clone()) {
+            .Some(s) => {
+                let reason2 = ca_path_unsafe_reason(s.clone())
+                if !reason2.is_empty() {
+                    fail ca_archive_fail(op.clone(), "refusing unsafe entry '${raw}': ${reason2}")
+                }
+                stripped_paths.push(s.clone())
+            },
+            .None => stripped_paths.push(""),
+        }
+    }
+    stripped_paths
+}
+
+priv fn ca_symlink_in_path(ev: Evaluator, dest_resolved: str, rel_path: str) -> bool needs { std.sys.Fs } {
+    let segs = ca_split_segments(rel_path.clone())
+    let cur = dest_resolved.clone()
+    for seg in segs.clone() {
+        cur = std.path.join(cur.clone(), seg.clone())
+        if check_is_symlink(ev.cwd.clone(), cur.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates a `std/archive` function (call or command/pipeline form),
+/// honoring `--allow-dir`/`--readonly-fs`/`--dry-run`. Extraction inspects
+/// every entry (including link targets and existing symlink components)
+/// before writing anything.
+pub fn Evaluator.eval_archive_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    if name == "archive-list" {
+        let raw = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
+        if raw.is_empty() {
+            fail ca_archive_fail(name.clone(), "archive-list requires an archive path")
+        }
+        let resolved = ev.resolve_user_path(raw.clone())
+        ev.sandbox_check_read(resolved.clone())?
+        let format = ca_archive_format(raw.clone())
+        if format.is_empty() {
+            fail ca_archive_fail(name.clone(), "unsupported archive format for '${raw}' (expected .zip, .tar, .tar.gz/.tgz, .tar.xz/.txz, .tar.zst/.tzst, .tar.bz2/.tbz2)")
+        }
+        let entries = if format == "bz2" {
+            ev.ca_bz2_list(name.clone(), resolved.clone())?
+        } else {
+            let data = ca_read_bytes(name.clone(), resolved.clone(), raw.clone())?
+            ca_parse_archive(name.clone(), format.clone(), data.clone())?
+        }
+        let out: Vec<Value> = []
+        for e in entries.clone() {
+            let segs = ca_split_segments(e.path.clone())
+            if segs.is_empty() {
+                continue
+            }
+            let m: Map<str, Value> = Map.new()
+            m.insert("path", Value.Str(e.path.clone()))
+            m.insert("size", Value.Long(e.size.to_i64()))
+            m.insert("is_dir", Value.Bool(e.is_dir))
+            out.push(Value.Record(m))
+        }
+        return Value.List(out)
+    }
+    if name == "archive-extract" {
+        let raw_archive = ""
+        let raw_dest = ""
+        if piped_in.is_some() {
+            raw_archive = Value.to_text(piped_in.clone() ?? Value.Null)
+            raw_dest = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        } else {
+            raw_archive = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+            raw_dest = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+        }
+        if raw_archive.is_empty() || raw_dest.is_empty() {
+            fail ca_archive_fail(name.clone(), "archive-extract requires (archive, dest)")
+        }
+        let archive_resolved = ev.resolve_user_path(raw_archive.clone())
+        let dest_resolved = ev.resolve_user_path(raw_dest.clone())
+        ev.sandbox_check_read(archive_resolved.clone())?
+        let format = ca_archive_format(raw_archive.clone())
+        if format.is_empty() {
+            fail ca_archive_fail(name.clone(), "unsupported archive format for '${raw_archive}' (expected .zip, .tar, .tar.gz/.tgz, .tar.xz/.txz, .tar.zst/.tzst, .tar.bz2/.tbz2)")
+        }
+        let strip_opt = ca_opt_value(opts.clone(), "strip")
+        let strip: u64 = match strip_opt {
+            .Some(.Long(n)) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .Some(v) => {
+                let n = ca_parse_long(Value.to_text(v.clone()))
+                if n < 0i64 { 0u64 } else { n.to_u64() }
+            },
+            .None => 0u64,
+        }
+        let overwrite = ca_opt_truthy(opts.clone(), "overwrite")
+        if ev.sandbox_check_write(dest_resolved.clone(), "archive-extract ${raw_archive} ${raw_dest}")? {
+            let dm: Map<str, Value> = Map.new()
+            dm.insert("extracted", Value.Long(0i64))
+            dm.insert("dest", Value.Str(raw_dest.clone()))
+            return Value.Record(dm)
+        }
+        if format == "bz2" {
+            let listed = ev.ca_bz2_list(name.clone(), archive_resolved.clone())?
+            let checked = ca_validate_entries(name.clone(), listed.clone(), strip.clone())?
+            let mut_count = 0i64
+            for s in checked.clone() {
+                if !s.is_empty() {
+                    mut_count += 1i64
+                }
+            }
+            if !overwrite {
+                for s in checked.clone() {
+                    if !s.is_empty() && !(s.ends_with("/")) {
+                        let target = std.path.join(dest_resolved.clone(), s.clone())
+                        let ex = std.sys.Fs.exists(target.clone()) catch { std.sys.IoError { .. } => false }
+                        if ex {
+                            fail ca_archive_fail(name.clone(), "refusing to overwrite existing file '${s}' (pass --overwrite)")
+                        }
+                    }
+                }
+            }
+            let _made: Option<()> = try { std.sys.Fs.make_dir_all(dest_resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            let args: Vec<str> = ["-xjf".clone(), archive_resolved.clone(), "-C".clone(), dest_resolved.clone()]
+            if strip > 0u64 {
+                args.push("--strip-components=${strip}")
+            }
+            let _txt = ev.ca_run_tar(name.clone(), args.clone())?
+            let bm: Map<str, Value> = Map.new()
+            bm.insert("extracted", Value.Long(mut_count))
+            bm.insert("dest", Value.Str(raw_dest.clone()))
+            return Value.Record(bm)
+        }
+        let data = ca_read_bytes(name.clone(), archive_resolved.clone(), raw_archive.clone())?
+        let entries = ca_parse_archive(name.clone(), format.clone(), data.clone())?
+        // Phase 1: validate every entry before writing anything.
+        let stripped_paths = ca_validate_entries(name.clone(), entries.clone(), strip.clone())?
+        let idx = 0u64
+        while idx < entries.len() {
+            let rel = stripped_paths[idx].clone()
+            if !rel.is_empty() {
+                let target = std.path.join(dest_resolved.clone(), rel.clone())
+                if ca_symlink_in_path(ev.clone(), dest_resolved.clone(), rel.clone()) {
+                    fail ca_archive_fail(name.clone(), "refusing entry '${entries[idx].path}': symlink component escapes destination")
+                }
+                if !overwrite && !entries[idx].is_dir {
+                    let ex = std.sys.Fs.exists(target.clone()) catch { std.sys.IoError { .. } => false }
+                    if ex {
+                        fail ca_archive_fail(name.clone(), "refusing to overwrite existing file '${rel}' (pass --overwrite)")
+                    }
+                }
+            }
+            idx += 1u64
+        }
+        // Phase 2: write.
+        let _made2: Option<()> = try { std.sys.Fs.make_dir_all(dest_resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let extracted = 0i64
+        let j = 0u64
+        while j < entries.len() {
+            let rel = stripped_paths[j].clone()
+            if !rel.is_empty() {
+                let target = std.path.join(dest_resolved.clone(), rel.clone())
+                if entries[j].is_dir {
+                    let _mk: Option<()> = try { std.sys.Fs.make_dir_all(target.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                    extracted += 1i64
+                } else if entries[j].is_link {
+                    // Internal symlink (validated above): recreate it. A
+                    // hardlink is materialized as a copy of its target when
+                    // that target was already extracted under dest.
+                    let parent = std.path.parent(target.clone()) catch { NotFound { .. } => dest_resolved.clone() }
+                    let _mkp: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                    let link_target = entries[j].link.clone()
+                    let is_sym = link_target.len() > 0u64
+                    if is_sym {
+                        let ex2 = std.sys.Fs.exists(target.clone()) catch { std.sys.IoError { .. } => false }
+                        if ex2 {
+                            let _rm: Option<()> = try { std.sys.Fs.remove(target.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                        }
+                        let linked: Option<()> = try { std.sys.Fs.symlink(link_target.clone(), target.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                        if linked.is_none() {
+                            fail ca_archive_fail(name.clone(), "cannot create link '${rel}'")
+                        }
+                        extracted += 1i64
+                    }
+                } else {
+                    let parent = std.path.parent(target.clone()) catch { NotFound { .. } => dest_resolved.clone() }
+                    if !parent.is_empty() {
+                        let _mkp2: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                    }
+                    let wrote: Option<()> = try { std.sys.Fs.write(target.clone(), entries[j].data.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                    if wrote.is_none() {
+                        fail ca_archive_fail(name.clone(), "cannot write extracted file '${rel}'")
+                    }
+                    extracted += 1i64
+                }
+            }
+            j += 1u64
+        }
+        let em: Map<str, Value> = Map.new()
+        em.insert("extracted", Value.Long(extracted))
+        em.insert("dest", Value.Str(raw_dest.clone()))
+        return Value.Record(em)
+    }
+    // archive-create
+    let raw_output = ""
+    let inputs: Vec<str> = []
+    match piped_in.clone() {
+        .Some(.List(xs)) => {
+            for x in xs.clone() {
+                inputs.push(Value.to_text(x.clone()))
+            }
+        },
+        .Some(pv) => inputs.push(Value.to_text(pv)),
+        .None => (),
+    }
+    if piped_in.is_some() {
+        raw_output = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let vi = 1u64
+        while vi < vals.len() {
+            inputs.push(Value.to_text(vals[vi].clone()))
+            vi += 1u64
+        }
+    } else {
+        raw_output = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let vi2 = 1u64
+        while vi2 < vals.len() {
+            inputs.push(Value.to_text(vals[vi2].clone()))
+            vi2 += 1u64
+        }
+    }
+    if raw_output.is_empty() || inputs.is_empty() {
+        fail ca_archive_fail(name.clone(), "archive-create requires (output, paths...)")
+    }
+    let format = ca_archive_format(raw_output.clone())
+    if format.is_empty() {
+        fail ca_archive_fail(name.clone(), "unsupported archive format for '${raw_output}' (expected .zip, .tar, .tar.gz/.tgz, .tar.xz/.txz, .tar.zst/.tzst, .tar.bz2/.tbz2)")
+    }
+    let output_resolved = ev.resolve_user_path(raw_output.clone())
+    let collected = ev.ca_collect_inputs(inputs.clone())?
+    let entry_count = collected.len().to_i64()
+    if ev.sandbox_check_write(output_resolved.clone(), "archive-create ${raw_output}")? {
+        let dm2: Map<str, Value> = Map.new()
+        dm2.insert("archive", Value.Str(raw_output.clone()))
+        dm2.insert("entries", Value.Long(entry_count))
+        return Value.Record(dm2)
+    }
+    if format == "bz2" {
+        let parent = std.path.parent(output_resolved.clone()) catch { NotFound { .. } => "" }
+        if !parent.is_empty() {
+            let _mkb: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        }
+        // Store each input under its basename (like the native formats):
+        // `-C <parent> -- <base>` per input instead of absolute paths,
+        // which GNU tar would otherwise store with the leading '/' stripped.
+        let args: Vec<str> = ["-cjf".clone(), output_resolved.clone()]
+        for inp in inputs.clone() {
+            let inp_resolved = ev.resolve_user_path(inp.clone())
+            let inp_parent = std.path.parent(inp_resolved.clone()) catch { NotFound { .. } => ev.cwd.clone() }
+            let inp_base = ca_basename(inp_resolved.clone())
+            args.push("-C".clone())
+            args.push(if inp_parent.is_empty() { ev.cwd.clone() } else { inp_parent.clone() })
+            args.push("--".clone())
+            args.push(inp_base.clone())
+        }
+        let _txt2 = ev.ca_run_tar(name.clone(), args.clone())?
+    } else {
+        let bytes = if format == "zip" {
+            ca_serialize_zip(name.clone(), collected.clone())?
+        } else {
+            ca_serialize_tar(name.clone(), format.clone(), collected.clone())?
+        }
+        if !ca_write_bytes_atomic(output_resolved.clone(), bytes.clone()) {
+            fail ca_archive_fail(name.clone(), "cannot write archive '${raw_output}'")
+        }
+    }
+    let cm: Map<str, Value> = Map.new()
+    cm.insert("archive", Value.Str(raw_output.clone()))
+    cm.insert("entries", Value.Long(entry_count))
+    Value.Record(cm)
+}
+
+// --- http-download (std/http) ----------------------------------------------
+
+/// Evaluates `http-download` natively via `http.Client` (over `tls.Tls`).
+/// Follows redirects (301/302/303/307/308) up to `--max-redirects`
+/// (default 5) refusing HTTPS -> HTTP downgrades, optionally resumes via
+/// `Range` (`--resume`), renders a progress line to stderr when
+/// interactive or `--progress` is given, and verifies `--checksum` before
+/// the `.part` file is moved into place.
+pub fn Evaluator.eval_http_download_op(mut ev: Evaluator, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    let op = "http-download".clone()
+    let url = ""
+    let raw_dest = ""
+    if piped_in.is_some() && vals.len() < 2u64 {
+        url = Value.to_text(piped_in.clone() ?? Value.Null)
+        raw_dest = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+    } else {
+        url = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
+        raw_dest = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+    }
+    if !http_url_valid(url.clone()) {
+        fail .RuntimeError { code: 1i64, message: "http: url must start with http:// or https:// (got '${url}')", trace: [] }
+    }
+    if raw_dest.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "http-download requires (url, dest)", trace: [] }
+    }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] http-download ${url} -> ${raw_dest}\n")
+        let dm: Map<str, Value> = Map.new()
+        dm.insert("status", Value.Long(0i64))
+        dm.insert("bytes", Value.Long(0i64))
+        dm.insert("path", Value.Str(raw_dest.clone()))
+        dm.insert("resumed", Value.Bool(false))
+        dm.insert("ok", Value.Bool(true))
+        return Value.Record(dm)
+    }
+    if ev.no_exec {
+        fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+    }
+    let dest_resolved = ev.resolve_user_path(raw_dest.clone())
+    let _skipped = ev.sandbox_check_write(dest_resolved.clone(), "http-download ${url} -> ${raw_dest}")?
+    let part_resolved = "${dest_resolved}.part"
+    let resume = ca_opt_truthy(opts.clone(), "resume")
+    let existing: Vec<u8> = []
+    let resume_from_dest = false
+    if resume {
+        let part_ex = std.sys.Fs.exists(part_resolved.clone()) catch { std.sys.IoError { .. } => false }
+        if part_ex {
+            let got: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(part_resolved.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+            match got {
+                .Some(b) => {
+                    if !b.is_empty() {
+                        existing = b.clone()
+                    }
+                },
+                .None => (),
+            }
+        }
+        if existing.is_empty() {
+            let dest_ex = std.sys.Fs.exists(dest_resolved.clone()) catch { std.sys.IoError { .. } => false }
+            if dest_ex {
+                let got2: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(dest_resolved.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+                match got2 {
+                    .Some(b2) => {
+                        if !b2.is_empty() {
+                            existing = b2.clone()
+                            resume_from_dest = true
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    let resume_from = existing.len()
+    // Progress: explicit --progress / --no-progress wins; --progress=false
+    // also turns it off; otherwise default to interactive sessions.
+    let show_progress = ev.is_interactive
+    if ca_opt_present(opts.clone(), "no-progress") {
+        show_progress = false
+    }
+    match ca_opt_value(opts.clone(), "progress") {
+        .Some(.Bool(b)) => show_progress = b,
+        .Some(v) => {
+            let t = ca_lower(ca_trim(Value.to_text(v.clone())))
+            if t == "false" || t == "0" || t == "no" || t == "off" {
+                show_progress = false
+            } else {
+                show_progress = true
+            }
+        },
+        .None => (),
+    }
+    let algo = ca_algo_from_opts(opts.clone())
+    let expected_checksum = match ca_opt_str(opts.clone(), "checksum") {
+        .Some(c) => {
+            let t = ca_trim(c.clone())
+            if t.is_empty() { "" } else { t }
+        },
+        .None => "",
+    }
+    let max_redirects_opt = ca_opt_value(opts.clone(), "max-redirects")
+    let max_redirects: u64 = match max_redirects_opt {
+        .Some(.Long(n)) => if n < 0i64 { 0u64 } else { n.to_u64() },
+        .Some(v) => {
+            let n = ca_parse_long(Value.to_text(v.clone()))
+            if n < 0i64 { 0u64 } else { n.to_u64() }
+        },
+        .None => 5u64,
+    }
+    let mut_redirects_u32: u32 = if max_redirects > 255u64 { 255u32 } else { max_redirects.to_u32() }
+    let timeout_opt = ca_opt_value(opts.clone(), "timeout")
+    let opt_timeout_ms: i64 = match timeout_opt {
+        .Some(.Duration(n)) => n,
+        .Some(.Long(n)) => n,
+        .Some(v) => parse_duration_ms_str(Value.to_text(v.clone())),
+        .None => 0i64,
+    }
+    let req0 = http.ClientRequest.new(http.Method.Get, url.clone())
+    let req = req0
+    match ca_opt_value(opts.clone(), "headers") {
+        .Some(hv) => {
+            match hv.clone() {
+                .Record(hm) => {
+                    for k in hm.keys_view() {
+                        let hv2 = hm.lookup(k.clone()) ?? Value.Undefined
+                        let next_req: Option<http.ClientRequest> = try { Option.Some(req.with_header(k.clone(), Value.to_text(hv2.clone()))?) } catch {
+                            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+                        }
+                        match next_req {
+                            .Some(nr) => {
+                                req = nr
+                            },
+                            .None => fail .RuntimeError { code: 1i64, message: "http-download: invalid header '${k}'", trace: [] },
+                        }
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    if resume_from > 0u64 {
+        let range_val = "bytes=${resume_from}-"
+        let next_req2: Option<http.ClientRequest> = try { Option.Some(req.with_header("Range".clone(), range_val.clone())?) } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+        }
+        match next_req2 {
+            .Some(nr) => {
+                req = nr
+            },
+            .None => fail .RuntimeError { code: 1i64, message: "http-download: invalid Range header", trace: [] },
+        }
+    }
+    let effective_timeout_ms = if opt_timeout_ms > 0i64 { opt_timeout_ms } else { ev.timeout_ms }
+    if effective_timeout_ms > 0i64 {
+        let ms = effective_timeout_ms.to_u64()
+        req = req.with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
+    }
+    let name_for_progress = ca_basename(raw_dest.clone())
+    if show_progress {
+        ev.stderr_buf.push_str("\rDownloading ${name_for_progress}: ${resume_from} bytes")
+    }
+    let redirect_cfg = http.RedirectConfig { max_redirects: mut_redirects_u32, allow_https_downgrade: false, strip_sensitive_cross_origin: true }
+    let resp_opt: Option<http.ClientResponse> = try { Option.Some(http.execute_with_redirects(req, redirect_cfg)?) } catch {
+        http.ClientError.Request { kind: http.RequestError.Downgrade { .. }, .. } => {
+            fail .RuntimeError { code: 1i64, message: "http-download: refusing HTTPS -> HTTP downgrade redirect from ${url}", trace: [] }
+        },
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let resp = match resp_opt {
+        .Some(r) => r,
+        .None => fail .RuntimeError { code: 1i64, message: "http-download: GET ${url} failed", trace: [] },
+    }
+    let status = resp.status.to_i64()
+    let body = resp.body.clone()
+    let content_length = resp.header("Content-Length".clone())
+    let is_resume_accepted = status == 206i64 && resume_from > 0u64
+    if status < 200i64 || status >= 300i64 {
+        if show_progress {
+            ev.stderr_buf.push_str("\rDownloading ${name_for_progress}: failed (status ${status})\n")
+        }
+        let fm: Map<str, Value> = Map.new()
+        fm.insert("status", Value.Long(status))
+        fm.insert("bytes", Value.Long(0i64))
+        fm.insert("path", Value.Str(raw_dest.clone()))
+        fm.insert("resumed", Value.Bool(false))
+        fm.insert("ok", Value.Bool(false))
+        return Value.Record(fm)
+    }
+    let full: Vec<u8> = if is_resume_accepted {
+        let joined: Vec<u8> = []
+        for b in existing.clone() {
+            joined.push(b)
+        }
+        for b in body.clone() {
+            joined.push(b)
+        }
+        joined
+    } else {
+        body.clone()
+    }
+    let total: u64 = match content_length.clone() {
+        .Some(cl) => {
+            let n = ca_parse_long(cl.clone())
+            let base = if n < 0i64 { 0u64 } else { n.to_u64() }
+            if is_resume_accepted { resume_from + base } else { base }
+        },
+        .None => full.len(),
+    }
+    if show_progress {
+        let pct: u64 = if total > 0u64 { (full.len() * 100u64) / total } else { 100u64 }
+        let pct_capped = if pct > 100u64 { 100u64 } else { pct }
+        if total > 0u64 {
+            ev.stderr_buf.push_str("\rDownloading ${name_for_progress}: ${full.len()} / ${total} (${pct_capped}%)\n")
+        } else {
+            ev.stderr_buf.push_str("\rDownloading ${name_for_progress}: ${full.len()} bytes\n")
+        }
+    }
+    if !expected_checksum.is_empty() {
+        let actual = ca_hash_hex(full.clone(), algo.clone())?
+        if !ca_hex_eq(actual.clone(), expected_checksum.clone()) {
+            let _rm_part: Option<()> = try { std.sys.Fs.remove(part_resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            if resume_from_dest {
+                let _rm_dest: Option<()> = try { std.sys.Fs.remove(dest_resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            }
+            fail .RuntimeError { code: 1i64, message: "http-download: checksum mismatch for ${raw_dest} (expected ${expected_checksum}, got ${actual})", trace: [] }
+        }
+    }
+    let parent = std.path.parent(dest_resolved.clone()) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _mkd: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    // Write the `.part` file first, then move it into place so a failed
+    // checksum (or crash) never leaves a truncated file at `<dest>`.
+    if !ca_write_bytes_atomic(part_resolved.clone(), full.clone()) {
+        fail .RuntimeError { code: 1i64, message: "http-download: cannot write '${raw_dest}'", trace: [] }
+    }
+    let moved: Option<()> = try { std.sys.Fs.rename(part_resolved.clone(), dest_resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if moved.is_none() {
+        if !ca_write_bytes_atomic(dest_resolved.clone(), full.clone()) {
+            fail .RuntimeError { code: 1i64, message: "http-download: cannot write '${raw_dest}'", trace: [] }
+        }
+        let _rmp: Option<()> = try { std.sys.Fs.remove(part_resolved.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let rm: Map<str, Value> = Map.new()
+    rm.insert("status", Value.Long(status))
+    rm.insert("bytes", Value.Long(full.len().to_i64()))
+    rm.insert("path", Value.Str(raw_dest.clone()))
+    rm.insert("resumed", Value.Bool(is_resume_accepted))
+    rm.insert("ok", Value.Bool(true))
+    Value.Record(rm)
+}

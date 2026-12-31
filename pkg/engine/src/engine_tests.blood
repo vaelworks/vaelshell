@@ -3308,6 +3308,276 @@ test "std/http URL validation dry-run and no-exec safety" {
     }
 }
 
+test "std/checksum file verify create and verify-file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.write_text("/work/a.txt", "hello")?
+        std.sys.write_text("/work/sub/b.txt", "world")?
+        // sha256("hello") is a well-known constant.
+        let hello_sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        assert ca_hash_hex(std.bytes.of_str("hello"), "sha256")? == hello_sha
+        assert ca_hash_hex(std.bytes.of_str("hello"), "SHA-256")? == hello_sha
+        assert ca_hash_hex(std.bytes.of_str("hello"), "md5")? == "5d41402abc4b2a76b9719d911017c592"
+        assert ca_hash_hex(std.bytes.of_str("hello"), "sha512")?.len() == 128u64
+        assert all_std_modules().contains("checksum")
+        assert std_module_functions("checksum") == ["checksum-file", "checksum-verify", "checksum-create", "checksum-verify-file"]
+        assert builtin_return_type("checksum-file") == "string"
+        assert builtin_return_type("checksum-verify") == "bool"
+        assert builtin_return_type("checksum-verify-file") == "record"
+        let out = eval_source(r#"
+import std/checksum
+let h1 = checksum-file("/work/a.txt")
+let h1_cmd = checksum-file "/work/a.txt"
+let h1_pipe = "/work/a.txt" | checksum-file
+let v_pass = checksum-verify("/work/a.txt", "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824")
+let v_fail = checksum-verify("/work/a.txt", "0000000000000000000000000000000000000000000000000000000000000000")
+let v_pipe = "/work/a.txt" | checksum-verify "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+let sums = checksum-create("/work/a.txt", "/work/sub/b.txt", --output "/work/SHA256SUMS.txt")
+let sums_on_disk = read-file("/work/SHA256SUMS.txt")
+let vf = checksum-verify-file("/work/SHA256SUMS.txt")
+let vf_cmd = checksum-verify-file "/work/SHA256SUMS.txt"
+write-file("/work/a.txt", "tampered")
+let vf2 = checksum-verify-file("/work/SHA256SUMS.txt")
+let md5_len = len(checksum-file("/work/sub/b.txt", --algo "md5"))
+println "$h1|$h1_cmd|$h1_pipe|$v_pass|$v_fail|$v_pipe|$(contains $sums '  /work/a.txt')|$(contains $sums '  /work/sub/b.txt')|$(vf.ok)|$(vf.passed)|$(vf.failed)|$(vf.results[0].ok)|$(vf_cmd.passed)|$(vf2.ok)|$(vf2.failed)|$md5_len"
+"#, test_opts())?
+        assert out.stdout == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824|2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824|2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824|true|false|true|true|true|true|2|0|true|2|false|1|32\n"
+        assert out.code == 0i32
+        let bad_algo = try {
+            eval_source("import std/checksum\nlet h = checksum-file(\"/work/a.txt\", --algo \"nope\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("unsupported checksum algorithm"),
+            _ => false,
+        }
+        assert bad_algo
+        // Binary-marker (" *file") lines, comments, and blank lines parse; --dir bases relatives.
+        std.sys.write_text("/work/a.txt", "hello")?
+        let world_sha = ca_hash_hex(std.bytes.of_str("world"), "sha256")?
+        std.sys.write_text("/work/MANUAL.SUMS", "# comment\n\n${hello_sha} *a.txt\n${world_sha}  sub/b.txt\n")?
+        let rel_out = eval_source("import std/checksum\nlet vf = checksum-verify-file(\"/work/MANUAL.SUMS\", --dir \"/work\")\nprintln \"$(vf.ok)|$(vf.passed)|$(vf.failed)|$(vf.results[1].file)\"\n", test_opts())?
+        assert rel_out.stdout == "true|2|0|sub/b.txt\n"
+        // readonly-fs blocks --output writes; dry-run skips them but still returns the sums.
+        let ro_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", readonly_fs: true }
+        let ro_blocked = try {
+            eval_source("import std/checksum\nlet s = checksum-create(\"/work/a.txt\", --output \"/work/RO.SUMS\")\n", ro_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("read-only"),
+            _ => false,
+        }
+        assert ro_blocked
+        assert !std.sys.Fs.exists("/work/RO.SUMS")?
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("import std/checksum\nlet s = checksum-create(\"/work/a.txt\", --output \"/work/DRY.SUMS\")\nprintln \"$(contains $$s 'a.txt')\"\n", dry_opts)?
+        assert dry_out.stdout == "true\n"
+        assert dry_out.stderr.contains("[dry-run] checksum-create")
+        assert !std.sys.Fs.exists("/work/DRY.SUMS")?
+    }
+}
+
+test "std/archive round-trip formats strip and traversal rejection" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Fs.make_dir_all("/work/tree/sub")?
+        std.sys.write_text("/work/tree/a.txt", "hello")?
+        std.sys.write_text("/work/tree/sub/b.txt", "world")?
+        assert all_std_modules().contains("archive")
+        assert std_module_functions("archive") == ["archive-list", "archive-extract", "archive-create"]
+        assert ca_archive_format("/work/x.TAR.GZ") == "gz"
+        assert ca_archive_format("/work/x.tgz") == "gz"
+        assert ca_archive_format("/work/x.txz") == "xz"
+        assert ca_archive_format("/work/x.tzst") == "zst"
+        assert ca_archive_format("/work/x.tbz2") == "bz2"
+        assert ca_archive_format("/work/x.rar") == ""
+        assert !ca_path_unsafe_reason("tree/sub/b.txt").is_empty() == false
+        assert ca_path_unsafe_reason("../escape.txt") != ""
+        assert ca_path_unsafe_reason("/abs/path.txt") != ""
+        assert ca_path_unsafe_reason("..\\escape.txt") != ""
+        assert ca_path_unsafe_reason("C:\\evil.txt") != ""
+        assert ca_path_unsafe_reason("a/../../b.txt") != ""
+        assert ca_link_unsafe("tree/link", "/etc/passwd")
+        assert ca_link_unsafe("link", "../outside")
+        assert !ca_link_unsafe("tree/link", "sub/b.txt")
+        let out = eval_source(r#"
+import std/archive
+let cz = archive-create("/work/out.zip", "/work/tree")
+let lz = archive-list("/work/out.zip")
+let ez = archive-extract("/work/out.zip", "/work/x-zip")
+let ct = archive-create("/work/out.tar", "/work/tree")
+let lt = archive-list "/work/out.tar"
+let et = archive-extract("/work/out.tar", "/work/x-tar")
+let cg = archive-create("/work/out.tar.gz", "/work/tree")
+let eg = archive-extract("/work/out.tar.gz", "/work/x-gz")
+let cx = archive-create("/work/out.tar.xz", "/work/tree")
+let ex = archive-extract("/work/out.tar.xz", "/work/x-xz")
+let cs = archive-create("/work/out.tar.zst", "/work/tree")
+let es = archive-extract("/work/out.tar.zst", "/work/x-zst")
+let stripped = archive-extract("/work/out.tar", "/work/x-strip", --strip 1)
+let z_a = read-file("/work/x-zip/tree/a.txt")
+let z_b = read-file("/work/x-zip/tree/sub/b.txt")
+let t_b = read-file("/work/x-tar/tree/sub/b.txt")
+let g_b = read-file("/work/x-gz/tree/sub/b.txt")
+let x_b = read-file("/work/x-xz/tree/sub/b.txt")
+let s_b = read-file("/work/x-zst/tree/sub/b.txt")
+let strip_a = read-file("/work/x-strip/a.txt")
+let strip_b = read-file("/work/x-strip/sub/b.txt")
+let tar_paths = $lt | map { |e| $e.path }
+let tar_sizes = $lt | map { |e| $e.size }
+println "$(cz.entries)|$(cz.archive)|$(len($lz))|$(ez.extracted)|$z_a|$z_b|$(et.extracted)|$t_b|$g_b|$x_b|$s_b|$strip_a|$strip_b|$(stripped.extracted)|$tar_paths|$tar_sizes"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "4|/work/out.zip|4|4|[hello]|[world]|4|[world]|[world]|[world]|[world]|[hello]|[world]|3|[tree/, tree/a.txt, tree/sub/, tree/sub/b.txt]|[0, 5, 0, 5]\n"
+        // Path traversal: crafted zip with ../escape.txt and /abs/path entries is rejected whole.
+        let evil_bytes = std.bytes.of_str("evil")
+        let arch1 = zip.Archive.new()
+        arch1.put_entry(zip.Entry { path: "../escape.txt", method: zip.Method.Stored, crc32: std.hash.crc32(evil_bytes.clone()), uncompressed_size: 4u64, raw_compressed: evil_bytes.clone() })?
+        std.sys.Fs.write("/work/evil1.zip", arch1.to_bytes())?
+        let arch2 = zip.Archive.new()
+        arch2.put_entry(zip.Entry { path: "/abs/path.txt", method: zip.Method.Stored, crc32: std.hash.crc32(evil_bytes.clone()), uncompressed_size: 4u64, raw_compressed: evil_bytes.clone() })?
+        std.sys.Fs.write("/work/evil2.zip", arch2.to_bytes())?
+        let trav1 = try {
+            eval_source("import std/archive\nlet r = archive-extract(\"/work/evil1.zip\", \"/work/escape-out\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("refusing unsafe entry"),
+            _ => false,
+        }
+        assert trav1
+        assert !std.sys.Fs.exists("/work/escape-out/escape.txt")?
+        assert !std.sys.Fs.exists("/escape.txt")?
+        let trav2 = try {
+            eval_source("import std/archive\nlet r = archive-extract(\"/work/evil2.zip\", \"/work/escape-out2\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("refusing unsafe entry"),
+            _ => false,
+        }
+        assert trav2
+        assert !std.sys.Fs.exists("/abs/path.txt")?
+        // Default refuses overwrites; --overwrite allows them.
+        std.sys.write_text("/work/x-tar/tree/a.txt", "changed")?
+        let no_over = try {
+            eval_source("import std/archive\nlet r = archive-extract(\"/work/out.tar\", \"/work/x-tar\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("refusing to overwrite"),
+            _ => false,
+        }
+        assert no_over
+        let over_out = eval_source("import std/archive\nlet r = archive-extract(\"/work/out.tar\", \"/work/x-tar\", --overwrite)\nprintln \"$(r.extracted)|$(read-file(\"/work/x-tar/tree/a.txt\"))\"\n", test_opts())?
+        assert over_out.stdout == "4|[hello]\n"
+        // Unsupported extension and missing input fail cleanly; dry-run writes nothing.
+        let bad_ext = try {
+            eval_source("import std/archive\nlet r = archive-create(\"/work/out.rar\", \"/work/tree\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("unsupported archive format"),
+            _ => false,
+        }
+        assert bad_ext
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("import std/archive\nlet c = archive-create(\"/work/dry.zip\", \"/work/tree\")\nprintln \"$(c.entries)\"\n", dry_opts)?
+        assert dry_out.stdout == "4\n"
+        assert !std.sys.Fs.exists("/work/dry.zip")?
+    }
+}
+
+test "std/http http-download dry-run resume checksum redirects and downgrade" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert std_module_functions("http") == ["http-get", "http-post", "http-request", "http-download"]
+        assert builtin_return_type("http-download") == "record"
+        assert builtin_param_schemas("http-download").len() == 10u64
+        let bad_url = try {
+            eval_source("import std/http\nlet r = http-download(\"ftp://example.com/f\", \"/work/f.txt\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("must start with http://"),
+            _ => false,
+        }
+        assert bad_url
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/f\", \"/work/f.txt\")\nprintln \"$(r.status)|$(r.bytes)|$(r.path)|$(r.resumed)|$(r.ok)\"\n", dry_opts)?
+        assert dry_out.stdout == "0|0|/work/f.txt|false|true\n"
+        assert dry_out.stderr.contains("[dry-run] http-download https://example.com/f -> /work/f.txt")
+        assert !std.sys.Fs.exists("/work/f.txt")?
+        let ro_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", readonly_fs: true }
+        let ro_blocked = try {
+            eval_source("import std/http\nlet r = http-download(\"https://example.com/f\", \"/work/f.txt\")\n", ro_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("read-only"),
+            _ => false,
+        }
+        assert ro_blocked
+        let noexec_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+        let ne_blocked = try {
+            eval_source("import std/http\nlet r = http-download(\"https://example.com/f\", \"/work/f.txt\")\n", noexec_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("external command execution is disabled"),
+            _ => false,
+        }
+        assert ne_blocked
+        // Stubbed 200 OK download + checksum pass (call and command forms).
+        let content_hex = "2239ce4df9ee8db012834642ec801b55ba2c92b28bdd11f4d73d9c55d39f3b0a"
+        assert sha256_hex(std.bytes.of_str("file-content")) == content_hex
+        http.ClientStubCtrl.on_get("/file.bin", 200, "file-content")
+        let ok_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/file.bin\", \"/work/file.bin\", --no-progress, --checksum \"2239ce4df9ee8db012834642ec801b55ba2c92b28bdd11f4d73d9c55d39f3b0a\")\nprintln \"$(r.status)|$(r.bytes)|$(r.ok)|$(r.resumed)|$(r.path)|$(read-file(\"/work/file.bin\"))\"\n", test_opts())?
+        assert ok_out.stdout == "200|12|true|false|/work/file.bin|[file-content]\n"
+        assert !std.sys.Fs.exists("/work/file.bin.part")?
+        let cmd_out = eval_source("import std/http\nlet r = http-download \"https://example.com/file.bin\" \"/work/file2.bin\" --no-progress\nprintln \"$(r.bytes)|$(read-file(\"/work/file2.bin\"))\"\n", test_opts())?
+        assert cmd_out.stdout == "12|[file-content]\n"
+        // Checksum mismatch aborts and removes the partial file; dest never appears.
+        let bad_hex = try {
+            eval_source("import std/http\nlet r = http-download(\"https://example.com/file.bin\", \"/work/bad.bin\", --no-progress, --checksum \"0000000000000000000000000000000000000000000000000000000000000000\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("checksum mismatch"),
+            _ => false,
+        }
+        assert bad_hex
+        assert !std.sys.Fs.exists("/work/bad.bin")?
+        assert !std.sys.Fs.exists("/work/bad.bin.part")?
+        // --resume: existing .part + stubbed 206 appends; stubbed 200 overwrites.
+        std.sys.write_text("/work/resume.bin.part", "file-")?
+        http.ClientStubCtrl.on_get("/resume", 206, "content")
+        let resume_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/resume\", \"/work/resume.bin\", --resume, --no-progress)\nprintln \"$(r.status)|$(r.bytes)|$(r.resumed)|$(read-file(\"/work/resume.bin\"))\"\n", test_opts())?
+        assert resume_out.stdout == "206|12|true|[file-content]\n"
+        std.sys.write_text("/work/restart.bin.part", "junkjunk")?
+        let restart_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/file.bin\", \"/work/restart.bin\", --resume, --no-progress)\nprintln \"$(r.status)|$(r.resumed)|$(read-file(\"/work/restart.bin\"))\"\n", test_opts())?
+        assert restart_out.stdout == "200|false|[file-content]\n"
+        // --progress renders a Downloading line to stderr even non-interactively.
+        let prog_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/file.bin\", \"/work/prog.bin\", --progress)\nprintln \"done\"\n", test_opts())?
+        assert prog_out.stdout == "done\n"
+        assert prog_out.stderr.contains("Downloading prog.bin")
+        // Redirects are followed; HTTPS -> HTTP downgrades are refused.
+        http.ClientStubCtrl.on_get("/target", 200, "landed")
+        let redir_headers = http.ClientHeaders.new()
+        redir_headers.set("Location", "https://example.com/target") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/redir" }, 302, redir_headers, []))
+        let redir_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/redir\", \"/work/redir.txt\", --no-progress)\nprintln \"$(r.status)|$(read-file(\"/work/redir.txt\"))\"\n", test_opts())?
+        assert redir_out.stdout == "200|[landed]\n"
+        let down_headers = http.ClientHeaders.new()
+        down_headers.set("Location", "http://example.com/target") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/down" }, 302, down_headers, []))
+        let down_blocked = try {
+            eval_source("import std/http\nlet r = http-download(\"https://example.com/down\", \"/work/down.txt\", --no-progress)\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("downgrade"),
+            _ => false,
+        }
+        assert down_blocked
+        assert !std.sys.Fs.exists("/work/down.txt")?
+        // Non-2xx final status records ok=false without writing dest.
+        http.ClientStubCtrl.on_get("/missing", 404, "nope")
+        let nf_out = eval_source("import std/http\nlet r = http-download(\"https://example.com/missing\", \"/work/nf.txt\", --no-progress)\nprintln \"$(r.status)|$(r.ok)|$(r.bytes)\"\n", test_opts())?
+        assert nf_out.stdout == "404|false|0\n"
+        assert !std.sys.Fs.exists("/work/nf.txt")?
+    }
+}
+
 test "did-you-mean, edit distance, and source caret helpers" {
     assert edit_distance("println", "printlnx") == 1u64
     assert edit_distance("abc", "abc") == 0u64

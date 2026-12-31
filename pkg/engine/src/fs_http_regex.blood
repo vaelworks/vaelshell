@@ -25,7 +25,7 @@ pub fn is_regex_builtin(name: str) -> bool {
 
 /// Returns `true` for the `std/http` functions.
 pub fn is_http_builtin(name: str) -> bool {
-    name == "http-get" || name == "http-post" || name == "http-request"
+    name == "http-get" || name == "http-post" || name == "http-request" || name == "http-download"
 }
 
 priv fn p2_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
@@ -1368,6 +1368,9 @@ priv fn http_headers_from_value(v: Value) -> Vec<(str, str)> {
 /// returns `{status: 0, body: "", ok: true}` without any network call;
 /// `--no-exec` fails before any network call.
 pub fn Evaluator.eval_http_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    if name == "http-download" {
+        return ev.eval_http_download_op(vals, piped_in.clone(), opts.clone())?
+    }
     let method = if name == "http-get" {
         "GET".clone()
     } else if name == "http-post" {

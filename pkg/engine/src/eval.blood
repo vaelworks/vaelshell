@@ -197,6 +197,8 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "regex"
         || mod_name == "http"
         || mod_name == "env"
+        || mod_name == "checksum"
+        || mod_name == "archive"
 }
 
 priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
@@ -4058,12 +4060,14 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.Str(joined)
     }
 
-    // P2 collection builtins, std/fs, std/regex, std/http, std/env, and on-exit (call + piped forms)
-    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || name == "on-exit" {
+    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, and on-exit (call + piped forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || name == "on-exit" {
         if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
         if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
         if is_http_builtin(name) { ev.require_std_mod("http", name)? }
         if is_env_builtin(name) { ev.require_std_mod("env", name)? }
+        if is_checksum_builtin(name) { ev.require_std_mod("checksum", name)? }
+        if is_archive_builtin(name) { ev.require_std_mod("archive", name)? }
         let pos_vals: Vec<Value> = []
         let named_opts: Vec<(str, Value)> = []
         for a in args {
@@ -4094,6 +4098,12 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         if is_env_builtin(name) {
             return ev.eval_env_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_checksum_builtin(name) {
+            return ev.eval_checksum_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_archive_builtin(name) {
+            return ev.eval_archive_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
         }
         return ev.eval_http_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
     }
@@ -5327,6 +5337,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || is_regex_builtin(name)
         || is_http_builtin(name)
         || is_env_builtin(name)
+        || is_checksum_builtin(name)
+        || is_archive_builtin(name)
         || name == "on-exit"
         || name == "index-of"
         || name == "split"
@@ -5547,12 +5559,14 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(eval_os_module_op(name.clone(), os_vals, os_opts)?)
     }
 
-    // P2 collection builtins, std/fs, std/regex, std/http, std/env, and on-exit (command/pipeline forms)
-    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || name == "on-exit" {
+    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, and on-exit (command/pipeline forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || name == "on-exit" {
         if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
         if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
         if is_http_builtin(name) { ev.require_std_mod("http", name)? }
         if is_env_builtin(name) { ev.require_std_mod("env", name)? }
+        if is_checksum_builtin(name) { ev.require_std_mod("checksum", name)? }
+        if is_archive_builtin(name) { ev.require_std_mod("archive", name)? }
         let p2_vals: Vec<Value> = []
         let p2_opts: Vec<(str, Value)> = []
         let p2_ai = 0u64
@@ -5606,6 +5620,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
         if is_env_builtin(name) {
             return .Some(ev.eval_env_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_checksum_builtin(name) {
+            return .Some(ev.eval_checksum_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_archive_builtin(name) {
+            return .Some(ev.eval_archive_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
         }
         return .Some(ev.eval_http_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
     }
