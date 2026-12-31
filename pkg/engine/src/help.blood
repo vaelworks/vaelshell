@@ -84,7 +84,7 @@ pub fn all_std_modules() -> Vec<str> {
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
-        "fs", "regex", "http", "env", "checksum", "archive", "process", "net", "schedule",
+        "fs", "regex", "http", "env", "checksum", "archive", "process", "net", "schedule", "desktop",
     ]
 }
 
@@ -206,6 +206,9 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     }
     if mod_name == "schedule" {
         return ["schedule-backend", "schedule-list", "schedule-create", "schedule-remove", "schedule-enable", "schedule-disable", "schedule-run"]
+    }
+    if mod_name == "desktop" {
+        return ["font-install", "font-remove", "font-list", "icon-install", "icon-remove", "menu-install", "menu-remove", "shortcut-install", "desktop-shortcut-install", "shortcut-remove", "filetype-register", "filetype-remove"]
     }
     []
 }
@@ -819,6 +822,90 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
             builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
         ]
     }
+    if name == "font-install" {
+        return [
+            builtin_param_record("path", "string", [], true, 0i64, false, "font file to install (.ttf/.otf/.woff/.woff2/.ttc/.otc; piped input binds here)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "font-remove" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "font file name or stem to remove from the scope font dir (piped input binds here)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "font-list" {
+        return [
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "icon-install" {
+        return [
+            builtin_param_record("path", "string", [], true, 0i64, false, "icon image to install (.svg/.png/.ico/.icns; piped input binds here)"),
+            builtin_param_record("name", "string", [], false, 1i64, false, "icon name ([A-Za-z0-9_.-]+, no path traversal)"),
+            builtin_param_record("size", "long", [], false, -1i64, true, "icon size in pixels for raster installs (default 256)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "icon-remove" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "icon name to remove ([A-Za-z0-9_.-]+; piped input binds here)"),
+            builtin_param_record("size", "long", [], false, -1i64, true, "icon size in pixels (default 256)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "menu-install" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "menu display name (single name, no '/', '\\\\', '..', or NUL; piped input binds here)"),
+            builtin_param_record("exec", "string", [], false, 1i64, false, "command to launch"),
+            builtin_param_record("id", "string", [], false, -1i64, true, "entry id ([A-Za-z0-9_.-]+; derived from the name by default)"),
+            builtin_param_record("comment", "string", [], false, -1i64, true, "optional description/comment"),
+            builtin_param_record("icon", "string", [], false, -1i64, true, "optional icon name or path"),
+            builtin_param_record("categories", "list", [], false, -1i64, true, "Freedesktop categories (list or ';'/',' separated string)"),
+            builtin_param_record("terminal", "bool", [], false, -1i64, true, "run in a terminal (default false)"),
+            builtin_param_record("mime", "list", [], false, -1i64, true, "MIME types handled (list or ';'/',' separated string)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "menu-remove" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "menu display name or entry id (piped input binds here)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "shortcut-install" || name == "desktop-shortcut-install" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "shortcut display name (single name, no '/', '\\\\', '..', or NUL; piped input binds here)"),
+            builtin_param_record("exec", "string", [], false, 1i64, false, "command to launch"),
+            builtin_param_record("id", "string", [], false, -1i64, true, "entry id ([A-Za-z0-9_.-]+; derived from the name by default)"),
+            builtin_param_record("comment", "string", [], false, -1i64, true, "optional description/comment"),
+            builtin_param_record("icon", "string", [], false, -1i64, true, "optional icon name or path"),
+            builtin_param_record("terminal", "bool", [], false, -1i64, true, "run in a terminal (default false)"),
+        ]
+    }
+    if name == "shortcut-remove" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "shortcut display name or id (piped input binds here)"),
+        ]
+    }
+    if name == "filetype-register" {
+        return [
+            builtin_param_record("ext", "string", [], true, 0i64, false, "file extension ([A-Za-z0-9_-]+, optional leading '.'; piped input binds here)"),
+            builtin_param_record("app-id", "string", [], false, 1i64, false, "application id ([A-Za-z0-9_.-]+) that opens the filetype"),
+            builtin_param_record("exec", "string", [], false, 2i64, false, "command to open files of this type"),
+            builtin_param_record("mime", "string", [], false, -1i64, true, "MIME type (default application/x-<ext>)"),
+            builtin_param_record("description", "string", [], false, -1i64, true, "optional human-readable description"),
+            builtin_param_record("icon", "string", [], false, -1i64, true, "optional icon name or path"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
+    if name == "filetype-remove" {
+        return [
+            builtin_param_record("ext", "string", [], true, 0i64, false, "file extension to unregister (piped input binds here)"),
+            builtin_param_record("app-id", "string", [], false, -1i64, true, "optional application id to remove only that registration"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+        ]
+    }
     []
 }
 
@@ -826,6 +913,15 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 pub fn builtin_return_type(name: str) -> str {
     if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
         return "bool"
+    }
+    if name == "font-remove" || name == "icon-remove" || name == "menu-remove" || name == "shortcut-remove" || name == "filetype-remove" {
+        return "bool"
+    }
+    if name == "font-install" || name == "icon-install" || name == "menu-install" || name == "shortcut-install" || name == "desktop-shortcut-install" || name == "filetype-register" {
+        return "record"
+    }
+    if name == "font-list" {
+        return "list"
     }
     if name == "checksum-verify" {
         return "bool"
@@ -1076,7 +1172,7 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
-    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule")
+    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, std/desktop")
     lines.push("OS Modules (top-level imports):")
     lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds, win/svc")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
@@ -1242,6 +1338,18 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "schedule-enable" { return .Some("schedule-enable <name> [--scope user|machine] [--backend auto|...] — Enable a scheduled task; true if found (std/schedule).") }
     if name == "schedule-disable" { return .Some("schedule-disable <name> [--scope user|machine] [--backend auto|...] — Disable a scheduled task; true if found (std/schedule).") }
     if name == "schedule-run" { return .Some("schedule-run <name> [--scope user|machine] [--backend auto|...] — Run a scheduled task once now; true if found (std/schedule).") }
+    if name == "font-install" { return .Some("font-install <path> [--scope user|machine] — Install a font (.ttf/.otf/.woff/.woff2/.ttc/.otc) into the OS font directory and refresh the font cache best-effort; {name, path, dest, scope, installed} (std/desktop).") }
+    if name == "font-remove" { return .Some("font-remove <name> [--scope user|machine] — Remove a matching font file from the scope font dir (plus its Windows registry entry); true if removed (std/desktop).") }
+    if name == "font-list" { return .Some("font-list [--scope user|machine] — Installed fonts as [{name, path, scope}] (std/desktop).") }
+    if name == "icon-install" { return .Some("icon-install <path> <name> [--size 256] [--scope user|machine] — Install an app icon (.svg/.png/.ico/.icns) under the validated icon name; {name, path, dest, scope, installed} (std/desktop).") }
+    if name == "icon-remove" { return .Some("icon-remove <name> [--size 256] [--scope user|machine] — Remove an installed app icon by name; true if removed (std/desktop).") }
+    if name == "menu-install" { return .Some("menu-install <name> <exec> [--id <id>] [--comment <c>] [--icon <i>] [--categories <list>] [--terminal] [--mime <list>] [--scope user|machine] — Install an OS menu entry (Freedesktop .desktop on Linux, .lnk shortcut on Windows, launcher .app bundle on macOS); {id, name, path, scope, installed} (std/desktop).") }
+    if name == "menu-remove" { return .Some("menu-remove <name-or-id> [--scope user|machine] — Remove an OS menu entry by display name or id; true if removed (std/desktop).") }
+    if name == "shortcut-install" { return .Some("shortcut-install <name> <exec> [--id <id>] [--comment <c>] [--icon <i>] [--terminal] — Install a desktop shortcut (.desktop on Linux, .command on macOS, .lnk on Windows); {id, name, path, installed} (std/desktop; alias desktop-shortcut-install).") }
+    if name == "desktop-shortcut-install" { return .Some("desktop-shortcut-install <name> <exec> [--id <id>] [--comment <c>] [--icon <i>] [--terminal] — Alias of shortcut-install (std/desktop).") }
+    if name == "shortcut-remove" { return .Some("shortcut-remove <name-or-id> — Remove a desktop shortcut by display name or id; true if removed (std/desktop).") }
+    if name == "filetype-register" { return .Some("filetype-register <ext> <app-id> <exec> [--mime <type>] [--description <d>] [--icon <i>] [--scope user|machine] — Associate a file extension with an app (shared-mime-info XML + .desktop on Linux, registry classes on Windows, CFBundleDocumentTypes on macOS); {ext, app_id, mime, target, scope, registered} (std/desktop).") }
+    if name == "filetype-remove" { return .Some("filetype-remove <ext> [--app-id <id>] [--scope user|machine] — Remove a file-extension association; true if removed (std/desktop).") }
     if name == "map" { return .Some("map <list> { |x| ... } — Apply a closure to each element (global collection builtin).") }
     if name == "reduce" { return .Some("reduce <list> <init> { |acc, x| ... } — Fold a list with a closure (global collection builtin).") }
     if name == "sort-by" { return .Some("sort-by <list> [field|{ |x| key }] [--desc] — Sort records by field/key, or values directly (global).") }

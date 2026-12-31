@@ -1,0 +1,1727 @@
+namespace vaelshell.engine
+
+// `std/desktop`: cross-platform desktop provisioning for fonts, app
+// icons, OS menu items (Start Menu / Applications), desktop shortcuts,
+// and file-extension associations.
+//
+// Linux writes Freedesktop files under `$XDG_DATA_HOME` (fonts, hicolor
+// icons, `.desktop` entries, shared-mime-info XML) and refreshes caches
+// best-effort (`fc-cache`, `gtk-update-icon-cache`,
+// `update-desktop-database`, `update-mime-database`, `xdg-mime`).
+// macOS installs fonts under `~/Library/Fonts` (or `/Library/Fonts`),
+// icons under `~/Library/Application Support/vaelshell/icons`, and
+// minimal launcher `.app` bundles with `Contents/Info.plist` plus an
+// executable `Contents/MacOS/<id>` launcher script. Windows copies
+// fonts/icons into per-user or machine-wide locations, registers fonts
+// and filetypes in the registry via `neotales.win.reg`, and creates
+// `.lnk` shortcuts through PowerShell `WScript.Shell` COM with cleanly
+// single-quoted arguments (no injection).
+//
+// The `.desktop`, MIME XML, macOS plist, Windows shortcut script, and
+// Windows registry builders are pure functions (`format_desktop_entry`,
+// `format_mime_xml`, `format_macos_info_plist`,
+// `format_windows_shortcut_script`, `format_windows_filetype_registry`)
+// so they are unit-testable on every OS. All operations are
+// sandbox-aware: `--readonly-fs` refuses mutations, `--allow-dir`
+// confines file targets, `--dry-run` logs `[dry-run] <desc>` and skips,
+// and `--no-exec` skips best-effort refresh commands (and refuses the
+// operations that fundamentally require spawning one, such as Windows
+// `.lnk` creation). Names and ids are validated against path traversal
+// (`..`, `/`, `\`, NUL).
+
+/// Returns `true` for the `std/desktop` functions.
+pub fn is_desktop_builtin(name: str) -> bool {
+    name == "font-install" || name == "font-remove" || name == "font-list"
+        || name == "icon-install" || name == "icon-remove"
+        || name == "menu-install" || name == "menu-remove"
+        || name == "shortcut-install" || name == "desktop-shortcut-install"
+        || name == "shortcut-remove"
+        || name == "filetype-register" || name == "filetype-remove"
+}
+
+priv fn desktop_fail(op: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "std/desktop: ${op}: ${message}", trace: [] }
+}
+
+/// Lowercases ASCII letters in `s`.
+pub fn desktop_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn desktop_has_bad_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn desktop_sanitize_line(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            out.push(32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn desktop_xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Returns `true` when `s` is a safe desktop id: `[A-Za-z0-9_.-]+`, not
+/// starting with `.`, and containing no `..` traversal segment, path
+/// separators, whitespace, or NUL.
+pub fn is_valid_desktop_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 {
+        return false
+    }
+    if s.starts_with(".") || s.contains("..") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `s` is a safe display/file-segment name for
+/// desktop provisioning: non-empty, not `.`/`..`, and containing no
+/// `/`, `\`, NUL, CR/LF, or `..` traversal marker. Spaces are allowed
+/// (menu entries are human-readable names).
+pub fn is_valid_desktop_name(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() || t == "." || t == ".." {
+        return false
+    }
+    if t.contains("..") || t.contains("/") || t.contains("\\") {
+        return false
+    }
+    !desktop_has_bad_bytes(t)
+}
+
+/// Derives a safe desktop id from a display `name`: ASCII letters,
+/// digits, `_`, and `.` are kept; every other run becomes a single `-`.
+/// Leading/trailing `-`/`.` are dropped, and an empty result becomes
+/// `"app"`.
+pub fn desktop_id_from_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_sep = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if alnum || b == 95u8 {
+            out.push_byte(b)
+            prev_sep = false
+        } else if b == 46u8 {
+            if !prev_sep {
+                out.push_byte(46u8)
+                prev_sep = true
+            }
+        } else if !prev_sep {
+            out.push_byte(45u8)
+            prev_sep = true
+        }
+    }
+    let cur_text = out.to_str() catch { std.Malformed { .. } => "" }
+    let cur_trimmed = cur_text.clone()
+    while cur_trimmed.ends_with("-") || cur_trimmed.ends_with(".") {
+        cur_trimmed = cur_trimmed[0u64..(cur_trimmed.len() - 1u64)].clone()
+    }
+    if cur_trimmed.is_empty() {
+        "app"
+    } else {
+        cur_trimmed.clone()
+    }
+}
+
+/// Normalizes a file-extension argument: trims whitespace, strips one
+/// leading `.`, and lowercases it (`".VASH"` -> `"vash"`).
+pub fn desktop_normalize_ext(raw: str) -> str {
+    let t = raw.trim()
+    let stripped = if t.starts_with(".") { t[1u64..t.len()].clone() } else { t.clone() }
+    desktop_lower(stripped)
+}
+
+/// Returns `true` when `raw` normalizes to a safe file extension:
+/// `[A-Za-z0-9_-]+` (after stripping one leading `.`), at most 32 chars.
+pub fn is_valid_file_ext(raw: str) -> bool {
+    let e = desktop_normalize_ext(raw.clone())
+    if e.is_empty() || e.len() > 32u64 {
+        return false
+    }
+    for i in 0..e.len() {
+        let b = e.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `ext` (lowercase, no dot) is a font extension
+/// (`.ttf`, `.otf`, `.woff`, `.woff2`, `.ttc`, `.otc`).
+pub fn desktop_is_font_ext(ext: str) -> bool {
+    ext == "ttf" || ext == "otf" || ext == "woff" || ext == "woff2" || ext == "ttc" || ext == "otc"
+}
+
+/// Returns `true` when `ext` (lowercase, no dot) is an icon extension
+/// (`.svg`, `.png`, `.ico`, `.icns`).
+pub fn desktop_is_icon_ext(ext: str) -> bool {
+    ext == "svg" || ext == "png" || ext == "ico" || ext == "icns"
+}
+
+/// Returns `true` when `mime` is a safe MIME type token: `type/subtype`
+/// with only `[A-Za-z0-9.+\-_/]` characters and no empty segments.
+pub fn is_valid_desktop_mime(mime: str) -> bool {
+    let m = mime.trim()
+    if m.is_empty() || m.len() > 128u64 || !m.contains("/") {
+        return false
+    }
+    if m.starts_with("/") || m.ends_with("/") || m.contains("//") || m.contains("..") {
+        return false
+    }
+    for i in 0..m.len() {
+        let b = m.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 43u8 || b == 45u8 || b == 95u8 || b == 47u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `cat` is a safe Freedesktop category token
+/// (`[A-Za-z0-9_-]+`).
+pub fn is_valid_desktop_category(cat: str) -> bool {
+    if cat.is_empty() || cat.len() > 64u64 {
+        return false
+    }
+    for i in 0..cat.len() {
+        let b = cat.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits `text` on `;` and `,` separators, dropping empty fields.
+pub fn desktop_split_list_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_cur = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 59u8 || b == 44u8 {
+            if has_cur {
+                out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+                cur.clear()
+                has_cur = false
+            }
+        } else {
+            cur.push_byte(b)
+            has_cur = true
+        }
+    }
+    if has_cur {
+        out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    }
+    out
+}
+
+priv fn desktop_basename(path: str) -> str {
+    let p = path.trim()
+    let last: Option<u64> = .None
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(idx) => p[(idx + 1u64)..p.len()].clone(),
+        .None => p.clone(),
+    }
+}
+
+priv fn desktop_ext_lower(path: str) -> str {
+    let base = desktop_basename(path.clone())
+    let dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(idx) => desktop_lower(base[(idx + 1u64)..base.len()].clone()),
+        .None => "",
+    }
+}
+
+priv fn desktop_stem(basename: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..basename.len() {
+        if basename.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(0u64) => basename.clone(),
+        .Some(idx) => basename[0u64..idx].clone(),
+        .None => basename.clone(),
+    }
+}
+
+priv fn desktop_strip_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix.clone()) && s.len() > suffix.len() {
+        s[0u64..(s.len() - suffix.len())].clone()
+    } else {
+        s.clone()
+    }
+}
+
+// --- Pure generators -----------------------------------------------------------
+
+/// Renders a Freedesktop `.desktop` entry (`[Desktop Entry]` with
+/// `Type`, `Name`, optional `Comment`/`Icon`, `Exec`, `Terminal`, and
+/// trailing-semicolon `Categories=`/`MimeType=` lists). Values are
+/// line-sanitized so embedded newlines cannot inject extra keys.
+pub fn format_desktop_entry(name: str, exec_cmd: str, comment: str, icon: str, categories: Vec<str>, terminal: bool, mimes: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("[Desktop Entry]\n")
+    buf.push_str("Type=Application\n")
+    buf.push_str("Name=${desktop_sanitize_line(name.clone())}\n")
+    if !comment.trim().is_empty() {
+        buf.push_str("Comment=${desktop_sanitize_line(comment.clone())}\n")
+    }
+    buf.push_str("Exec=${desktop_sanitize_line(exec_cmd.clone())}\n")
+    if !icon.trim().is_empty() {
+        buf.push_str("Icon=${desktop_sanitize_line(icon.clone())}\n")
+    }
+    buf.push_str("Terminal=${terminal}\n")
+    if !categories.is_empty() {
+        let cats: Vec<str> = []
+        for c in categories.clone() {
+            cats.push(desktop_sanitize_line(c.trim()))
+        }
+        buf.push_str("Categories=${std.text.join(cats.clone(), ";")};\n")
+    }
+    if !mimes.is_empty() {
+        let ms: Vec<str> = []
+        for m in mimes.clone() {
+            ms.push(desktop_sanitize_line(m.trim()))
+        }
+        buf.push_str("MimeType=${std.text.join(ms.clone(), ";")};\n")
+    }
+    buf.push_str("NoDisplay=false\n")
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Renders a Freedesktop shared-mime-info XML document registering the
+/// glob `*.<ext>` for `mime`, with an optional human-readable comment.
+pub fn format_mime_xml(ext: str, mime: str, description: str) -> str {
+    let e = desktop_normalize_ext(ext.clone())
+    let comment = if description.trim().is_empty() {
+        "${e} file"
+    } else {
+        desktop_sanitize_line(description.clone())
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    buf.push_str("<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n")
+    buf.push_str("  <mime-type type=\"${desktop_xml_escape(mime.clone())}\">\n")
+    buf.push_str("    <comment>${desktop_xml_escape(comment.clone())}</comment>\n")
+    buf.push_str("    <glob pattern=\"*.${desktop_xml_escape(e.clone())}\"/>\n")
+    buf.push_str("  </mime-type>\n")
+    buf.push_str("</mime-info>\n")
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Renders a minimal macOS launcher `Info.plist` for bundle id `id`:
+/// `CFBundleExecutable`/`CFBundleIdentifier`/`CFBundleName`, an optional
+/// `CFBundleIconFile`, and — when `ext` is non-empty — a
+/// `CFBundleDocumentTypes` entry mapping the extension and MIME type.
+pub fn format_macos_info_plist(id: str, name: str, icon: str, ext: str, mime: str, description: str) -> str {
+    let e = desktop_normalize_ext(ext.clone())
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    buf.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    buf.push_str("<plist version=\"1.0\">\n<dict>\n")
+    buf.push_str("<key>CFBundleExecutable</key>\n<string>${desktop_xml_escape(id.clone())}</string>\n")
+    buf.push_str("<key>CFBundleIdentifier</key>\n<string>${desktop_xml_escape(id.clone())}</string>\n")
+    buf.push_str("<key>CFBundleName</key>\n<string>${desktop_xml_escape(name.clone())}</string>\n")
+    buf.push_str("<key>CFBundlePackageType</key>\n<string>APPL</string>\n")
+    buf.push_str("<key>CFBundleShortVersionString</key>\n<string>1.0</string>\n")
+    if !icon.trim().is_empty() {
+        buf.push_str("<key>CFBundleIconFile</key>\n<string>${desktop_xml_escape(icon.clone())}</string>\n")
+    }
+    if !e.is_empty() {
+        let type_name = if description.trim().is_empty() { "${e} file".clone() } else { description.clone() }
+        let mime_text = if mime.trim().is_empty() { "application/x-${e}".clone() } else { mime.clone() }
+        buf.push_str("<key>CFBundleDocumentTypes</key>\n<array>\n<dict>\n")
+        buf.push_str("<key>CFBundleTypeName</key>\n<string>${desktop_xml_escape(type_name.clone())}</string>\n")
+        buf.push_str("<key>CFBundleTypeExtensions</key>\n<array>\n<string>${desktop_xml_escape(e.clone())}</string>\n</array>\n")
+        buf.push_str("<key>CFBundleTypeMIMEType</key>\n<array>\n<string>${desktop_xml_escape(mime_text.clone())}</string>\n</array>\n")
+        buf.push_str("<key>CFBundleTypeRole</key>\n<string>Viewer</string>\n")
+        buf.push_str("</dict>\n</array>\n")
+    }
+    buf.push_str("</dict>\n</plist>\n")
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Renders the POSIX shell launcher script placed at
+/// `Contents/MacOS/<id>` in a macOS `.app` bundle (or a `~/Desktop`
+/// `.command` file): `exec <cmd> "$@"`.
+pub fn format_macos_launcher_script(exec_cmd: str) -> str {
+    let cmd = desktop_sanitize_line(exec_cmd.clone())
+    "#!/bin/sh\nexec ${cmd} \"$@\"\n"
+}
+
+/// Single-quotes `s` for PowerShell: wraps it in `'` and doubles any
+/// embedded single quote, so the value can never break out of its
+/// string literal.
+pub fn desktop_powershell_quote(s: str) -> str {
+    let inner = s.replace("'", "''")
+    "'${inner}'"
+}
+
+/// Splits a Windows command string into `(target, arguments)`: a
+/// leading `"..."` quoted target is honored, otherwise the target is
+/// the first whitespace-delimited token.
+pub fn desktop_split_windows_command(cmd: str) -> (str, str) {
+    let t = cmd.trim()
+    if t.starts_with("\"") {
+        let close: Option<u64> = .None
+        for i in 1..t.len() {
+            if t.byte(i) == 34u8 {
+                close = .Some(i)
+                break
+            }
+        }
+        match close {
+            .Some(ci) => {
+                let target = t[1u64..ci].clone()
+                let rest = t[(ci + 1u64)..t.len()].clone().trim()
+                (target.clone(), rest.clone())
+            },
+            .None => (t.clone(), "".clone()),
+        }
+    } else {
+        let split_at: Option<u64> = .None
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b == 32u8 || b == 9u8 {
+                split_at = .Some(i)
+                break
+            }
+        }
+        match split_at {
+            .Some(si) => (t[0u64..si].clone(), t[si..t.len()].clone().trim()),
+            .None => (t.clone(), "".clone()),
+        }
+    }
+}
+
+/// Renders the one-line PowerShell script that creates the `.lnk`
+/// shortcut at `link_path` pointing at `target` with `arguments`, via
+/// the `WScript.Shell` COM object. Every path/argument is single-quoted
+/// with `desktop_powershell_quote`, so values cannot inject commands.
+pub fn format_windows_shortcut_script(link_path: str, target: str, arguments: str, icon: str) -> str {
+    let script = "$$s = (New-Object -ComObject WScript.Shell).CreateShortcut(${desktop_powershell_quote(link_path.clone())}); $$s.TargetPath = ${desktop_powershell_quote(target.clone())}; $$s.Arguments = ${desktop_powershell_quote(arguments.clone())}"
+    let with_icon = if icon.trim().is_empty() {
+        script.clone()
+    } else {
+        "${script}; $$s.IconLocation = ${desktop_powershell_quote(icon.clone())}"
+    }
+    "${with_icon}; $$s.Save()"
+}
+
+/// Returns the registry lines (pure description) that
+/// `filetype-register` writes on Windows for (`scope`, `ext`, `app_id`,
+/// `exec_cmd`): `HKCU\Software\Classes\.<ext>` defaults to the app id,
+/// the app key carries the description (or app id), and its
+/// `shell\open\command` default is `"<exec>" "%1"`. `machine` scope
+/// uses the `HKLM` hive instead of `HKCU`.
+pub fn format_windows_filetype_registry(scope: str, ext: str, app_id: str, exec_cmd: str, description: str) -> Vec<str> {
+    let e = desktop_normalize_ext(ext.clone())
+    let hive = if desktop_lower(scope.clone()) == "machine" { "HKLM" } else { "HKCU" }
+    let label = if description.trim().is_empty() { app_id.clone() } else { description.clone() }
+    let command = "\"${desktop_sanitize_line(exec_cmd.clone())}\" \"%1\""
+    [
+        "${hive}\\Software\\Classes\\.${e} = ${app_id}",
+        "${hive}\\Software\\Classes\\${app_id} = ${label}",
+        "${hive}\\Software\\Classes\\${app_id}\\shell\\open\\command = ${command}",
+    ]
+}
+
+/// Returns the Fonts registry value name for a font `filename` on
+/// Windows (`"<filename>"`, stored under `...\\CurrentVersion\\Fonts`).
+pub fn desktop_windows_font_value_name(filename: str) -> str {
+    filename.trim().clone()
+}
+
+priv fn desktop_trim_trailing_sep(s: str) -> str {
+    let cur_text = s.clone()
+    while cur_text.ends_with("/") || cur_text.ends_with("\\") {
+        if cur_text.len() <= 1u64 {
+            break
+        }
+        cur_text = cur_text[0u64..(cur_text.len() - 1u64)].clone()
+    }
+    cur_text
+}
+
+/// Pure font-directory resolution per OS/scope from explicit roots:
+/// Linux `$XDG_DATA_HOME/fonts` (default `~/.local/share/fonts`) or
+/// `/usr/local/share/fonts`; macOS `~/Library/Fonts` or `/Library/Fonts`;
+/// Windows `%LOCALAPPDATA%\Microsoft\Windows\Fonts` or
+/// `%WINDIR%\Fonts`.
+pub fn desktop_font_dir_for(os_name: str, scope: str, home: str, xdg_data: str, localappdata: str, windir: str) -> str {
+    let machine = desktop_lower(scope.clone()) == "machine"
+    if os_name == "windows" {
+        if machine {
+            let base = if windir.trim().is_empty() { "C:\\Windows".clone() } else { desktop_trim_trailing_sep(windir.clone()) }
+            "${base}\\Fonts"
+        } else {
+            let base = if localappdata.trim().is_empty() {
+                let h = if home.trim().is_empty() { ".".clone() } else { desktop_trim_trailing_sep(home.clone()) }
+                "${h}\\AppData\\Local"
+            } else {
+                desktop_trim_trailing_sep(localappdata.clone())
+            }
+            "${base}\\Microsoft\\Windows\\Fonts"
+        }
+    } else if os_name == "macos" {
+        if machine {
+            "/Library/Fonts"
+        } else {
+            let h = if home.trim().is_empty() { "~".clone() } else { desktop_trim_trailing_sep(home.clone()) }
+            "${h}/Library/Fonts"
+        }
+    } else {
+        if machine {
+            "/usr/local/share/fonts"
+        } else if !xdg_data.trim().is_empty() {
+            "${desktop_trim_trailing_sep(xdg_data.clone())}/fonts"
+        } else {
+            let h = if home.trim().is_empty() { "~".clone() } else { desktop_trim_trailing_sep(home.clone()) }
+            "${h}/.local/share/fonts"
+        }
+    }
+}
+
+/// Pure icon-destination resolution per OS/scope: Linux hicolor
+/// `scalable/apps` for `.svg` or `<size>x<size>/apps` otherwise; macOS
+/// `~/Library/Application Support/vaelshell/icons` (or `/Library/...`);
+/// Windows `%LOCALAPPDATA%\vaelshell\icons` (or `%PROGRAMDATA%\...`).
+pub fn desktop_icon_dest_for(os_name: str, scope: str, home: str, xdg_data: str, localappdata: str, programdata: str, name: str, ext: str, size: i64) -> str {
+    let machine = desktop_lower(scope.clone()) == "machine"
+    let e = desktop_lower(ext.clone())
+    if os_name == "windows" {
+        let base = if machine {
+            if programdata.trim().is_empty() { "C:\\ProgramData".clone() } else { desktop_trim_trailing_sep(programdata.clone()) }
+        } else if !localappdata.trim().is_empty() {
+            desktop_trim_trailing_sep(localappdata.clone())
+        } else {
+            let h = if home.trim().is_empty() { ".".clone() } else { desktop_trim_trailing_sep(home.clone()) }
+            "${h}\\AppData\\Local"
+        }
+        "${base}\\vaelshell\\icons\\${name}.${e}"
+    } else if os_name == "macos" {
+        if machine {
+            "/Library/Application Support/vaelshell/icons/${name}.${e}"
+        } else {
+            let h = if home.trim().is_empty() { "~".clone() } else { desktop_trim_trailing_sep(home.clone()) }
+            "${h}/Library/Application Support/vaelshell/icons/${name}.${e}"
+        }
+    } else {
+        let base = if machine {
+            "/usr/local/share/icons/hicolor".clone()
+        } else if !xdg_data.trim().is_empty() {
+            "${desktop_trim_trailing_sep(xdg_data.clone())}/icons/hicolor"
+        } else {
+            let h = if home.trim().is_empty() { "~".clone() } else { desktop_trim_trailing_sep(home.clone()) }
+            "${h}/.local/share/icons/hicolor"
+        }
+        if e == "svg" {
+            "${base}/scalable/apps/${name}.svg"
+        } else {
+            "${base}/${size}x${size}/apps/${name}.${e}"
+        }
+    }
+}
+
+// --- Evaluator-side helpers ------------------------------------------------------
+
+priv fn dt_home(ev: Evaluator) -> str {
+    (ev.env_vars.lookup("HOME") ?? (ev.env_vars.lookup("USERPROFILE") ?? "")).clone()
+}
+
+priv fn dt_xdg_data(ev: Evaluator) -> str {
+    let x = (ev.env_vars.lookup("XDG_DATA_HOME") ?? "").clone()
+    if !x.is_empty() {
+        return ev.resolve_user_path(x.clone())
+    }
+    let home = dt_home(ev.clone())
+    if !home.is_empty() {
+        return ev.resolve_user_path("${home}/.local/share")
+    }
+    ev.resolve_user_path("~/.local/share")
+}
+
+priv fn dt_font_dir(ev: Evaluator, scope: str) -> str {
+    let os_name = os_host_name()
+    let home = dt_home(ev.clone())
+    let xdg = dt_xdg_data(ev.clone())
+    let local = (ev.env_vars.lookup("LOCALAPPDATA") ?? "").clone()
+    let windir = (ev.env_vars.lookup("WINDIR") ?? (ev.env_vars.lookup("SystemRoot") ?? "")).clone()
+    let dir = desktop_font_dir_for(os_name.clone(), scope.clone(), home.clone(), xdg.clone(), local.clone(), windir.clone())
+    if os_name == "windows" {
+        dir.clone()
+    } else {
+        ev.resolve_user_path(dir.clone())
+    }
+}
+
+priv fn dt_icon_dest(ev: Evaluator, scope: str, name: str, ext: str, size: i64) -> str {
+    let os_name = os_host_name()
+    let home = dt_home(ev.clone())
+    let xdg = dt_xdg_data(ev.clone())
+    let local = (ev.env_vars.lookup("LOCALAPPDATA") ?? "").clone()
+    let pdata = (ev.env_vars.lookup("PROGRAMDATA") ?? "").clone()
+    let dest = desktop_icon_dest_for(os_name.clone(), scope.clone(), home.clone(), xdg.clone(), local.clone(), pdata.clone(), name.clone(), ext.clone(), size)
+    if os_name == "windows" {
+        dest.clone()
+    } else {
+        ev.resolve_user_path(dest.clone())
+    }
+}
+
+priv fn dt_applications_dir(ev: Evaluator, scope: str) -> str {
+    let os_name = os_host_name()
+    let machine = scope == "machine"
+    if os_name == "linux" {
+        if machine {
+            "/usr/local/share/applications"
+        } else {
+            std.path.join(dt_xdg_data(ev.clone()), "applications")
+        }
+    } else if os_name == "macos" {
+        if machine {
+            "/Applications"
+        } else {
+            let home = dt_home(ev.clone())
+            ev.resolve_user_path("${home}/Applications")
+        }
+    } else {
+        let appdata = (ev.env_vars.lookup("APPDATA") ?? "").clone()
+        let pdata = (ev.env_vars.lookup("PROGRAMDATA") ?? "").clone()
+        if machine {
+            let base = if pdata.is_empty() { "C:\\ProgramData".clone() } else { pdata.clone() }
+            "${base}\\Microsoft\\Windows\\Start Menu\\Programs"
+        } else if !appdata.is_empty() {
+            "${appdata}\\Microsoft\\Windows\\Start Menu\\Programs"
+        } else {
+            let home = dt_home(ev.clone())
+            "${home}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"
+        }
+    }
+}
+
+priv fn dt_desktop_dir(ev: Evaluator) -> str {
+    let os_name = os_host_name()
+    let xdg = (ev.env_vars.lookup("XDG_DESKTOP_DIR") ?? "").clone()
+    if !xdg.is_empty() {
+        return ev.resolve_user_path(xdg.clone())
+    }
+    let home = dt_home(ev.clone())
+    if os_name == "windows" {
+        "${home}\\Desktop"
+    } else if !home.is_empty() {
+        ev.resolve_user_path("${home}/Desktop")
+    } else {
+        ev.resolve_user_path("~/Desktop")
+    }
+}
+
+priv fn dt_local_appdata(ev: Evaluator) -> str {
+    let local = (ev.env_vars.lookup("LOCALAPPDATA") ?? "").clone()
+    if !local.is_empty() {
+        return local
+    }
+    "${dt_home(ev.clone())}\\AppData\\Local"
+}
+
+priv fn dt_opt_text(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(_) => return .Some(""),
+                v => return .Some(Value.to_text(v)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn dt_opt_bool(opts: Vec<(str, Value)>, key: str) -> bool {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(b) => return b,
+                .Long(n) => return n != 0i64,
+                v => {
+                    let t = desktop_lower(Value.to_text(v.clone()).trim())
+                    if t == "true" || t == "1" || t == "yes" || t == "on" {
+                        return true
+                    }
+                    if t == "false" || t == "0" || t == "no" || t == "off" || t.is_empty() {
+                        return false
+                    }
+                    return Value.is_truthy(v.clone())
+                },
+            }
+        }
+    }
+    false
+}
+
+priv fn dt_opt_list(opts: Vec<(str, Value)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(_) => (),
+                .List(xs) => {
+                    for x in xs.clone() {
+                        for part in desktop_split_list_text(Value.to_text(x.clone())).clone() {
+                            let t = part.trim()
+                            if !t.is_empty() {
+                                out.push(t.clone())
+                            }
+                        }
+                    }
+                },
+                v => {
+                    for part in desktop_split_list_text(Value.to_text(v.clone())).clone() {
+                        let t = part.trim()
+                        if !t.is_empty() {
+                            out.push(t.clone())
+                        }
+                    }
+                },
+            }
+        }
+    }
+    out
+}
+
+priv fn dt_scope(op: str, opts: Vec<(str, Value)>) -> str fails { VshError } {
+    let raw = dt_opt_text(opts.clone(), "scope") ?? "user"
+    let scope = desktop_lower(raw.trim())
+    if scope.is_empty() {
+        return "user"
+    }
+    if scope == "user" || scope == "machine" {
+        return scope
+    }
+    fail desktop_fail(op, "invalid --scope '${raw}' (expected user or machine)")
+}
+
+priv fn dt_size(op: str, opts: Vec<(str, Value)>) -> i64 fails { VshError } {
+    let raw = dt_opt_text(opts.clone(), "size") ?? "256"
+    let t = raw.trim()
+    if t.is_empty() {
+        return 256i64
+    }
+    match sched_parse_i64(t.clone()) {
+        .Some(n) => {
+            if n < 1i64 || n > 4096i64 {
+                fail desktop_fail(op, "invalid --size '${raw}' (expected an integer between 1 and 4096)")
+            }
+            n
+        },
+        .None => fail desktop_fail(op, "invalid --size '${raw}' (expected an integer between 1 and 4096)"),
+    }
+}
+
+priv fn dt_require_supported(op: str) -> () fails { VshError } {
+    let os_name = os_host_name()
+    if os_name != "linux" && os_name != "macos" && os_name != "windows" {
+        fail desktop_fail(op, "std/desktop is only supported on Linux, macOS, and Windows")
+    }
+}
+
+priv fn dt_check_id(op: str, label: str, value: str) -> str fails { VshError } {
+    if !is_valid_desktop_id(value.clone()) {
+        fail desktop_fail(op, "invalid ${label} '${value}' (must match [A-Za-z0-9_.-]+ with no path traversal, separators, or whitespace)")
+    }
+    value.clone()
+}
+
+priv fn dt_check_name(op: str, label: str, value: str) -> str fails { VshError } {
+    let t = value.trim()
+    if !is_valid_desktop_name(t.clone()) {
+        fail desktop_fail(op, "invalid ${label} '${value}' (must be a single name with no '/', '\\\\', '..', or NUL)")
+    }
+    t.clone()
+}
+
+priv fn dt_check_exec(op: str, value: str) -> str fails { VshError } {
+    let t = value.trim()
+    if t.is_empty() {
+        fail desktop_fail(op, "${op} requires an executable/command")
+    }
+    if desktop_has_bad_bytes(t.clone()) {
+        fail desktop_fail(op, "invalid exec (must not contain NUL or newlines)")
+    }
+    if t.starts_with("-") {
+        fail desktop_fail(op, "invalid exec '${value}' (must not start with '-')")
+    }
+    t.clone()
+}
+
+priv fn dt_check_opt_line(op: str, label: str, value: str) -> str fails { VshError } {
+    if desktop_has_bad_bytes(value.clone()) {
+        fail desktop_fail(op, "invalid ${label} (must not contain NUL or newlines)")
+    }
+    value.trim().clone()
+}
+
+priv fn dt_one_arg(vals: Vec<Value>, piped_in: Option<Value>) -> str {
+    if !vals.is_empty() {
+        return Value.to_text(vals[0].clone())
+    }
+    match piped_in.clone() {
+        .Some(pv) => Value.to_text(pv),
+        .None => "",
+    }
+}
+
+priv fn dt_two_args(vals: Vec<Value>, piped_in: Option<Value>) -> (str, str) {
+    if piped_in.is_some() {
+        let first = Value.to_text(piped_in.clone() ?? Value.Null)
+        let second = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        (first.clone(), second.clone())
+    } else {
+        let first = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let second = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+        (first.clone(), second.clone())
+    }
+}
+
+priv fn dt_three_args(vals: Vec<Value>, piped_in: Option<Value>) -> (str, str, str) {
+    if piped_in.is_some() {
+        let a = Value.to_text(piped_in.clone() ?? Value.Null)
+        let b = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let c = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+        (a.clone(), b.clone(), c.clone())
+    } else {
+        let a = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        let b = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+        let c = if vals.len() >= 3u64 { Value.to_text(vals[2].clone()) } else { "" }
+        (a.clone(), b.clone(), c.clone())
+    }
+}
+
+/// Sandbox gate for `std/desktop` mutations: `--dry-run` logs
+/// `[dry-run] <desc>` and skips (returns `true`), `--readonly-fs`
+/// refuses. Callers then apply `sandbox_check_write` for concrete
+/// file targets (which enforces `--allow-dir`).
+priv fn dt_gate(mut ev: Evaluator, desc: str) -> bool fails { VshError } {
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ${desc}\n")
+        return true
+    }
+    if ev.readonly_fs {
+        fail .RuntimeError { code: 1i64, message: "sandbox: filesystem is read-only", trace: [] }
+    }
+    false
+}
+
+priv fn dt_require_exec() -> () fails { VshError } {
+    fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+}
+
+priv fn dt_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dt_read_text(path: str) -> str needs { std.sys.Fs } {
+    if !dt_exists(path.clone()) {
+        return ""
+    }
+    std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn dt_write_text_or_fail(op: str, path: str, text: str) -> () needs { std.sys.Fs } fails { VshError } {
+    let parent = std.path.parent(path.clone()) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _mk: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let ok: Option<()> = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if ok.is_none() {
+        fail desktop_fail(op, "cannot write '${path}'")
+    }
+}
+
+priv fn dt_copy_or_fail(op: str, src: str, dst: str) -> () needs { std.sys.Fs } fails { VshError } {
+    if !fs_copy_file(src.clone(), dst.clone()) {
+        fail desktop_fail(op, "cannot copy '${src}' to '${dst}'")
+    }
+}
+
+priv fn dt_remove_path(path: str) -> bool needs { std.sys.Fs } {
+    if !dt_exists(path.clone()) {
+        return false
+    }
+    let done: Option<()> = try { std.sys.Fs.remove(path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if done.is_some() {
+        return true
+    }
+    let done2: Option<()> = try { std.sys.Fs.remove_tree(path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    done2.is_some()
+}
+
+priv fn dt_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => [] }
+    let out: Vec<str> = []
+    for e in entries.clone() {
+        out.push(e.name.clone())
+    }
+    out
+}
+
+/// Best-effort external command: every failure (not found, non-zero
+/// exit, spawn failure) is swallowed. Callers guard `--no-exec`.
+priv fn dt_run_best_effort(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let got: Result<neotales.exec.Output, neotales.exec.ExecError> = try {
+        .Ok(neotales.exec.Command.new(prog.clone()).args(args.clone()).output()?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(out) => out.code == 0i32,
+        .Err(_) => false,
+    }
+}
+
+priv fn dt_run_required(op: str, prog: str, args: Vec<str>) -> () needs { std.sys.Process } fails { VshError } {
+    let got: Result<neotales.exec.Output, neotales.exec.ExecError> = try {
+        .Ok(neotales.exec.Command.new(prog.clone()).args(args.clone()).output()?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(out) => {
+            if out.code != 0i32 {
+                fail desktop_fail(op, "'${prog}' failed (exit ${out.code.to_i64()})")
+            }
+            ()
+        },
+        .Err(.NotFound { .. }) => fail desktop_fail(op, "'${prog}' command not found"),
+        .Err(.SpawnFailed { message, .. }) => fail desktop_fail(op, "'${prog}': ${message}"),
+        .Err(_) => fail desktop_fail(op, "'${prog}' failed to run"),
+    }
+}
+
+priv fn dt_chmod_x(ev: Evaluator, path: str) -> bool needs { std.sys.Process } {
+    if ev.no_exec || ev.dry_run {
+        return false
+    }
+    if os_host_name() == "windows" {
+        return false
+    }
+    dt_run_best_effort("chmod".clone(), ["+x".clone(), path.clone()])
+}
+
+priv fn dt_mkdir_all(path: str) -> bool needs { std.sys.Fs } {
+    let ok: Option<()> = try { std.sys.Fs.make_dir_all(path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    ok.is_some()
+}
+
+priv fn dt_win_hive(scope: str) -> neotales.win.reg.Hive {
+    if scope == "machine" { .Hklm } else { .Hkcu }
+}
+
+priv fn dt_win_reg_name(scope: str) -> str {
+    if scope == "machine" { "HKLM" } else { "HKCU" }
+}
+
+priv fn dt_win_reg_set(op: str, scope: str, subkey: str, value_name: str, data: str) -> () needs { neotales.win.reg.RegStore } fails { VshError } {
+    let stored: Result<(), neotales.win.reg.RegError> = try {
+        neotales.win.reg.RegStore.set_value(dt_win_hive(scope.clone()), subkey.clone(), value_name.clone(), .Sz(data.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match stored {
+        .Ok(()) => (),
+        .Err(e) => fail desktop_fail(op, neotales.win.reg.RegError.describe(e.clone())),
+    }
+}
+
+priv fn dt_win_reg_delete_value(scope: str, subkey: str, value_name: str) -> bool needs { neotales.win.reg.RegStore } {
+    let done: Result<(), neotales.win.reg.RegError> = try {
+        neotales.win.reg.RegStore.delete_value(dt_win_hive(scope.clone()), subkey.clone(), value_name.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match done {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn dt_win_reg_delete_tree(scope: str, subkey: str) -> bool needs { neotales.win.reg.RegStore } {
+    let done: Result<(), neotales.win.reg.RegError> = try {
+        neotales.win.reg.RegStore.delete_tree(dt_win_hive(scope.clone()), subkey.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match done {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn dt_win_reg_get(scope: str, subkey: str, value_name: str) -> str needs { neotales.win.reg.RegStore } {
+    let got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+        .Ok(neotales.win.reg.RegStore.get_value(dt_win_hive(scope.clone()), subkey.clone(), value_name.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(.Sz(s)) => s.clone(),
+        .Ok(.ExpandSz(s)) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn dt_record_font(name: str, path: str, dest: str, scope: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("path", Value.Str(path.clone()))
+    m.insert("dest", Value.Str(dest.clone()))
+    m.insert("scope", Value.Str(scope.clone()))
+    m.insert("installed", Value.Bool(true))
+    Value.Record(m)
+}
+
+priv fn dt_record_font_entry(name: str, path: str, scope: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("path", Value.Str(path.clone()))
+    m.insert("scope", Value.Str(scope.clone()))
+    Value.Record(m)
+}
+
+priv fn dt_record_menu(id: str, name: str, path: str, scope: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("id", Value.Str(id.clone()))
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("path", Value.Str(path.clone()))
+    m.insert("scope", Value.Str(scope.clone()))
+    m.insert("installed", Value.Bool(true))
+    Value.Record(m)
+}
+
+priv fn dt_record_shortcut(id: str, name: str, path: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("id", Value.Str(id.clone()))
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("path", Value.Str(path.clone()))
+    m.insert("installed", Value.Bool(true))
+    Value.Record(m)
+}
+
+priv fn dt_record_filetype(ext: str, app_id: str, mime: str, target: str, scope: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("ext", Value.Str(ext.clone()))
+    m.insert("app_id", Value.Str(app_id.clone()))
+    m.insert("mime", Value.Str(mime.clone()))
+    m.insert("target", Value.Str(target.clone()))
+    m.insert("scope", Value.Str(scope.clone()))
+    m.insert("registered", Value.Bool(true))
+    Value.Record(m)
+}
+
+/// Finds a `.desktop` file in `dir` whose stem equals `arg` (also
+/// accepting a trailing `.desktop` on `arg`) or whose `Name=` line
+/// equals `arg`; `.desktop` file path or `""`.
+priv fn dt_find_desktop_file(dir: str, arg: str) -> str needs { std.sys.Fs } {
+    let stem_arg = desktop_strip_suffix(arg.clone(), ".desktop")
+    let exact = std.path.join(dir.clone(), "${stem_arg}.desktop")
+    if dt_exists(exact.clone()) {
+        return exact.clone()
+    }
+    for entry in sort_strings(dt_list_names(dir.clone())).clone() {
+        if entry.ends_with(".desktop") {
+            let full = std.path.join(dir.clone(), entry.clone())
+            if desktop_strip_suffix(entry.clone(), ".desktop") == stem_arg {
+                return full.clone()
+            }
+            let text = dt_read_text(full.clone())
+            for ln in text.lines().clone() {
+                if ln.starts_with("Name=") && ln[5u64..ln.len()].clone().trim() == arg.trim() {
+                    return full.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn dt_windows_shortcut(op: str, ev: Evaluator, link_path: str, exec_cmd: str, icon: str) -> () needs { std.sys.Process } fails { VshError } {
+    if ev.no_exec {
+        dt_require_exec()?
+    }
+    let parts = desktop_split_windows_command(exec_cmd.clone())
+    let script = format_windows_shortcut_script(link_path.clone(), parts.0.clone(), parts.1.clone(), icon.clone())
+    dt_run_required(op.clone(), "powershell".clone(), ["-NoProfile".clone(), "-Command".clone(), script.clone()])?
+}
+
+/// Evaluates a `std/desktop` function (`font-install`/`font-remove`/
+/// `font-list`, `icon-install`/`icon-remove`,
+/// `menu-install`/`menu-remove`, `shortcut-install` (alias
+/// `desktop-shortcut-install`)/`shortcut-remove`, and
+/// `filetype-register`/`filetype-remove`) in call or command/pipeline
+/// form. Mutations honor `--dry-run`, `--readonly-fs`, `--allow-dir`,
+/// and `--no-exec` (best-effort refresh commands are skipped under
+/// `--no-exec`; operations that fundamentally spawn a command fail).
+pub fn Evaluator.eval_desktop_op(mut ev: Evaluator, op_raw: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Process, neotales.win.reg.RegStore } fails { VshError } {
+    let op = if op_raw == "desktop-shortcut-install" { "shortcut-install".clone() } else { op_raw.clone() }
+    dt_require_supported(op.clone())?
+    let os_name = os_host_name()
+
+    // --- Fonts ---------------------------------------------------------------
+    if op == "font-install" {
+        let raw_path = dt_one_arg(vals.clone(), piped_in.clone())
+        if raw_path.trim().is_empty() {
+            fail desktop_fail(op.clone(), "font-install requires a font file path")
+        }
+        let base = desktop_basename(raw_path.clone())
+        let ext = desktop_ext_lower(raw_path.clone())
+        if !desktop_is_font_ext(ext.clone()) {
+            fail desktop_fail(op.clone(), "invalid font file '${raw_path}' (expected a .ttf, .otf, .woff, .woff2, .ttc, or .otc font)")
+        }
+        if desktop_stem(base.clone()).is_empty() || base.starts_with(".") {
+            fail desktop_fail(op.clone(), "invalid font file name '${base}'")
+        }
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let src = ev.resolve_user_path(raw_path.clone())
+        ev.sandbox_check_read(src.clone())?
+        if !dt_exists(src.clone()) {
+            fail desktop_fail(op.clone(), "font file not found '${raw_path}'")
+        }
+        let dest_dir = dt_font_dir(ev.clone(), scope.clone())
+        let dest = std.path.join(dest_dir.clone(), base.clone())
+        let desc = "font-install ${base} (scope=${scope}, dest=${dest})"
+        if dt_gate(mut ev, desc.clone())? {
+            return dt_record_font(base.clone(), src.clone(), dest.clone(), scope.clone())
+        }
+        let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+        dt_copy_or_fail(op.clone(), src.clone(), dest.clone())?
+        if os_name == "windows" {
+            let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+            dt_win_reg_set(op.clone(), scope.clone(), key.clone(), desktop_windows_font_value_name(base.clone()), dest.clone())?
+        }
+        if os_name == "linux" && !ev.no_exec {
+            let _fc = dt_run_best_effort("fc-cache".clone(), ["-f".clone(), dest_dir.clone()])
+        }
+        return dt_record_font(base.clone(), src.clone(), dest.clone(), scope.clone())
+    }
+
+    if op == "font-remove" {
+        let raw_name = dt_one_arg(vals.clone(), piped_in.clone())
+        let name = dt_check_name(op.clone(), "font name", raw_name.clone())?
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let dir = dt_font_dir(ev.clone(), scope.clone())
+        ev.sandbox_check_read(dir.clone())?
+        let found: Vec<str> = []
+        let lower_arg = desktop_lower(name.clone())
+        let arg_ext = desktop_ext_lower(name.clone())
+        for entry in dt_list_names(dir.clone()).clone() {
+            if desktop_is_font_ext(desktop_ext_lower(entry.clone())) {
+                let entry_lower = desktop_lower(entry.clone())
+                let stem_lower = desktop_lower(desktop_stem(entry.clone()))
+                if entry_lower == lower_arg || stem_lower == lower_arg || (arg_ext.is_empty() && stem_lower == lower_arg) {
+                    found.push(std.path.join(dir.clone(), entry.clone()))
+                }
+            }
+        }
+        if found.is_empty() {
+            let direct = std.path.join(dir.clone(), name.clone())
+            if dt_exists(direct.clone()) {
+                found.push(direct.clone())
+            }
+        }
+        let exists = !found.is_empty()
+        let desc = "font-remove ${name} (scope=${scope})"
+        if dt_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        if !exists {
+            return Value.Bool(false)
+        }
+        let removed = false
+        for target in found.clone() {
+            let _sk = ev.sandbox_check_write(target.clone(), desc.clone())?
+            if dt_remove_path(target.clone()) {
+                removed = true
+                if os_name == "windows" {
+                    let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+                    let _rd = dt_win_reg_delete_value(scope.clone(), key.clone(), desktop_windows_font_value_name(desktop_basename(target.clone())))
+                }
+            }
+        }
+        if removed && os_name == "linux" && !ev.no_exec {
+            let _fc = dt_run_best_effort("fc-cache".clone(), ["-f".clone(), dir.clone()])
+        }
+        return Value.Bool(removed)
+    }
+
+    if op == "font-list" {
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let dir = dt_font_dir(ev.clone(), scope.clone())
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] font-list (scope=${scope})\n")
+            let empty: Vec<Value> = []
+            return Value.List(empty)
+        }
+        ev.sandbox_check_read(dir.clone())?
+        let out: Vec<Value> = []
+        for entry in sort_strings(dt_list_names(dir.clone())).clone() {
+            if desktop_is_font_ext(desktop_ext_lower(entry.clone())) {
+                out.push(dt_record_font_entry(entry.clone(), std.path.join(dir.clone(), entry.clone()), scope.clone()))
+            }
+        }
+        return Value.List(out)
+    }
+
+    // --- Icons ---------------------------------------------------------------
+    if op == "icon-install" {
+        let pair = dt_two_args(vals.clone(), piped_in.clone())
+        let raw_path = pair.0.clone()
+        let raw_name = pair.1.clone()
+        if raw_path.trim().is_empty() {
+            fail desktop_fail(op.clone(), "icon-install requires an icon file path")
+        }
+        let name = dt_check_id(op.clone(), "icon name", raw_name.trim())?
+        let ext = desktop_ext_lower(raw_path.clone())
+        if !desktop_is_icon_ext(ext.clone()) {
+            fail desktop_fail(op.clone(), "invalid icon file '${raw_path}' (expected a .svg, .png, .ico, or .icns image)")
+        }
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let size = dt_size(op.clone(), opts.clone())?
+        let src = ev.resolve_user_path(raw_path.clone())
+        ev.sandbox_check_read(src.clone())?
+        if !dt_exists(src.clone()) {
+            fail desktop_fail(op.clone(), "icon file not found '${raw_path}'")
+        }
+        let dest = dt_icon_dest(ev.clone(), scope.clone(), name.clone(), ext.clone(), size)
+        let desc = "icon-install ${name} (scope=${scope}, dest=${dest})"
+        if dt_gate(mut ev, desc.clone())? {
+            return dt_record_font(name.clone(), src.clone(), dest.clone(), scope.clone())
+        }
+        let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+        dt_copy_or_fail(op.clone(), src.clone(), dest.clone())?
+        if os_name == "linux" && !ev.no_exec {
+            let hicolor = if scope == "machine" { "/usr/local/share/icons/hicolor".clone() } else { std.path.join(std.path.join(dt_xdg_data(ev.clone()), "icons"), "hicolor") }
+            let _uc = dt_run_best_effort("gtk-update-icon-cache".clone(), ["-f".clone(), "-t".clone(), hicolor.clone()])
+        }
+        return dt_record_font(name.clone(), src.clone(), dest.clone(), scope.clone())
+    }
+
+    if op == "icon-remove" {
+        let raw_name = dt_one_arg(vals.clone(), piped_in.clone())
+        let name = dt_check_id(op.clone(), "icon name", raw_name.trim())?
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let size = dt_size(op.clone(), opts.clone())?
+        let found: Vec<str> = []
+        let exts = ["svg", "png", "ico", "icns"]
+        for ext in exts.clone() {
+            let cand = dt_icon_dest(ev.clone(), scope.clone(), name.clone(), ext.clone(), size)
+            if dt_exists(cand.clone()) {
+                found.push(cand.clone())
+            }
+        }
+        let exists = !found.is_empty()
+        let desc = "icon-remove ${name} (scope=${scope})"
+        if dt_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        if !exists {
+            return Value.Bool(false)
+        }
+        let removed = false
+        for target in found.clone() {
+            let _sk = ev.sandbox_check_write(target.clone(), desc.clone())?
+            if dt_remove_path(target.clone()) {
+                removed = true
+            }
+        }
+        if removed && os_name == "linux" && !ev.no_exec {
+            let hicolor = if scope == "machine" { "/usr/local/share/icons/hicolor".clone() } else { std.path.join(std.path.join(dt_xdg_data(ev.clone()), "icons"), "hicolor") }
+            let _uc = dt_run_best_effort("gtk-update-icon-cache".clone(), ["-f".clone(), "-t".clone(), hicolor.clone()])
+        }
+        return Value.Bool(removed)
+    }
+
+    // --- OS menu items ---------------------------------------------------------
+    if op == "menu-install" {
+        let pair = dt_two_args(vals.clone(), piped_in.clone())
+        let name = dt_check_name(op.clone(), "menu name", pair.0.clone())?
+        let exec_cmd = dt_check_exec(op.clone(), pair.1.clone())?
+        let id_raw = (dt_opt_text(opts.clone(), "id") ?? "").trim()
+        let id = if id_raw.is_empty() { desktop_id_from_name(name.clone()) } else { dt_check_id(op.clone(), "id", id_raw.clone())? }
+        let comment = dt_check_opt_line(op.clone(), "--comment", dt_opt_text(opts.clone(), "comment") ?? "")?
+        let icon = dt_check_opt_line(op.clone(), "--icon", dt_opt_text(opts.clone(), "icon") ?? "")?
+        let terminal = dt_opt_bool(opts.clone(), "terminal")
+        let categories = dt_opt_list(opts.clone(), "categories")
+        for c in categories.clone() {
+            if !is_valid_desktop_category(c.clone()) {
+                fail desktop_fail(op.clone(), "invalid category '${c}' (expected [A-Za-z0-9_-]+ tokens)")
+            }
+        }
+        let mimes = dt_opt_list(opts.clone(), "mime")
+        for mx in mimes.clone() {
+            if !is_valid_desktop_mime(mx.clone()) {
+                fail desktop_fail(op.clone(), "invalid MIME type '${mx}'")
+            }
+        }
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let dir = dt_applications_dir(ev.clone(), scope.clone())
+
+        if os_name == "linux" {
+            let dest = std.path.join(dir.clone(), "${id}.desktop")
+            let desc = "menu-install ${name} (scope=${scope}, dest=${dest})"
+            if dt_gate(mut ev, desc.clone())? {
+                return dt_record_menu(id.clone(), name.clone(), dest.clone(), scope.clone())
+            }
+            let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+            let text = format_desktop_entry(name.clone(), exec_cmd.clone(), comment.clone(), icon.clone(), categories.clone(), terminal, mimes.clone())
+            dt_write_text_or_fail(op.clone(), dest.clone(), text)?
+            if !ev.no_exec {
+                let _ud = dt_run_best_effort("update-desktop-database".clone(), [dir.clone()])
+            }
+            return dt_record_menu(id.clone(), name.clone(), dest.clone(), scope.clone())
+        }
+        if os_name == "macos" {
+            let bundle = std.path.join(dir.clone(), "${name}.app")
+            let plist = std.path.join(std.path.join(bundle.clone(), "Contents"), "Info.plist")
+            let exe_dest = std.path.join(std.path.join(bundle.clone(), "Contents"), "MacOS/${id}")
+            let desc = "menu-install ${name} (scope=${scope}, dest=${bundle})"
+            if dt_gate(mut ev, desc.clone())? {
+                return dt_record_menu(id.clone(), name.clone(), bundle.clone(), scope.clone())
+            }
+            let _sk = ev.sandbox_check_write(plist.clone(), desc.clone())?
+            let _sk2 = ev.sandbox_check_write(exe_dest.clone(), desc.clone())?
+            dt_write_text_or_fail(op.clone(), plist.clone(), format_macos_info_plist(id.clone(), name.clone(), icon.clone(), "", "", ""))?
+            dt_write_text_or_fail(op.clone(), exe_dest.clone(), format_macos_launcher_script(exec_cmd.clone()))?
+            let _cx = dt_chmod_x(ev.clone(), exe_dest.clone())
+            return dt_record_menu(id.clone(), name.clone(), bundle.clone(), scope.clone())
+        }
+        // windows
+        let dest = "${dir}\\${name}.lnk"
+        let desc = "menu-install ${name} (scope=${scope}, dest=${dest})"
+        if dt_gate(mut ev, desc.clone())? {
+            return dt_record_menu(id.clone(), name.clone(), dest.clone(), scope.clone())
+        }
+        let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+        let _mk = dt_mkdir_all(dir.clone())
+        dt_windows_shortcut(op.clone(), ev.clone(), dest.clone(), exec_cmd.clone(), icon.clone())?
+        return dt_record_menu(id.clone(), name.clone(), dest.clone(), scope.clone())
+    }
+
+    if op == "menu-remove" {
+        let raw = dt_one_arg(vals.clone(), piped_in.clone())
+        let target_name = dt_check_name(op.clone(), "menu name or id", raw.clone())?
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let dir = dt_applications_dir(ev.clone(), scope.clone())
+        ev.sandbox_check_read(dir.clone())?
+        let target = ""
+        if os_name == "linux" {
+            target = dt_find_desktop_file(dir.clone(), target_name.clone())
+        } else if os_name == "macos" {
+            let stem = desktop_strip_suffix(target_name.clone(), ".app")
+            for entry in sort_strings(dt_list_names(dir.clone())).clone() {
+                if entry.ends_with(".app") && desktop_strip_suffix(entry.clone(), ".app") == stem {
+                    target = std.path.join(dir.clone(), entry.clone())
+                    break
+                }
+            }
+            if target.is_empty() {
+                for entry in sort_strings(dt_list_names(dir.clone())).clone() {
+                    if entry.ends_with(".app") {
+                        let plist = std.path.join(std.path.join(std.path.join(dir.clone(), entry.clone()), "Contents"), "Info.plist")
+                        let text = dt_read_text(plist.clone())
+                        if text.contains("<string>${target_name}</string>") {
+                            target = std.path.join(dir.clone(), entry.clone())
+                            break
+                        }
+                    }
+                }
+            }
+        } else {
+            let stem = desktop_strip_suffix(target_name.clone(), ".lnk")
+            target = "${dir}\\${stem}.lnk"
+            if !dt_exists(target.clone()) {
+                target = ""
+            }
+        }
+        let exists = !target.is_empty() && dt_exists(target.clone())
+        let desc = "menu-remove ${target_name} (scope=${scope})"
+        if dt_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        if !exists {
+            return Value.Bool(false)
+        }
+        let _sk = ev.sandbox_check_write(target.clone(), desc.clone())?
+        let removed = dt_remove_path(target.clone())
+        if removed && os_name == "linux" && !ev.no_exec {
+            let _ud = dt_run_best_effort("update-desktop-database".clone(), [dir.clone()])
+        }
+        return Value.Bool(removed)
+    }
+
+    // --- Desktop shortcuts -------------------------------------------------------
+    if op == "shortcut-install" {
+        let pair = dt_two_args(vals.clone(), piped_in.clone())
+        let name = dt_check_name(op.clone(), "shortcut name", pair.0.clone())?
+        let exec_cmd = dt_check_exec(op.clone(), pair.1.clone())?
+        let id_raw = (dt_opt_text(opts.clone(), "id") ?? "").trim()
+        let id = if id_raw.is_empty() { desktop_id_from_name(name.clone()) } else { dt_check_id(op.clone(), "id", id_raw.clone())? }
+        let comment = dt_check_opt_line(op.clone(), "--comment", dt_opt_text(opts.clone(), "comment") ?? "")?
+        let icon = dt_check_opt_line(op.clone(), "--icon", dt_opt_text(opts.clone(), "icon") ?? "")?
+        let terminal = dt_opt_bool(opts.clone(), "terminal")
+        let dir = dt_desktop_dir(ev.clone())
+
+        if os_name == "linux" {
+            let dest = std.path.join(dir.clone(), "${id}.desktop")
+            let desc = "shortcut-install ${name} (dest=${dest})"
+            if dt_gate(mut ev, desc.clone())? {
+                return dt_record_shortcut(id.clone(), name.clone(), dest.clone())
+            }
+            let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+            let no_cats: Vec<str> = []
+            let no_mimes: Vec<str> = []
+            dt_write_text_or_fail(op.clone(), dest.clone(), format_desktop_entry(name.clone(), exec_cmd.clone(), comment.clone(), icon.clone(), no_cats.clone(), terminal, no_mimes.clone()))?
+            let _cx = dt_chmod_x(ev.clone(), dest.clone())
+            return dt_record_shortcut(id.clone(), name.clone(), dest.clone())
+        }
+        if os_name == "macos" {
+            let dest = std.path.join(dir.clone(), "${name}.command")
+            let desc = "shortcut-install ${name} (dest=${dest})"
+            if dt_gate(mut ev, desc.clone())? {
+                return dt_record_shortcut(id.clone(), name.clone(), dest.clone())
+            }
+            let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+            dt_write_text_or_fail(op.clone(), dest.clone(), format_macos_launcher_script(exec_cmd.clone()))?
+            let _cx = dt_chmod_x(ev.clone(), dest.clone())
+            return dt_record_shortcut(id.clone(), name.clone(), dest.clone())
+        }
+        let dest = "${dir}\\${name}.lnk"
+        let desc = "shortcut-install ${name} (dest=${dest})"
+        if dt_gate(mut ev, desc.clone())? {
+            return dt_record_shortcut(id.clone(), name.clone(), dest.clone())
+        }
+        let _sk = ev.sandbox_check_write(dest.clone(), desc.clone())?
+        let _mk = dt_mkdir_all(dir.clone())
+        dt_windows_shortcut(op.clone(), ev.clone(), dest.clone(), exec_cmd.clone(), icon.clone())?
+        return dt_record_shortcut(id.clone(), name.clone(), dest.clone())
+    }
+
+    if op == "shortcut-remove" {
+        let raw = dt_one_arg(vals.clone(), piped_in.clone())
+        let target_name = dt_check_name(op.clone(), "shortcut name or id", raw.clone())?
+        let dir = dt_desktop_dir(ev.clone())
+        ev.sandbox_check_read(dir.clone())?
+        let target = ""
+        if os_name == "linux" {
+            target = dt_find_desktop_file(dir.clone(), target_name.clone())
+        } else if os_name == "macos" {
+            let stem = target_name.clone()
+            let stem_cmd = desktop_strip_suffix(stem.clone(), ".command")
+            let cand1 = std.path.join(dir.clone(), "${stem_cmd}.command")
+            let cand2 = std.path.join(dir.clone(), "${desktop_strip_suffix(stem.clone(), ".app")}.app")
+            if dt_exists(cand1.clone()) {
+                target = cand1.clone()
+            } else if dt_exists(cand2.clone()) {
+                target = cand2.clone()
+            } else {
+                target = ""
+            }
+        } else {
+            let stem = desktop_strip_suffix(target_name.clone(), ".lnk")
+            target = "${dir}\\${stem}.lnk"
+            if !dt_exists(target.clone()) {
+                target = ""
+            }
+        }
+        let exists = !target.is_empty() && dt_exists(target.clone())
+        let desc = "shortcut-remove ${target_name}"
+        if dt_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        if !exists {
+            return Value.Bool(false)
+        }
+        let _sk = ev.sandbox_check_write(target.clone(), desc.clone())?
+        return Value.Bool(dt_remove_path(target.clone()))
+    }
+
+    // --- File extension associations ---------------------------------------------
+    if op == "filetype-register" {
+        let triple = dt_three_args(vals.clone(), piped_in.clone())
+        let ext_raw = triple.0.clone()
+        let app_id_raw = triple.1.clone()
+        let exec_raw = triple.2.clone()
+        if !is_valid_file_ext(ext_raw.clone()) {
+            fail desktop_fail(op.clone(), "invalid file extension '${ext_raw}' (expected [A-Za-z0-9_-]+, optional leading '.')")
+        }
+        let ext = desktop_normalize_ext(ext_raw.clone())
+        let app_id = dt_check_id(op.clone(), "app id", app_id_raw.trim())?
+        let exec_cmd = dt_check_exec(op.clone(), exec_raw.clone())?
+        let mime_raw = (dt_opt_text(opts.clone(), "mime") ?? "").trim()
+        let mime = if mime_raw.is_empty() { "application/x-${ext}".clone() } else { mime_raw.clone() }
+        if !is_valid_desktop_mime(mime.clone()) {
+            fail desktop_fail(op.clone(), "invalid MIME type '${mime}'")
+        }
+        let description = dt_check_opt_line(op.clone(), "--description", dt_opt_text(opts.clone(), "description") ?? "")?
+        let icon = dt_check_opt_line(op.clone(), "--icon", dt_opt_text(opts.clone(), "icon") ?? "")?
+        let scope = dt_scope(op.clone(), opts.clone())?
+
+        if os_name == "linux" {
+            let xdg = if scope == "machine" { "/usr/local/share".clone() } else { dt_xdg_data(ev.clone()) }
+            let packages = std.path.join(std.path.join(xdg.clone(), "mime"), "packages")
+            let xml_path = std.path.join(packages.clone(), "${app_id}-${ext}.xml")
+            let apps_dir = dt_applications_dir(ev.clone(), scope.clone())
+            let desktop_path = std.path.join(apps_dir.clone(), "${app_id}.desktop")
+            let desc = "filetype-register ${ext} -> ${app_id} (scope=${scope}, target=${desktop_path})"
+            if dt_gate(mut ev, desc.clone())? {
+                return dt_record_filetype(ext.clone(), app_id.clone(), mime.clone(), desktop_path.clone(), scope.clone())
+            }
+            let _sk = ev.sandbox_check_write(xml_path.clone(), desc.clone())?
+            let _sk2 = ev.sandbox_check_write(desktop_path.clone(), desc.clone())?
+            dt_write_text_or_fail(op.clone(), xml_path.clone(), format_mime_xml(ext.clone(), mime.clone(), description.clone()))?
+            let display = if description.is_empty() { app_id.clone() } else { description.clone() }
+            let no_cats: Vec<str> = []
+            let mime_list: Vec<str> = [mime.clone()]
+            dt_write_text_or_fail(op.clone(), desktop_path.clone(), format_desktop_entry(display.clone(), exec_cmd.clone(), description.clone(), icon.clone(), no_cats.clone(), false, mime_list.clone()))?
+            if !ev.no_exec {
+                let _um = dt_run_best_effort("update-mime-database".clone(), [std.path.join(xdg.clone(), "mime")])
+                let _xm = dt_run_best_effort("xdg-mime".clone(), ["default".clone(), mime.clone(), "${app_id}.desktop".clone()])
+            }
+            return dt_record_filetype(ext.clone(), app_id.clone(), mime.clone(), desktop_path.clone(), scope.clone())
+        }
+        if os_name == "macos" {
+            let dir = dt_applications_dir(ev.clone(), scope.clone())
+            let bundle = std.path.join(dir.clone(), "${app_id}.app")
+            let plist = std.path.join(std.path.join(bundle.clone(), "Contents"), "Info.plist")
+            let exe_dest = std.path.join(std.path.join(bundle.clone(), "Contents"), "MacOS/${app_id}")
+            let desc = "filetype-register ${ext} -> ${app_id} (scope=${scope}, target=${bundle})"
+            if dt_gate(mut ev, desc.clone())? {
+                return dt_record_filetype(ext.clone(), app_id.clone(), mime.clone(), bundle.clone(), scope.clone())
+            }
+            let _sk = ev.sandbox_check_write(plist.clone(), desc.clone())?
+            let _sk2 = ev.sandbox_check_write(exe_dest.clone(), desc.clone())?
+            dt_write_text_or_fail(op.clone(), plist.clone(), format_macos_info_plist(app_id.clone(), app_id.clone(), icon.clone(), ext.clone(), mime.clone(), description.clone()))?
+            dt_write_text_or_fail(op.clone(), exe_dest.clone(), format_macos_launcher_script(exec_cmd.clone()))?
+            let _cx = dt_chmod_x(ev.clone(), exe_dest.clone())
+            if !ev.no_exec {
+                let _ls = dt_run_best_effort("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister".clone(), ["-f".clone(), bundle.clone()])
+            }
+            return dt_record_filetype(ext.clone(), app_id.clone(), mime.clone(), bundle.clone(), scope.clone())
+        }
+        // windows registry
+        let hive_name = dt_win_reg_name(scope.clone())
+        let target = "${hive_name}\\Software\\Classes\\.${ext}"
+        let desc = "filetype-register ${ext} -> ${app_id} (scope=${scope}, target=${target})"
+        if dt_gate(mut ev, desc.clone())? {
+            return dt_record_filetype(ext.clone(), app_id.clone(), mime.clone(), target.clone(), scope.clone())
+        }
+        let label = if description.is_empty() { app_id.clone() } else { description.clone() }
+        let command = "\"${exec_cmd}\" \"%1\""
+        dt_win_reg_set(op.clone(), scope.clone(), "Software\\Classes\\.${ext}".clone(), "".clone(), app_id.clone())?
+        dt_win_reg_set(op.clone(), scope.clone(), "Software\\Classes\\${app_id}".clone(), "".clone(), label.clone())?
+        dt_win_reg_set(op.clone(), scope.clone(), "Software\\Classes\\${app_id}\\shell\\open\\command".clone(), "".clone(), command.clone())?
+        return dt_record_filetype(ext.clone(), app_id.clone(), mime.clone(), target.clone(), scope.clone())
+    }
+
+    if op == "filetype-remove" {
+        let raw_ext = dt_one_arg(vals.clone(), piped_in.clone())
+        if !is_valid_file_ext(raw_ext.clone()) {
+            fail desktop_fail(op.clone(), "invalid file extension '${raw_ext}' (expected [A-Za-z0-9_-]+, optional leading '.')")
+        }
+        let ext = desktop_normalize_ext(raw_ext.clone())
+        let app_id_raw = (dt_opt_text(opts.clone(), "app-id") ?? (dt_opt_text(opts.clone(), "app_id") ?? "")).trim()
+        let app_id_opt: Option<str> = if app_id_raw.is_empty() { .None } else { .Some(dt_check_id(op.clone(), "app id", app_id_raw.clone())?) }
+        let mime = "application/x-${ext}"
+
+        if os_name == "linux" {
+            let xdg = if (dt_scope(op.clone(), opts.clone())?) == "machine" { "/usr/local/share".clone() } else { dt_xdg_data(ev.clone()) }
+            let scope = dt_scope(op.clone(), opts.clone())?
+            let packages = std.path.join(std.path.join(xdg.clone(), "mime"), "packages")
+            let apps_dir = dt_applications_dir(ev.clone(), scope.clone())
+            ev.sandbox_check_read(packages.clone())?
+            ev.sandbox_check_read(apps_dir.clone())?
+            let found: Vec<str> = []
+            let app_ids: Vec<str> = []
+            match app_id_opt.clone() {
+                .Some(aid) => {
+                    app_ids.push(aid.clone())
+                    let xml_path = std.path.join(packages.clone(), "${aid}-${ext}.xml")
+                    if dt_exists(xml_path.clone()) {
+                        found.push(xml_path.clone())
+                    }
+                    let desktop_path = std.path.join(apps_dir.clone(), "${aid}.desktop")
+                    if dt_exists(desktop_path.clone()) {
+                        found.push(desktop_path.clone())
+                    }
+                },
+                .None => {
+                    for entry in sort_strings(dt_list_names(packages.clone())).clone() {
+                        let suffix = "-${ext}.xml"
+                        if entry.ends_with(suffix.clone()) {
+                            found.push(std.path.join(packages.clone(), entry.clone()))
+                            app_ids.push(entry[0u64..(entry.len() - suffix.len())].clone())
+                        }
+                    }
+                    for entry in sort_strings(dt_list_names(apps_dir.clone())).clone() {
+                        if entry.ends_with(".desktop") {
+                            let full = std.path.join(apps_dir.clone(), entry.clone())
+                            let text = dt_read_text(full.clone())
+                            let stem = desktop_strip_suffix(entry.clone(), ".desktop")
+                            if app_ids.contains(stem.clone()) || text.contains("MimeType=${mime};") || text.contains("MimeType=${mime}\n") {
+                                if !found.contains(full.clone()) {
+                                    found.push(full.clone())
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+            let exists = !found.is_empty()
+            let desc = "filetype-remove ${ext} (scope=${scope})"
+            if dt_gate(mut ev, desc.clone())? {
+                return Value.Bool(exists)
+            }
+            if !exists {
+                return Value.Bool(false)
+            }
+            let removed = false
+            for target in found.clone() {
+                let _sk = ev.sandbox_check_write(target.clone(), desc.clone())?
+                if dt_remove_path(target.clone()) {
+                    removed = true
+                }
+            }
+            if removed && !ev.no_exec {
+                let _um = dt_run_best_effort("update-mime-database".clone(), [std.path.join(xdg.clone(), "mime")])
+            }
+            return Value.Bool(removed)
+        }
+        if os_name == "macos" {
+            let scope = dt_scope(op.clone(), opts.clone())?
+            let dir = dt_applications_dir(ev.clone(), scope.clone())
+            ev.sandbox_check_read(dir.clone())?
+            let target = ""
+            match app_id_opt.clone() {
+                .Some(aid) => {
+                    let cand = std.path.join(dir.clone(), "${aid}.app")
+                    if dt_exists(cand.clone()) {
+                        target = cand.clone()
+                    }
+                },
+                .None => {
+                    for entry in sort_strings(dt_list_names(dir.clone())).clone() {
+                        if entry.ends_with(".app") {
+                            let plist = std.path.join(std.path.join(std.path.join(dir.clone(), entry.clone()), "Contents"), "Info.plist")
+                            let text = dt_read_text(plist.clone())
+                            if text.contains("<string>${ext}</string>") && text.contains("CFBundleDocumentTypes") {
+                                target = std.path.join(dir.clone(), entry.clone())
+                                break
+                            }
+                        }
+                    }
+                },
+            }
+            let exists = !target.is_empty()
+            let desc = "filetype-remove ${ext} (scope=${scope})"
+            if dt_gate(mut ev, desc.clone())? {
+                return Value.Bool(exists)
+            }
+            if !exists {
+                return Value.Bool(false)
+            }
+            let _sk = ev.sandbox_check_write(target.clone(), desc.clone())?
+            return Value.Bool(dt_remove_path(target.clone()))
+        }
+        // windows registry
+        let scope = dt_scope(op.clone(), opts.clone())?
+        let ext_key = "Software\\Classes\\.${ext}"
+        let known_app = match app_id_opt.clone() {
+            .Some(aid) => aid.clone(),
+            .None => dt_win_reg_get(scope.clone(), ext_key.clone(), "".clone()),
+        }
+        let exists = dt_win_reg_get(scope.clone(), ext_key.clone(), "".clone()) != "" || !known_app.is_empty()
+        let desc = "filetype-remove ${ext} (scope=${scope})"
+        if dt_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        let removed_ext = dt_win_reg_delete_tree(scope.clone(), ext_key.clone())
+        let removed_app = if known_app.is_empty() { false } else { dt_win_reg_delete_tree(scope.clone(), "Software\\Classes\\${known_app}".clone()) }
+        return Value.Bool(removed_ext || removed_app)
+    }
+
+    fail desktop_fail(op_raw.clone(), "unknown desktop operation")
+}

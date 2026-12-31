@@ -4864,3 +4864,290 @@ println "$(contains $mods 'std/schedule')"
         assert mods_out.stdout == "true\n"
     }
 }
+
+test "std/desktop pure generators validators and metadata" {
+    // --- .desktop entry generator ---
+    let entry = format_desktop_entry("My App", "/usr/bin/myapp --flag", "A comment", "myapp", ["Utility", "Text"], true, ["text/plain"])
+    assert entry.contains("[Desktop Entry]")
+    assert entry.contains("Name=My App")
+    assert entry.contains("Comment=A comment")
+    assert entry.contains("Exec=/usr/bin/myapp --flag")
+    assert entry.contains("Icon=myapp")
+    assert entry.contains("Terminal=true")
+    assert entry.contains("Categories=Utility;Text;")
+    assert entry.contains("MimeType=text/plain;")
+    let bare = format_desktop_entry("Bare", "/bin/bare", "", "", [], false, [])
+    assert bare.contains("Terminal=false")
+    assert !bare.contains("Comment=")
+    assert !bare.contains("Icon=")
+    assert !bare.contains("Categories=")
+    // --- Freedesktop MIME XML ---
+    let xml = format_mime_xml(".vash", "application/x-vash", "VaelShell script")
+    assert xml.contains("<mime-info")
+    assert xml.contains("<mime-type type=\"application/x-vash\">")
+    assert xml.contains("<glob pattern=\"*.vash\"/>")
+    assert xml.contains("<comment>VaelShell script</comment>")
+    // --- macOS Info.plist (launcher + document types) ---
+    let plist = format_macos_info_plist("com.example.myapp", "My App", "myapp", "vash", "application/x-vash", "VaelShell script")
+    assert plist.contains("CFBundleExecutable")
+    assert plist.contains("<string>com.example.myapp</string>")
+    assert plist.contains("CFBundleDocumentTypes")
+    assert plist.contains("<string>vash</string>")
+    assert plist.contains("<string>application/x-vash</string>")
+    let plain_plist = format_macos_info_plist("com.example.plain", "Plain", "", "", "", "")
+    assert !plain_plist.contains("CFBundleDocumentTypes")
+    assert format_macos_launcher_script("/usr/bin/myapp").contains("exec /usr/bin/myapp")
+    // --- Windows registry + shortcut generators ---
+    let reg_user = format_windows_filetype_registry("user", ".vash", "com.example.vash", "C:\\Tools\\vash.exe", "VaelShell script")
+    assert reg_user[0].contains("HKCU\\Software\\Classes\\.vash")
+    assert reg_user[0].contains("com.example.vash")
+    assert reg_user[1].contains("HKCU\\Software\\Classes\\com.example.vash")
+    assert reg_user[1].contains("VaelShell script")
+    assert reg_user[2].contains("shell\\open\\command")
+    assert reg_user[2].contains("\"C:\\Tools\\vash.exe\" \"%1\"")
+    let reg_machine = format_windows_filetype_registry("machine", "vash", "com.example.vash", "vash.exe", "")
+    assert reg_machine[0].starts_with("HKLM\\Software\\Classes\\")
+    let script = format_windows_shortcut_script("C:\\Users\\o'brien\\Desktop\\My App.lnk", "C:\\Tools\\vash.exe", "--flag", "")
+    assert script.contains("WScript.Shell")
+    assert script.contains("CreateShortcut('C:\\Users\\o''brien\\Desktop\\My App.lnk')")
+    assert script.contains("TargetPath = 'C:\\Tools\\vash.exe'")
+    assert desktop_powershell_quote("a'b") == "'a''b'"
+    let split = desktop_split_windows_command("\"C:\\Program Files\\vash.exe\" --open")
+    assert split.0 == "C:\\Program Files\\vash.exe"
+    assert split.1 == "--open"
+    // --- Pure per-OS destination resolution ---
+    assert desktop_font_dir_for("linux", "user", "/home/u", "/work/xdg", "", "") == "/work/xdg/fonts"
+    assert desktop_font_dir_for("linux", "machine", "/home/u", "/work/xdg", "", "") == "/usr/local/share/fonts"
+    assert desktop_font_dir_for("linux", "user", "/home/u", "", "", "") == "/home/u/.local/share/fonts"
+    assert desktop_font_dir_for("macos", "user", "/home/u", "", "", "") == "/home/u/Library/Fonts"
+    assert desktop_font_dir_for("macos", "machine", "/home/u", "", "", "") == "/Library/Fonts"
+    assert desktop_font_dir_for("windows", "machine", "C:\\Users\\u", "", "", "C:\\Windows") == "C:\\Windows\\Fonts"
+    assert desktop_icon_dest_for("linux", "user", "/home/u", "/work/xdg", "", "", "myapp", "svg", 256) == "/work/xdg/icons/hicolor/scalable/apps/myapp.svg"
+    assert desktop_icon_dest_for("linux", "user", "/home/u", "/work/xdg", "", "", "myapp", "png", 256) == "/work/xdg/icons/hicolor/256x256/apps/myapp.png"
+    assert desktop_icon_dest_for("macos", "user", "/home/u", "", "", "", "myapp", "png", 256) == "/home/u/Library/Application Support/vaelshell/icons/myapp.png"
+    assert desktop_icon_dest_for("windows", "user", "C:\\Users\\u", "", "C:\\Users\\u\\AppData\\Local", "", "myapp", "ico", 256) == "C:\\Users\\u\\AppData\\Local\\vaelshell\\icons\\myapp.ico"
+    // --- Validators / normalization ---
+    assert is_valid_desktop_id("com.example.my-app_1")
+    assert !is_valid_desktop_id("../evil")
+    assert !is_valid_desktop_id("a/b")
+    assert !is_valid_desktop_id("a\\b")
+    assert !is_valid_desktop_id("a..b")
+    assert !is_valid_desktop_id(".hidden")
+    assert !is_valid_desktop_id("")
+    assert is_valid_desktop_name("My App")
+    assert !is_valid_desktop_name("../evil")
+    assert !is_valid_desktop_name("a/b")
+    assert desktop_id_from_name("My Cool App!") == "My-Cool-App"
+    assert desktop_normalize_ext(".VASH") == "vash"
+    assert is_valid_file_ext(".vash")
+    assert !is_valid_file_ext("a/b")
+    assert !is_valid_file_ext("..vash")
+    assert !is_valid_file_ext("")
+    assert desktop_is_font_ext("ttf")
+    assert desktop_is_font_ext("woff2")
+    assert !desktop_is_font_ext("txt")
+    assert desktop_is_icon_ext("svg")
+    assert !desktop_is_icon_ext("gif")
+    assert is_valid_desktop_mime("application/x-vash")
+    assert !is_valid_desktop_mime("noslash")
+    // --- Help / module metadata ---
+    assert all_std_modules().contains("desktop")
+    assert std_module_functions("desktop") == ["font-install", "font-remove", "font-list", "icon-install", "icon-remove", "menu-install", "menu-remove", "shortcut-install", "desktop-shortcut-install", "shortcut-remove", "filetype-register", "filetype-remove"]
+    assert builtin_return_type("font-install") == "record"
+    assert builtin_return_type("font-list") == "list"
+    assert builtin_return_type("font-remove") == "bool"
+    assert builtin_return_type("icon-install") == "record"
+    assert builtin_return_type("menu-install") == "record"
+    assert builtin_return_type("menu-remove") == "bool"
+    assert builtin_return_type("shortcut-install") == "record"
+    assert builtin_return_type("desktop-shortcut-install") == "record"
+    assert builtin_return_type("filetype-register") == "record"
+    assert builtin_return_type("filetype-remove") == "bool"
+    assert builtin_param_schemas("menu-install").len() == 9u64
+    assert builtin_param_schemas("filetype-register").len() == 7u64
+    assert (format_builtin_help("menu-install") ?? "").contains("std/desktop")
+    assert (format_builtin_help("filetype-register") ?? "").contains("CFBundleDocumentTypes")
+    assert is_desktop_builtin("font-install")
+    assert is_desktop_builtin("desktop-shortcut-install")
+    assert !is_desktop_builtin("font-bogus")
+}
+
+test "std/desktop linux roundtrip fonts icons menu shortcut filetype sandbox" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let os_name = os_host_name()
+        if os_name == "linux" {
+            std.sys.Fs.make_dir_all("/work/src")?
+            std.sys.Fs.write("/work/src/Foo.ttf", std.bytes.of_str("fake-font"))?
+            std.sys.Fs.write("/work/src/Bar.otf", std.bytes.of_str("fake-font-2"))?
+            std.sys.Fs.write("/work/src/No.txt", std.bytes.of_str("not-a-font"))?
+            std.sys.Fs.write("/work/src/app.svg", std.bytes.of_str("<svg/>"))?
+            std.sys.Fs.write("/work/src/app.png", std.bytes.of_str("png-bytes"))?
+            let out = eval_source(r#"
+import std/desktop
+export XDG_DATA_HOME := "/work/xdg"
+export HOME := "/work/home"
+export XDG_DESKTOP_DIR := "/work/Desktop"
+let f = font-install "/work/src/Foo.ttf"
+let fonts = font-list
+let f2 = font-install("/work/src/Bar.otf", scope: "user")
+let fonts2 = font-list
+let rem1 = font-remove "Foo.ttf"
+let rem2 = font-remove "Foo.ttf"
+let ic1 = icon-install "/work/src/app.svg" "myapp"
+let ic2 = icon-install "/work/src/app.png" "myapp2" --size 256
+let icr1 = icon-remove "myapp"
+let icr2 = icon-remove "myapp2" --size 256
+let menu = menu-install "My App" "/usr/bin/myapp --flag" --id myapp --comment "My app" --icon myapp --categories "Utility;Text;" --mime "text/plain;application/x-vash;" --terminal
+let mrem = menu-remove "myapp"
+let sc = shortcut-install "My App" "/usr/bin/myapp" --id myapp
+let alias_sc = desktop-shortcut-install("Other App", "/usr/bin/other")
+let srem = shortcut-remove "My App"
+let srem2 = shortcut-remove "Other App"
+let ft = filetype-register ".vash" "com.vaelworks.vash" "/usr/bin/vash" --description "VaelShell script"
+let ftrem = filetype-remove "vash" --app-id "com.vaelworks.vash"
+let ftrem2 = filetype-remove "vash"
+let bad_ext = try { font-install "/work/src/No.txt" }
+let bad_icon = try { icon-install("/work/src/app.svg", "../evil") }
+let bad_menu = try { menu-install("../evil", "/usr/bin/x") }
+let bad_ft = try { filetype-register("../bad", "com.example.x", "/usr/bin/x") }
+let pipe_install = "/work/src/Bar.otf" | font-install
+let pipe_list = font-list
+let pipe_remove = "Bar.otf" | font-remove
+println "$(f.name)|$(f.installed)|$(f.scope)|$(len($fonts))|$(fonts[0].name)|$(len($fonts2))|$rem1|$rem2|$(ic1.dest)|$(ic2.dest)|$icr1|$icr2|$(menu.id)|$(menu.installed)|$mrem|$(sc.path)|$(alias_sc.id)|$srem|$srem2|$(ft.ext)|$(ft.mime)|$(ft.registered)|$ftrem|$ftrem2|$(bad_ext.is_err())|$(bad_icon.is_err())|$(bad_menu.is_err())|$(bad_ft.is_err())|$(pipe_install.installed)|$(len($pipe_list))|$pipe_remove"
+"#, test_opts())?
+            assert out.code == 0i32
+            assert out.stdout == "Foo.ttf|true|user|1|Foo.ttf|2|true|false|/work/xdg/icons/hicolor/scalable/apps/myapp.svg|/work/xdg/icons/hicolor/256x256/apps/myapp2.png|true|true|myapp|true|true|/work/Desktop/myapp.desktop|Other-App|true|true|vash|application/x-vash|true|true|false|true|true|true|true|true|1|true\n"
+            assert !std.sys.Fs.exists("/work/xdg/fonts/Foo.ttf")?
+            assert !std.sys.Fs.exists("/work/xdg/fonts/Bar.otf")?
+            assert !std.sys.Fs.exists("/work/xdg/icons/hicolor/scalable/apps/myapp.svg")?
+            assert !std.sys.Fs.exists("/work/xdg/icons/hicolor/256x256/apps/myapp2.png")?
+            assert !std.sys.Fs.exists("/work/xdg/applications/myapp.desktop")?
+            assert !std.sys.Fs.exists("/work/Desktop/myapp.desktop")?
+            assert !std.sys.Fs.exists("/work/xdg/mime/packages/com.vaelworks.vash-vash.xml")?
+            assert !std.sys.Fs.exists("/work/xdg/applications/com.vaelworks.vash.desktop")?
+            // Reinstall menu/filetype to inspect the generated files.
+            let gen = eval_source(r#"
+import std/desktop
+export XDG_DATA_HOME := "/work/xdg"
+export HOME := "/work/home"
+export XDG_DESKTOP_DIR := "/work/Desktop"
+let menu = menu-install "My App" "/usr/bin/myapp --flag" --id myapp --comment "My app" --icon myapp --categories "Utility;Text;" --mime "text/plain;application/x-vash;" --terminal
+let ft = filetype-register "vash" "com.vaelworks.vash" "/usr/bin/vash" --description "VaelShell script"
+let sc = shortcut-install "My App" "/usr/bin/myapp" --id myapp
+println "$(menu.path)|$(ft.target)"
+"#, test_opts())?
+            assert gen.code == 0i32
+            let menu_text = std.sys.Fs.read_text("/work/xdg/applications/myapp.desktop")?
+            assert menu_text.contains("[Desktop Entry]")
+            assert menu_text.contains("Name=My App")
+            assert menu_text.contains("Exec=/usr/bin/myapp --flag")
+            assert menu_text.contains("Icon=myapp")
+            assert menu_text.contains("Categories=Utility;Text;")
+            assert menu_text.contains("Terminal=true")
+            assert menu_text.contains("MimeType=text/plain;application/x-vash;")
+            let mime_text = std.sys.Fs.read_text("/work/xdg/mime/packages/com.vaelworks.vash-vash.xml")?
+            assert mime_text.contains("<mime-info")
+            assert mime_text.contains("<glob pattern=\"*.vash\"/>")
+            let ft_desktop = std.sys.Fs.read_text("/work/xdg/applications/com.vaelworks.vash.desktop")?
+            assert ft_desktop.contains("MimeType=application/x-vash;")
+            assert ft_desktop.contains("Exec=/usr/bin/vash")
+            let sc_text = std.sys.Fs.read_text("/work/Desktop/myapp.desktop")?
+            assert sc_text.contains("[Desktop Entry]")
+            assert sc_text.contains("Name=My App")
+            // --- Sandbox: --dry-run logs and skips; --readonly-fs refuses ---
+            let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+            let dry_out = eval_source(r#"
+import std/desktop
+export XDG_DATA_HOME := "/work/xdg-dry"
+export HOME := "/work/home"
+let f = font-install "/work/src/Foo.ttf"
+let m = menu-install "Dry App" "/usr/bin/dry" --id dryapp
+println "$(f.installed)|$(m.installed)"
+"#, dry_opts)?
+            assert dry_out.stdout == "true|true\n"
+            assert dry_out.stderr.contains("[dry-run] font-install")
+            assert dry_out.stderr.contains("[dry-run] menu-install")
+            assert !std.sys.Fs.exists("/work/xdg-dry/fonts/Foo.ttf")?
+            let ro_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", readonly_fs: true }
+            let ro_blocked = try {
+                eval_source("import std/desktop\nexport XDG_DATA_HOME := \"/work/xdg-ro\"\nlet f = font-install \"/work/src/Foo.ttf\"\n", ro_opts)?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("sandbox: filesystem is read-only"),
+                _ => false,
+            }
+            assert ro_blocked
+            // --- Sandbox: --allow-dir confines the destination ---
+            let allow_ok = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", allow_dirs: ["/work/src", "/work/xdg-ok"] }
+            let ok_out = eval_source("import std/desktop\nexport XDG_DATA_HOME := \"/work/xdg-ok\"\nlet f = font-install \"/work/src/Foo.ttf\"\nprintln \"$(f.installed)\"\n", allow_ok)?
+            assert ok_out.stdout == "true\n"
+            assert std.sys.Fs.exists("/work/xdg-ok/fonts/Foo.ttf")?
+            let allow_bad = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", allow_dirs: ["/work/src"] }
+            let blocked = try {
+                eval_source("import std/desktop\nexport XDG_DATA_HOME := \"/work/xdg-blocked\"\nlet f = font-install \"/work/src/Foo.ttf\"\n", allow_bad)?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("outside allowed directories"),
+                _ => false,
+            }
+            assert blocked
+            // --- Sandbox: --no-exec skips best-effort cache refreshes ---
+            let ne_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+            let ne_out = eval_source("import std/desktop\nexport XDG_DATA_HOME := \"/work/xdg-ne\"\nlet f = font-install \"/work/src/Foo.ttf\"\nprintln \"$(f.installed)\"\n", ne_opts)?
+            assert ne_out.stdout == "true\n"
+            assert std.sys.Fs.exists("/work/xdg-ne/fonts/Foo.ttf")?
+            // --- Gating: functions require the import ---
+            let gated = try {
+                eval_source("let f = font-list\n", test_opts())?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("requires 'import std/desktop'"),
+                _ => false,
+            }
+            assert gated
+            let mods_out = eval_source(r#"import std/desktop
+let mods = list-modules
+println "$(contains $mods 'std/desktop')"
+"#, test_opts())?
+            assert mods_out.stdout == "true\n"
+        } else if os_name == "macos" {
+            std.sys.Fs.make_dir_all("/work/src")?
+            std.sys.Fs.write("/work/src/Foo.ttf", std.bytes.of_str("fake-font"))?
+            std.sys.Fs.write("/work/src/app.png", std.bytes.of_str("png-bytes"))?
+            let out = eval_source(r#"
+import std/desktop
+export HOME := "/work/home"
+let f = font-install "/work/src/Foo.ttf"
+let ic = icon-install "/work/src/app.png" "myapp"
+let menu = menu-install "My App" "/usr/bin/myapp" --id myapp
+let sc = shortcut-install "My App" "/usr/bin/myapp"
+let ft = filetype-register "vash" "com.vaelworks.vash" "/usr/bin/vash" --mime "application/x-vash"
+println "$(f.installed)|$(ic.installed)|$(menu.path)|$(sc.path)|$(ft.registered)"
+"#, test_opts())?
+            assert out.code == 0i32
+            assert out.stdout == "true|true|/work/home/Applications/My App.app|/work/home/Desktop/My App.command|true\n"
+            assert std.sys.Fs.exists("/work/home/Library/Fonts/Foo.ttf")?
+            assert std.sys.Fs.exists("/work/home/Applications/My App.app/Contents/Info.plist")?
+            assert std.sys.Fs.exists("/work/home/Desktop/My App.command")?
+            let plist_text = std.sys.Fs.read_text("/work/home/Applications/com.vaelworks.vash.app/Contents/Info.plist")?
+            assert plist_text.contains("CFBundleDocumentTypes")
+            let rem = eval_source(r#"import std/desktop
+export HOME := "/work/home"
+let a = menu-remove "My App"
+let b = shortcut-remove "My App"
+let c = font-remove "Foo.ttf"
+let d = icon-remove "myapp"
+println "$a|$b|$c|$d"
+"#, test_opts())?
+            assert rem.stdout == "true|true|true|true\n"
+        } else if os_name == "windows" {
+            // Windows .lnk creation spawns PowerShell (stubbed in tests),
+            // so only the dry-run records are asserted here; the pure
+            // shortcut/registry builders are covered above.
+            let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+            let out = eval_source("import std/desktop\nlet m = menu-install \"My App\" \"C:\\\\Tools\\\\myapp.exe\" --id myapp\nlet ft = filetype-register \"vash\" \"com.vaelworks.vash\" \"C:\\\\Tools\\\\vash.exe\"\nprintln \"$(m.installed)|$(ft.registered)|$(ft.target)\"\n", dry_opts)?
+            assert out.stdout == "true|true|HKCU\\Software\\Classes\\.vash\n"
+            assert out.stderr.contains("[dry-run] menu-install")
+        }
+    }
+}

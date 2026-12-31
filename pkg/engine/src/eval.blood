@@ -202,6 +202,7 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "process"
         || mod_name == "net"
         || mod_name == "schedule"
+        || mod_name == "desktop"
 }
 
 priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
@@ -4075,8 +4076,8 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.Str(joined)
     }
 
-    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, global start/open, and on-exit (call + piped forms)
-    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || is_process_builtin(name) || is_net_builtin(name) || is_schedule_builtin(name) || is_start_builtin(name) || name == "on-exit" {
+    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, std/desktop, global start/open, and on-exit (call + piped forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || is_process_builtin(name) || is_net_builtin(name) || is_schedule_builtin(name) || is_desktop_builtin(name) || is_start_builtin(name) || name == "on-exit" {
         if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
         if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
         if is_http_builtin(name) { ev.require_std_mod("http", name)? }
@@ -4086,6 +4087,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         if is_process_builtin(name) { ev.require_std_mod("process", name)? }
         if is_net_builtin(name) { ev.require_std_mod("net", name)? }
         if is_schedule_builtin(name) { ev.require_std_mod("schedule", name)? }
+        if is_desktop_builtin(name) { ev.require_std_mod("desktop", name)? }
         let pos_vals: Vec<Value> = []
         let named_opts: Vec<(str, Value)> = []
         for a in args {
@@ -4131,6 +4133,9 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         if is_schedule_builtin(name) {
             return ev.eval_schedule_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_desktop_builtin(name) {
+            return ev.eval_desktop_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
         }
         if is_start_builtin(name) {
             return ev.eval_start_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
@@ -5372,6 +5377,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || is_process_builtin(name)
         || is_net_builtin(name)
         || is_schedule_builtin(name)
+        || is_desktop_builtin(name)
         || is_start_builtin(name)
         || name == "on-exit"
         || name == "index-of"
@@ -5691,8 +5697,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(ev.eval_start_op(name.clone(), s_vals, piped_in.clone(), s_opts)?)
     }
 
-    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, and on-exit (command/pipeline forms)
-    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || is_process_builtin(name) || is_net_builtin(name) || is_schedule_builtin(name) || name == "on-exit" {
+    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, std/desktop, and on-exit (command/pipeline forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || is_process_builtin(name) || is_net_builtin(name) || is_schedule_builtin(name) || is_desktop_builtin(name) || name == "on-exit" {
         if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
         if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
         if is_http_builtin(name) { ev.require_std_mod("http", name)? }
@@ -5702,6 +5708,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         if is_process_builtin(name) { ev.require_std_mod("process", name)? }
         if is_net_builtin(name) { ev.require_std_mod("net", name)? }
         if is_schedule_builtin(name) { ev.require_std_mod("schedule", name)? }
+        if is_desktop_builtin(name) { ev.require_std_mod("desktop", name)? }
         let p2_vals: Vec<Value> = []
         let p2_opts: Vec<(str, Value)> = []
         let p2_ai = 0u64
@@ -5770,6 +5777,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
         if is_schedule_builtin(name) {
             return .Some(ev.eval_schedule_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_desktop_builtin(name) {
+            return .Some(ev.eval_desktop_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
         }
         return .Some(ev.eval_http_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
     }
