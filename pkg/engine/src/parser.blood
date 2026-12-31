@@ -300,6 +300,12 @@ priv fn Parser.parse_module_path(mut p: Parser) -> str fails { VshError } {
     while p.peek().kind == .Slash || p.peek().kind == .Dot {
         let sep = p.advance()
         buf.push_str(sep.text)
+        // `env` lexes as the reserved KwEnv keyword ($env accesses), but
+        // it is a valid module path segment (e.g. `import std/env`).
+        if p.peek().kind == .KwEnv {
+            buf.push_str(p.advance().text)
+            continue
+        }
         let seg = p.expect(.Ident, "expected module path segment")?
         buf.push_str(seg.text)
     }

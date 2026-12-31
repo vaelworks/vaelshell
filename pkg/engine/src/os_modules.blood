@@ -921,7 +921,7 @@ pub fn eval_os_module_op(
     op: str,
     vals: Vec<Value>,
     opts: Vec<(str, Value)>,
-) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     let mod_name = os_module_for_command(op.clone()) ?? ""
     let m = eval_os_module_prefix(op.clone())
 

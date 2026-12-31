@@ -1,0 +1,1044 @@
+namespace vaelshell.engine
+
+// `std/env`: environment variables with explicit scopes.
+//
+// Every operation takes `--scope process|user|machine`, defaulting to
+// `process`. The scopes are deliberately NOT interchangeable:
+//
+// - `process` (default, all OSes): the evaluator's in-memory process
+//   environment (`ev.env_vars`). Zero disk/registry/launchctl side
+//   effects; `$env.NAME` and child processes spawned afterwards see the
+//   change immediately; lost on exit.
+// - `user` / `machine`: the OS persistence store for the current user
+//   (or for every user on the machine, which requires elevation). The
+//   exact store, and when a change takes effect, is OS-specific and is
+//   reported by `env-backend` BEFORE anything is written:
+//
+//   Linux   user:    $XDG_CONFIG_HOME/environment.d/90-vaelshell.conf
+//                    (fallback ~/.config/environment.d/90-vaelshell.conf)
+//                    systemd environment.d(5) KEY=VALUE; takes effect
+//                    at the next systemd user login session (or after
+//                    `systemctl --user import-environment`); bare
+//                    non-systemd shells never source it.
+//           machine: /etc/environment (pam_env(8) KEY=VALUE, root);
+//                    takes effect at the next login session.
+//   Windows user:    HKCU\Environment (REG_SZ / REG_EXPAND_SZ), then a
+//                    WM_SETTINGCHANGE "Environment" broadcast; newly
+//                    launched apps/terminals see it, running processes
+//                    keep their snapshot.
+//           machine: HKLM\SYSTEM\CurrentControlSet\Control\
+//                    Session Manager\Environment (Administrator);
+//                    newly launched processes/services see it.
+//   macOS   user:    ~/Library/LaunchAgents/
+//                    com.vaelworks.vaelshell.env.plist plus an
+//                    immediate `launchctl setenv`; GUI apps launched
+//                    afterwards see it and it persists across logins.
+//                    Existing terminal sessions (.zshrc/.bash_profile)
+//                    are never modified.
+//           machine: /Library/LaunchDaemons/
+//                    com.vaelworks.vaelshell.env.plist plus
+//                    `launchctl setenv` (root); system-wide apps
+//                    launched afterwards see it across reboots.
+//
+// `--file <path>` overrides the target on the file-backed stores
+// (Linux environment.d / /etc/environment and the macOS plists).
+// This module never modifies .bashrc, .zshrc, .profile, or .vshrc.
+
+/// Native Windows environment-change broadcast (`c/win_env_broadcast.c`):
+/// sends `WM_SETTINGCHANGE` ("Environment") via `SendMessageTimeoutW` on
+/// Windows and is a no-op elsewhere, so the single C source links cleanly
+/// on Linux (glibc and static musl), macOS, and Windows. Wire it at every
+/// authorized root alongside the other `neotales.*` services:
+/// `provide { vaelshell.engine.WinEnvBroadcast, ... }`.
+pub shareable extern service WinEnvBroadcast {
+    priv fn blood_win_env_broadcast() -> i32 = "blood_win_env_broadcast";
+}
+
+/// Returns `true` for the `std/env` functions.
+pub fn is_env_builtin(name: str) -> bool {
+    name == "env-get" || name == "env-set" || name == "env-delete"
+        || name == "env-unset" || name == "env-list" || name == "env-backend"
+}
+
+priv fn env_fail(op: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "std/env: ${op}: ${message}", trace: [] }
+}
+
+priv fn env_contains_byte(s: str, byte: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == byte { return true }
+    }
+    false
+}
+
+priv fn env_is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn env_is_name_char(b: u8) -> bool {
+    env_is_name_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Returns `true` when `name` is a cross-platform-safe environment
+/// variable name: non-empty, matching `[A-Za-z_][A-Za-z0-9_]*` (which
+/// also excludes `=`, whitespace, NUL, and CR/LF).
+pub fn is_valid_env_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    if !env_is_name_start(name.byte(0u64)) {
+        return false
+    }
+    for i in 0..name.len() {
+        if !env_is_name_char(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn env_check_name(op: str, name: str) -> str fails { VshError } {
+    if !is_valid_env_name(name.clone()) {
+        fail env_fail(op, "invalid environment variable name '${name}' (must match [A-Za-z_][A-Za-z0-9_]*)")
+    }
+    name.clone()
+}
+
+priv fn env_check_value(op: str, value: str, line_based: bool) -> str fails { VshError } {
+    if env_contains_byte(value.clone(), 0u8) {
+        fail env_fail(op, "environment value must not contain NUL")
+    }
+    if line_based && (env_contains_byte(value.clone(), 13u8) || env_contains_byte(value.clone(), 10u8)) {
+        fail env_fail(op, "environment value must not contain CR or LF (line-based env file format)")
+    }
+    value.clone()
+}
+
+priv fn env_opt_str(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(_) => return .Some(""),
+                v => return .Some(Value.to_text(v)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn env_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
+    for o in opts.clone() {
+        if o.0 == key {
+            return Value.is_truthy(o.1.clone())
+        }
+    }
+    false
+}
+
+priv fn env_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Resolves the `--scope` option against the `process` default,
+/// failing on anything other than `process`, `user`, or `machine`
+/// (compared case-insensitively, surrounding whitespace ignored).
+priv fn env_resolve_scope(op: str, opts: Vec<(str, Value)>) -> str fails { VshError } {
+    let raw = env_opt_str(opts.clone(), "scope") ?? "process"
+    let scope = env_ascii_lower(raw.trim())
+    if scope.is_empty() {
+        return "process"
+    }
+    if scope == "process" || scope == "user" || scope == "machine" {
+        return scope
+    }
+    fail env_fail(op, "invalid --scope '${raw}' (expected process, user, or machine)")
+}
+
+priv fn env_find_sub(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() {
+        return .None
+    }
+    let last = s.len() - needle.len()
+    for i in 0..(last + 1u64) {
+        let matched = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn env_find_sub_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() || from > s.len() {
+        return .None
+    }
+    let last = s.len() - needle.len()
+    let i = from
+    while i <= last {
+        let matched = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// --- Backend metadata (`env-backend`) -------------------------------------
+
+priv struct EnvBackend {
+    scope: str,
+    os: str,
+    backend: str,
+    target: str,
+    persistence: str,
+    takes_effect: str,
+    kind: str,
+}
+
+priv fn env_home_dir(ev: Evaluator) -> str {
+    ev.env_vars.lookup("HOME") ?? (ev.env_vars.lookup("USERPROFILE") ?? "")
+}
+
+priv fn env_linux_user_path(ev: Evaluator) -> str {
+    let xdg = ev.env_vars.lookup("XDG_CONFIG_HOME") ?? ""
+    let base = if !xdg.is_empty() {
+        xdg.clone()
+    } else {
+        let home = env_home_dir(ev)
+        if !home.is_empty() { "${home}/.config" } else { ".config" }
+    }
+    ev.resolve_user_path("${base}/environment.d/90-vaelshell.conf")
+}
+
+priv fn env_darwin_user_path(ev: Evaluator) -> str {
+    let home = env_home_dir(ev)
+    if !home.is_empty() {
+        ev.resolve_user_path("${home}/Library/LaunchAgents/com.vaelworks.vaelshell.env.plist")
+    } else {
+        ev.resolve_user_path("~/Library/LaunchAgents/com.vaelworks.vaelshell.env.plist")
+    }
+}
+
+/// Computes exactly which store a (`scope`, `--file`) pair reads or
+/// writes, for `env-backend` and for every persisted operation.
+priv fn env_backend_info(ev: Evaluator, scope: str, file_override: str) -> EnvBackend {
+    let os_name = os_host_name()
+    if scope == "process" {
+        return EnvBackend {
+            scope: scope.clone(),
+            os: os_name.clone(),
+            backend: "in-memory".clone(),
+            target: "current process environment".clone(),
+            persistence: "in-memory only (lost on exit)".clone(),
+            takes_effect: "immediate for this shell and child processes spawned after the call".clone(),
+            kind: "process".clone(),
+        }
+    }
+    let is_machine = scope == "machine"
+    if os_name == "linux" {
+        let target = if !file_override.is_empty() {
+            ev.resolve_user_path(file_override.clone())
+        } else if is_machine {
+            "/etc/environment".clone()
+        } else {
+            env_linux_user_path(ev)
+        }
+        if is_machine {
+            return EnvBackend {
+                scope: scope.clone(),
+                os: os_name.clone(),
+                backend: "PAM env file (/etc/environment)".clone(),
+                target: target.clone(),
+                persistence: "persistent across logins (pam_env)".clone(),
+                takes_effect: "next login session via PAM (pam_env); requires root".clone(),
+                kind: "envfile".clone(),
+            }
+        }
+        return EnvBackend {
+            scope: scope.clone(),
+            os: os_name.clone(),
+            backend: "systemd environment.d file".clone(),
+            target: target.clone(),
+            persistence: "persistent across systemd user logins".clone(),
+            takes_effect: "next systemd user login session (or after 'systemctl --user import-environment'); not sourced by bare non-systemd shells".clone(),
+            kind: "envfile".clone(),
+        }
+    }
+    if os_name == "windows" {
+        if is_machine {
+            return EnvBackend {
+                scope: scope.clone(),
+                os: os_name.clone(),
+                backend: "Windows registry (HKLM)".clone(),
+                target: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment".clone(),
+                persistence: "persistent (registry)".clone(),
+                takes_effect: "newly launched processes and services after WM_SETTINGCHANGE broadcast; requires Administrator elevation".clone(),
+                kind: "registry".clone(),
+            }
+        }
+        return EnvBackend {
+            scope: scope.clone(),
+            os: os_name.clone(),
+            backend: "Windows registry (HKCU)".clone(),
+            target: "HKCU\\Environment".clone(),
+            persistence: "persistent (registry)".clone(),
+            takes_effect: "newly launched applications and terminals after WM_SETTINGCHANGE broadcast; existing processes keep their current environment".clone(),
+            kind: "registry".clone(),
+        }
+    }
+    if os_name == "macos" {
+        let target = if !file_override.is_empty() {
+            ev.resolve_user_path(file_override.clone())
+        } else if is_machine {
+            "/Library/LaunchDaemons/com.vaelworks.vaelshell.env.plist".clone()
+        } else {
+            env_darwin_user_path(ev)
+        }
+        if is_machine {
+            return EnvBackend {
+                scope: scope.clone(),
+                os: os_name.clone(),
+                backend: "LaunchDaemon plist + launchctl setenv".clone(),
+                target: target.clone(),
+                persistence: "persistent across reboots (LaunchDaemon plist)".clone(),
+                takes_effect: "system-wide apps and daemons launched after 'launchctl setenv', persisted across reboots via LaunchDaemon plist; requires root".clone(),
+                kind: "plist".clone(),
+            }
+        }
+        return EnvBackend {
+            scope: scope.clone(),
+            os: os_name.clone(),
+            backend: "LaunchAgent plist + launchctl setenv".clone(),
+            target: target.clone(),
+            persistence: "persistent across logins (LaunchAgent plist)".clone(),
+            takes_effect: "GUI apps and LaunchAgents launched after 'launchctl setenv', and persisted across logins via LaunchAgent plist; existing terminal sessions and shell profiles (.zshrc/.bash_profile) are not modified".clone(),
+            kind: "plist".clone(),
+        }
+    }
+    EnvBackend {
+        scope: scope.clone(),
+        os: os_name.clone(),
+        backend: "unsupported".clone(),
+        target: "".clone(),
+        persistence: "none".clone(),
+        takes_effect: "never (unsupported platform)".clone(),
+        kind: "unsupported".clone(),
+    }
+}
+
+priv fn env_backend_record(info: EnvBackend) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("scope", Value.Str(info.scope.clone()))
+    m.insert("os", Value.Str(info.os.clone()))
+    m.insert("backend", Value.Str(info.backend.clone()))
+    m.insert("target", Value.Str(info.target.clone()))
+    m.insert("persistence", Value.Str(info.persistence.clone()))
+    m.insert("takes_effect", Value.Str(info.takes_effect.clone()))
+    Value.Record(m)
+}
+
+priv fn env_require_supported(op: str, info: EnvBackend) -> () fails { VshError } {
+    if info.kind == "unsupported" {
+        fail env_fail(op, "scope '${info.scope}' is only supported on Linux, Windows, and macOS")
+    }
+}
+
+// --- Line-based env files (systemd environment.d / PAM /etc/environment) --
+
+/// Returns the assignment key of an env-file line (`NAME` for
+/// `NAME=value`, whitespace around `=` tolerated), or `.None` for
+/// blank lines, `#` comments, and lines without `=`.
+pub fn env_file_line_key(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") {
+        return .None
+    }
+    match env_find_sub(t.clone(), "=") {
+        .Some(eq) => {
+            let key = t[0u64..eq].clone().trim()
+            if key.is_empty() { .None } else { .Some(key) }
+        },
+        .None => .None,
+    }
+}
+
+/// Decodes one raw env-file value: double- or single-quoted values are
+/// unquoted (a backslash escapes the quote character or a backslash),
+/// unquoted values are trimmed.
+pub fn unquote_env_value(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() < 2u64 {
+        return t.clone()
+    }
+    let first = t.byte(0u64)
+    let last = t.byte(t.len() - 1u64)
+    if !((first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8)) {
+        return t.clone()
+    }
+    let inner = t[1u64..(t.len() - 1u64)].clone()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == 92u8 && i + 1u64 < inner.len() {
+            let n = inner.byte(i + 1u64)
+            if n == 34u8 || n == 39u8 || n == 92u8 {
+                out.push_byte(n)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes an env-file value, double-quoting it (with `\` and `"`
+/// escaped) when it contains whitespace, `#`, `"`, `'`, or `\`.
+pub fn quote_env_value(value: str) -> str {
+    let needs = env_contains_byte(value.clone(), 35u8)
+        || env_contains_byte(value.clone(), 34u8)
+        || env_contains_byte(value.clone(), 39u8)
+        || env_contains_byte(value.clone(), 92u8)
+        || env_contains_byte(value.clone(), 32u8)
+        || env_contains_byte(value.clone(), 9u8)
+    if !needs {
+        return value.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 92u8 || b == 34u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed { .. } => value.clone() }
+}
+
+/// Formats one env-file assignment line (`NAME=value`, no newline).
+pub fn format_env_file_line(name: str, value: str) -> str {
+    "${name}=${quote_env_value(value.clone())}"
+}
+
+/// Parses env-file text into ordered `(name, value)` pairs. Blank and
+/// `#` comment lines are skipped; when a name repeats, the later
+/// assignment is the one `env_file_get` observes.
+pub fn parse_env_file(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw_ln in text.lines() {
+        let ln = raw_ln.clone()
+        match env_file_line_key(ln.clone()) {
+            .Some(key) => {
+                let t = ln.trim()
+                match env_find_sub(t.clone(), "=") {
+                    .Some(eq) => {
+                        let raw_value = t[(eq + 1u64)..t.len()].clone()
+                        out.push((key.clone(), unquote_env_value(raw_value)))
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Looks up `name` in env-file text (last assignment wins), or `.None`.
+pub fn env_file_get(text: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in parse_env_file(text.clone()) {
+        if pair.0 == name {
+            found = .Some(pair.1.clone())
+        }
+    }
+    found
+}
+
+/// Returns `text` with `name` set to `value`, preserving every other
+/// line (comments, blanks, unrelated keys) verbatim. An existing
+/// assignment is replaced in place (later duplicates drop); a new
+/// name is appended as the last line.
+pub fn env_file_set(text: str, name: str, value: str) -> str {
+    let line = format_env_file_line(name.clone(), value.clone())
+    if text.is_empty() {
+        return "${line}\n"
+    }
+    let out: Vec<str> = []
+    let replaced = false
+    for ln in text.split("\n") {
+        match env_file_line_key(ln.clone()) {
+            .Some(k) if k == name => {
+                if !replaced {
+                    out.push(line.clone())
+                    replaced = true
+                }
+            },
+            _ => out.push(ln.clone()),
+        }
+    }
+    if replaced {
+        return std.text.join(out.clone(), "\n")
+    }
+    if text.ends_with("\n") {
+        "${text}${line}\n"
+    } else {
+        "${text}\n${line}\n"
+    }
+}
+
+/// Returns env-file `text` with every assignment of `name` removed,
+/// plus whether any assignment was present. All other lines are
+/// preserved verbatim.
+pub fn env_file_delete(text: str, name: str) -> (str, bool) {
+    let out: Vec<str> = []
+    let removed = false
+    for ln in text.split("\n") {
+        match env_file_line_key(ln.clone()) {
+            .Some(k) if k == name => {
+                removed = true
+            },
+            _ => out.push(ln.clone()),
+        }
+    }
+    (std.text.join(out.clone(), "\n"), removed)
+}
+
+// --- macOS LaunchAgent/LaunchDaemon plist store ---------------------------
+
+priv fn env_plist_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn env_plist_unescape(s: str) -> str {
+    let with_amp = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+    with_amp.replace("&amp;", "&")
+}
+
+priv fn env_shell_quote(s: str) -> str {
+    // POSIX single-quoting: close, escaped quote, reopen.
+    let inner = s.replace("'", "'\\''")
+    "'${inner}'"
+}
+
+/// Serializes persisted variables as a deterministic LaunchAgent plist:
+/// a `com.vaelworks.vaelshell.env` label whose RunAtLoad program
+/// replays `launchctl setenv` for every variable, plus a readable
+/// `EnvironmentVariables` dict mirroring the same pairs (sorted by
+/// name, XML-escaped).
+pub fn format_env_plist(pairs: Vec<(str, str)>) -> str {
+    let keys: Vec<str> = []
+    for p in pairs.clone() {
+        keys.push(p.0.clone())
+    }
+    let sorted = sort_strings(keys.clone())
+    let commands: Vec<str> = []
+    let dict_lines: Vec<str> = []
+    for k in sorted.clone() {
+        let v = ""
+        for p in pairs.clone() {
+            if p.0 == k {
+                v = p.1.clone()
+            }
+        }
+        commands.push("launchctl setenv ${env_shell_quote(k.clone())} ${env_shell_quote(v.clone())}")
+        dict_lines.push("<key>${env_plist_escape(k.clone())}</key>")
+        dict_lines.push("<string>${env_plist_escape(v.clone())}</string>")
+    }
+    let program = std.text.join(commands.clone(), "; ")
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    text.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    text.push("<plist version=\"1.0\">\n<dict>\n")
+    text.push("<key>Label</key>\n<string>com.vaelworks.vaelshell.env</string>\n")
+    text.push("<key>ProgramArguments</key>\n<array>\n<string>/bin/sh</string>\n<string>-c</string>\n<string>${env_plist_escape(program.clone())}</string>\n</array>\n")
+    text.push("<key>RunAtLoad</key>\n<true/>\n")
+    text.push("<key>EnvironmentVariables</key>\n<dict>\n")
+    for ln in dict_lines.clone() {
+        text.push("${ln}\n")
+    }
+    text.push("</dict>\n</dict>\n</plist>\n")
+    text
+}
+
+/// Parses the `EnvironmentVariables` dict written by `format_env_plist`
+/// back into ordered `(name, value)` pairs.
+pub fn parse_env_plist(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match env_find_sub(text.clone(), "<key>EnvironmentVariables</key>") {
+        .Some(start) => {
+            let pos = start + 30u64
+            while true {
+                match env_find_sub_from(text.clone(), "<key>", pos) {
+                    .Some(ko) => {
+                        match env_find_sub_from(text.clone(), "</key>", ko + 5u64) {
+                            .Some(kc) => {
+                                let name = env_plist_unescape(text[(ko + 5u64)..kc].clone())
+                                match env_find_sub_from(text.clone(), "<string>", kc + 6u64) {
+                                    .Some(so) => {
+                                        match env_find_sub_from(text.clone(), "</string>", so + 8u64) {
+                                            .Some(sc) => {
+                                                let value = env_plist_unescape(text[(so + 8u64)..sc].clone())
+                                                if !name.is_empty() {
+                                                    out.push((name.clone(), value.clone()))
+                                                }
+                                                pos = sc + 9u64
+                                            },
+                                            .None => break,
+                                        }
+                                    },
+                                    .None => break,
+                                }
+                            },
+                            .None => break,
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            out
+        },
+        .None => out,
+    }
+}
+
+priv fn env_plist_get(text: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in parse_env_plist(text.clone()) {
+        if pair.0 == name {
+            found = .Some(pair.1.clone())
+        }
+    }
+    found
+}
+
+priv fn env_pairs_upsert(pairs: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let done = false
+    for p in pairs.clone() {
+        if p.0 == name {
+            if !done {
+                out.push((name.clone(), value.clone()))
+                done = true
+            }
+        } else {
+            out.push(p.clone())
+        }
+    }
+    if !done {
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}
+
+priv fn env_pairs_remove(pairs: Vec<(str, str)>, name: str) -> (Vec<(str, str)>, bool) {
+    let out: Vec<(str, str)> = []
+    let removed = false
+    for p in pairs.clone() {
+        if p.0 == name {
+            removed = true
+        } else {
+            out.push(p.clone())
+        }
+    }
+    (out, removed)
+}
+
+// --- File / process plumbing ------------------------------------------------
+
+priv fn env_read_text(path: str) -> str needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        return ""
+    }
+    std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn env_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path.clone()) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _mk: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let ok: Option<()> = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    ok.is_some()
+}
+
+priv fn env_write_or_fail(op: str, info: EnvBackend, text: str) -> () needs { std.sys.Fs } fails { VshError } {
+    if !env_write_text(info.target.clone(), text.clone()) {
+        let hint = if info.scope == "machine" { " (the machine scope requires root elevation)" } else { "" }
+        fail env_fail(op, "cannot write '${info.target}'${hint}")
+    }
+}
+
+priv fn env_run_launchctl(op: str, argv: Vec<str>) -> () needs { std.sys.Process } fails { VshError } {
+    let tail: Vec<str> = []
+    for i in 1..argv.len() {
+        tail.push(argv[i].clone())
+    }
+    let cmd = neotales.exec.Command.new(argv[0u64].clone()).args(tail.clone())
+    let done: Option<()> = try { cmd.output()?; Option.Some(()) } catch {
+        neotales.exec.ExecError.NotFound { .. } => fail env_fail(op, "'launchctl' command not found"),
+        neotales.exec.ExecError.SpawnFailed { .. } => fail env_fail(op, "launchctl failed to spawn"),
+        neotales.exec.ExecError.NonZeroExit { .. } => fail env_fail(op, "launchctl failed"),
+        neotales.exec.ExecError.Timeout { .. } => fail env_fail(op, "launchctl timed out"),
+        neotales.exec.ExecError.IoError { .. } => fail env_fail(op, "launchctl I/O error"),
+        neotales.exec.ExecError.InvalidCommand { .. } => fail env_fail(op, "launchctl rejected the command"),
+        neotales.exec.ExecError.EmptyPipeline => fail env_fail(op, "launchctl empty pipeline"),
+        neotales.exec.ExecError.Utf8Error { .. } => fail env_fail(op, "launchctl invalid UTF-8 output"),
+    }
+    let _ = done
+}
+
+// --- Sandbox decisions -------------------------------------------------------
+
+/// Applies `--dry-run` / `--readonly-fs` / `--allow-dir` to a persisted
+/// write described by `desc` (`env-set NAME (scope=..., target=...)`).
+/// Returns `true` when dry-run logged the operation and the caller must
+/// skip the mutation. The `process` scope is in-memory: `--readonly-fs`
+/// never blocks it, but `--dry-run` still logs and skips.
+priv fn env_sandbox_write(mut ev: Evaluator, info: EnvBackend, desc: str) -> bool fails { VshError } {
+    if info.kind == "envfile" || info.kind == "plist" {
+        return ev.sandbox_check_write(info.target.clone(), desc.clone())?
+    }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ${desc}\n")
+        return true
+    }
+    if info.kind != "process" && ev.readonly_fs {
+        fail .RuntimeError { code: 1i64, message: "sandbox: filesystem is read-only", trace: [] }
+    }
+    false
+}
+
+// --- Windows registry backend -------------------------------------------------
+
+priv fn env_reg_locate(scope: str) -> (neotales.win.reg.Hive, str) {
+    if scope == "machine" {
+        (.Hklm, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    } else {
+        (.Hkcu, "Environment")
+    }
+}
+
+priv fn env_reg_fail(op: str, scope: str, e: neotales.win.reg.RegError) -> VshError {
+    let hint = if scope == "machine" { " (the machine scope requires Administrator elevation)" } else { "" }
+    env_fail(op, "${neotales.win.reg.RegError.describe(e.clone())}${hint}")
+}
+
+priv fn env_reg_text(v: neotales.win.reg.RegValue) -> str {
+    match v {
+        .Sz(s) => s.clone(),
+        .ExpandSz(s) => s.clone(),
+        .Dword(n) => "${n}",
+        .Qword(n) => "${n}",
+        .Binary(bytes) => std.text.from_utf8_lossy(bytes.clone()),
+        .MultiSz(xs) => std.text.join(xs.clone(), ";"),
+    }
+}
+
+/// Returns `true` when `value` contains a `%...%` expansion reference.
+pub fn env_value_has_percent_pair(value: str) -> bool {
+    match env_find_sub(value.clone(), "%") {
+        .Some(first) => env_find_sub_from(value.clone(), "%", first + 1u64).is_some(),
+        .None => false,
+    }
+}
+
+/// Broadcasts `WM_SETTINGCHANGE` ("Environment") after a Windows
+/// registry environment write so newly launched applications re-read
+/// the persisted environment. No-op on non-Windows platforms.
+pub fn env_win_broadcast() -> () needs { WinEnvBroadcast } {
+    if os_host_name() == "windows" {
+        let _rc = WinEnvBroadcast.blood_win_env_broadcast()
+    }
+}
+
+// --- Dispatch -------------------------------------------------------------------
+
+/// Evaluates a `std/env` function (`env-get`, `env-set`, `env-delete`,
+/// `env-unset`, `env-list`, `env-backend`) in call or command/pipeline
+/// form. `--scope` defaults to `process` (in-memory only); `user` and
+/// `machine` persist to the OS store described by `env-backend`.
+pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Process, neotales.win.reg.RegStore, WinEnvBroadcast } fails { VshError } {
+    let scope = env_resolve_scope(name.clone(), opts.clone())?
+    let file_override = env_opt_str(opts.clone(), "file") ?? ""
+    let info = env_backend_info(ev, scope.clone(), file_override.clone())
+    let line_based = info.kind == "envfile"
+
+    let arg_name = if !vals.is_empty() {
+        Value.to_text(vals[0u64].clone())
+    } else if piped_in is .Some(pv) {
+        Value.to_text(pv.clone())
+    } else {
+        ""
+    }
+
+    if name == "env-backend" {
+        return env_backend_record(info.clone())
+    }
+
+    if name == "env-list" {
+        if info.kind == "process" {
+            let m: Map<str, Value> = Map.new()
+            let key_vec: Vec<str> = []
+            for k in ev.env_vars.keys_view() {
+                key_vec.push(k.clone())
+            }
+            let keys = sort_strings(key_vec.clone())
+            for k in keys.clone() {
+                m.insert(k.clone(), Value.Str(ev.env_vars.lookup(k.clone()) ?? ""))
+            }
+            return Value.Record(m)
+        }
+        env_require_supported(name.clone(), info.clone())?
+        if info.kind == "registry" {
+            let loc = env_reg_locate(scope.clone())
+            let listed: Result<Vec<(str, neotales.win.reg.RegValue)>, neotales.win.reg.RegError> = try {
+                .Ok(neotales.win.reg.RegStore.list_values(loc.0.clone(), loc.1.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match listed {
+                .Err(.NotFound) => {
+                    let m: Map<str, Value> = Map.new()
+                    return Value.Record(m)
+                },
+                .Err(e) => fail env_reg_fail(name.clone(), scope.clone(), e),
+                .Ok(rows) => {
+                    let m: Map<str, Value> = Map.new()
+                    for row in rows.clone() {
+                        if !row.0.is_empty() {
+                            m.insert(row.0.clone(), Value.Str(env_reg_text(row.1.clone())))
+                        }
+                    }
+                    return Value.Record(m)
+                },
+            }
+        }
+        ev.sandbox_check_read(info.target.clone())?
+        let text = env_read_text(info.target.clone())
+        let pairs = if info.kind == "plist" { parse_env_plist(text.clone()) } else { parse_env_file(text.clone()) }
+        let m: Map<str, Value> = Map.new()
+        for pair in pairs.clone() {
+            m.insert(pair.0.clone(), Value.Str(pair.1.clone()))
+        }
+        return Value.Record(m)
+    }
+
+    // env-get / env-set / env-delete / env-unset all take a variable name.
+    if arg_name.is_empty() {
+        fail env_fail(name.clone(), "${name} requires a variable name")
+    }
+    let var_name = env_check_name(name.clone(), arg_name.clone())?
+
+    if name == "env-get" {
+        if info.kind == "process" {
+            match ev.env_vars.lookup(var_name.clone()) {
+                .Some(v) => return Value.Str(v.clone()),
+                .None => return Value.Null,
+            }
+        }
+        env_require_supported(name.clone(), info.clone())?
+        if info.kind == "registry" {
+            let loc = env_reg_locate(scope.clone())
+            let got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+                .Ok(neotales.win.reg.RegStore.get_value(loc.0.clone(), loc.1.clone(), var_name.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match got {
+                .Ok(v) => return Value.Str(env_reg_text(v)),
+                .Err(.NotFound) => return Value.Null,
+                .Err(e) => fail env_reg_fail(name.clone(), scope.clone(), e),
+            }
+        }
+        ev.sandbox_check_read(info.target.clone())?
+        let text = env_read_text(info.target.clone())
+        let found = if info.kind == "plist" { env_plist_get(text.clone(), var_name.clone()) } else { env_file_get(text.clone(), var_name.clone()) }
+        match found {
+            .Some(v) => return Value.Str(v.clone()),
+            .None => return Value.Null,
+        }
+    }
+
+    if name == "env-set" {
+        let value_present = if piped_in.is_some() { !vals.is_empty() } else { vals.len() >= 2u64 }
+        if !value_present {
+            fail env_fail(name.clone(), "env-set requires a name and a value")
+        }
+        let raw_value = if piped_in.is_some() && vals.len() == 1u64 {
+            Value.to_text(vals[0u64].clone())
+        } else {
+            Value.to_text(vals[1u64].clone())
+        }
+        let value = env_check_value(name.clone(), raw_value.clone(), line_based)?
+        env_require_supported(name.clone(), info.clone())?
+        let desc = "env-set ${var_name} (scope=${scope}, target=${info.target})"
+        if info.kind == "process" {
+            if env_sandbox_write(mut ev, info.clone(), desc.clone())? {
+                return Value.Bool(true)
+            }
+            ev.env_vars.insert(var_name.clone(), value.clone())
+            return Value.Bool(true)
+        }
+        if env_sandbox_write(mut ev, info.clone(), desc.clone())? {
+            return Value.Bool(true)
+        }
+        if info.kind == "registry" {
+            let loc = env_reg_locate(scope.clone())
+            let expand = env_opt_truthy(opts.clone(), "expand")
+                || env_ascii_lower(var_name.clone()) == "path"
+                || env_value_has_percent_pair(value.clone())
+            let rv: neotales.win.reg.RegValue = if expand {
+                .ExpandSz(value.clone())
+            } else {
+                .Sz(value.clone())
+            }
+            let stored: Result<(), neotales.win.reg.RegError> = try {
+                neotales.win.reg.RegStore.set_value(loc.0.clone(), loc.1.clone(), var_name.clone(), rv)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match stored {
+                .Err(e) => fail env_reg_fail(name.clone(), scope.clone(), e),
+                .Ok(()) => (),
+            }
+            env_win_broadcast()
+            return Value.Bool(true)
+        }
+        if info.kind == "plist" {
+            if ev.no_exec {
+                fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+            }
+            let text = env_read_text(info.target.clone())
+            let pairs = env_pairs_upsert(parse_env_plist(text.clone()), var_name.clone(), value.clone())
+            env_write_or_fail(name.clone(), info.clone(), format_env_plist(pairs.clone()))?
+            env_run_launchctl(name.clone(), ["/bin/launchctl", "setenv", var_name.clone(), value.clone()])?
+            return Value.Bool(true)
+        }
+        // envfile (Linux environment.d / /etc/environment)
+        let text = env_read_text(info.target.clone())
+        env_write_or_fail(name.clone(), info.clone(), env_file_set(text.clone(), var_name.clone(), value.clone()))?
+        return Value.Bool(true)
+    }
+
+    // env-delete / env-unset
+    env_require_supported(name.clone(), info.clone())?
+    let desc = "env-delete ${var_name} (scope=${scope}, target=${info.target})"
+    if info.kind == "process" {
+        let existed = ev.env_vars.lookup(var_name.clone()).is_some()
+        if env_sandbox_write(mut ev, info.clone(), desc.clone())? {
+            return Value.Bool(existed)
+        }
+        if existed {
+            let _removed = ev.env_vars.remove(var_name.clone())
+        }
+        return Value.Bool(existed)
+    }
+    if env_sandbox_write(mut ev, info.clone(), desc.clone())? {
+        // Dry-run: report presence without mutating the store.
+        if info.kind == "registry" {
+            let loc = env_reg_locate(scope.clone())
+            let got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+                .Ok(neotales.win.reg.RegStore.get_value(loc.0.clone(), loc.1.clone(), var_name.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match got {
+                .Ok(_) => return Value.Bool(true),
+                .Err(.NotFound) => return Value.Bool(false),
+                .Err(e) => fail env_reg_fail(name.clone(), scope.clone(), e),
+            }
+        }
+        if info.kind == "plist" || info.kind == "envfile" {
+            let text = env_read_text(info.target.clone())
+            let found = if info.kind == "plist" { env_plist_get(text.clone(), var_name.clone()) } else { env_file_get(text.clone(), var_name.clone()) }
+            return Value.Bool(found.is_some())
+        }
+        return Value.Bool(true)
+    }
+    if info.kind == "registry" {
+        let loc = env_reg_locate(scope.clone())
+        let deleted: Result<(), neotales.win.reg.RegError> = try {
+            neotales.win.reg.RegStore.delete_value(loc.0.clone(), loc.1.clone(), var_name.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match deleted {
+            .Ok(()) => {
+                env_win_broadcast()
+                return Value.Bool(true)
+            },
+            .Err(.NotFound) => return Value.Bool(false),
+            .Err(e) => fail env_reg_fail(name.clone(), scope.clone(), e),
+        }
+    }
+    if info.kind == "plist" {
+        if ev.no_exec {
+            fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+        }
+        let text = env_read_text(info.target.clone())
+        let removed_pair = env_pairs_remove(parse_env_plist(text.clone()), var_name.clone())
+        if !removed_pair.1 {
+            return Value.Bool(false)
+        }
+        env_write_or_fail(name.clone(), info.clone(), format_env_plist(removed_pair.0.clone()))?
+        env_run_launchctl(name.clone(), ["/bin/launchctl", "unsetenv", var_name.clone()])?
+        return Value.Bool(true)
+    }
+    // envfile
+    let text = env_read_text(info.target.clone())
+    let result = env_file_delete(text.clone(), var_name.clone())
+    if !result.1 {
+        return Value.Bool(false)
+    }
+    env_write_or_fail(name.clone(), info.clone(), result.0.clone())?
+    Value.Bool(true)
+}

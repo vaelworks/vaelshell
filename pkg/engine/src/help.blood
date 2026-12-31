@@ -84,7 +84,7 @@ pub fn all_std_modules() -> Vec<str> {
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
-        "fs", "regex", "http",
+        "fs", "regex", "http", "env",
     ]
 }
 
@@ -185,6 +185,9 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     }
     if mod_name == "http" {
         return ["http-get", "http-post", "http-request"]
+    }
+    if mod_name == "env" {
+        return ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend"]
     }
     []
 }
@@ -607,13 +610,54 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     if name == "length" {
         return [builtin_param_record("value", "any", [], true, 0i64, false, "value whose length is taken")]
     }
+    if name == "env-get" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "variable name ([A-Za-z_][A-Za-z0-9_]*)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "process (default, in-memory), user, or machine (persisted; see env-backend)"),
+            builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
+        ]
+    }
+    if name == "env-set" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "variable name ([A-Za-z_][A-Za-z0-9_]*)"),
+            builtin_param_record("value", "string", [], false, 1i64, false, "value to set (no NUL; no CR/LF on line-based file stores)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "process (default, in-memory), user, or machine (persisted; machine requires elevation)"),
+            builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
+            builtin_param_record("expand", "bool", [], false, -1i64, true, "Windows only: store as REG_EXPAND_SZ (also automatic for PATH and %...% values)"),
+        ]
+    }
+    if name == "env-delete" || name == "env-unset" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "variable name ([A-Za-z_][A-Za-z0-9_]*)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "process (default, in-memory), user, or machine (persisted)"),
+            builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
+        ]
+    }
+    if name == "env-list" {
+        return [
+            builtin_param_record("scope", "string", [], false, -1i64, true, "process (default, in-memory), user, or machine (persisted)"),
+            builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
+        ]
+    }
+    if name == "env-backend" {
+        return [
+            builtin_param_record("scope", "string", [], false, -1i64, true, "process (default, in-memory), user, or machine (persisted)"),
+            builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
+        ]
+    }
     []
 }
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" {
         return "bool"
+    }
+    if name == "env-get" {
+        return "string"
+    }
+    if name == "env-list" || name == "env-backend" {
+        return "record"
     }
     if name == "complete-line" || name == "list-functions" || name == "list-modules" {
         return "list"
@@ -843,7 +887,7 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
-    lines.push("  std/fs, std/regex, std/http")
+    lines.push("  std/fs, std/regex, std/http, std/env")
     lines.push("OS Modules (top-level imports):")
     lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
@@ -974,6 +1018,12 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "http-get" { return .Some("http-get <url> [--headers <record>] — GET over native Blood http (https via tls.Tls); {status, body, ok} record (std/http).") }
     if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
     if name == "http-request" { return .Some("http-request <method> <url> [--body <body>] [--headers <record>] — Arbitrary HTTP method over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
+    if name == "env-get" { return .Some("env-get <name> [--scope process|user|machine] [--file <path>] — Read an environment variable; string or null (std/env). Default --scope process reads only the current shell's in-memory environment (immediate, lost on exit). --scope user/machine reads the OS persistence store (see env-backend for the exact file/registry/plist and when changes take effect).") }
+    if name == "env-set" { return .Some("env-set <name> <value> [--scope process|user|machine] [--file <path>] [--expand] — Set an environment variable; true (std/env). Default --scope process mutates ONLY this shell's in-memory environment ($$env.NAME and later child processes see it immediately; zero disk/registry side effects; lost on exit). --scope user persists per-user and --scope machine persists machine-wide (root/Administrator): Linux user=$$XDG_CONFIG_HOME/environment.d/90-vaelshell.conf (next systemd user login), Linux machine=/etc/environment via PAM (next login); Windows user=HKCU\\Environment / machine=HKLM\\...\\Environment + WM_SETTINGCHANGE broadcast (newly launched apps only); macOS user=~/Library/LaunchAgents/com.vaelworks.vaelshell.env.plist / machine=/Library/LaunchDaemons/... + launchctl setenv (apps launched afterwards; shell profiles untouched). Inspect with env-backend before writing.") }
+    if name == "env-delete" { return .Some("env-delete <name> [--scope process|user|machine] [--file <path>] — Remove an environment variable; true if it was present (std/env). Default --scope process unsets only the in-memory environment. Alias: env-unset.") }
+    if name == "env-unset" { return .Some("env-unset <name> [--scope process|user|machine] [--file <path>] — Alias of env-delete: remove an environment variable; true if present (std/env).") }
+    if name == "env-list" { return .Some("env-list [--scope process|user|machine] [--file <path>] — All environment variables as a { KEY: \"VALUE\" } record (std/env). Default --scope process lists the in-memory environment.") }
+    if name == "env-backend" { return .Some("env-backend [--scope process|user|machine] [--file <path>] — { scope, os, backend, target, persistence, takes_effect } record describing exactly which store env-* will read/write and when changes take effect. Inspect this before any --scope user/machine write (std/env).") }
     if name == "map" { return .Some("map <list> { |x| ... } — Apply a closure to each element (global collection builtin).") }
     if name == "reduce" { return .Some("reduce <list> <init> { |acc, x| ... } — Fold a list with a closure (global collection builtin).") }
     if name == "sort-by" { return .Some("sort-by <list> [field|{ |x| key }] [--desc] — Sort records by field/key, or values directly (global).") }

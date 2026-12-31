@@ -25,5 +25,10 @@ Package {
         Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["blood_win_env_broadcast"]
+        linux: Link { c_sources: ["c/win_env_broadcast.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["c/win_env_broadcast.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        windows: Link { c_sources: ["c/win_env_broadcast.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"], libs: ["user32"] }
+    }
 }
