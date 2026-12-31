@@ -1,0 +1,623 @@
+namespace vaelshell.engine
+
+// `win/hyperv` — Windows Hyper-V management via WMI
+// (`root\virtualization\v2`: `Msvm_ComputerSystem`,
+// `Msvm_VirtualSystemManagementService`,
+// `Msvm_VirtualSystemSnapshotService`) through
+// `powershell.exe -NoProfile -NonInteractive -Command` running clean,
+// safely-quoted `Get-CimInstance`/`Invoke-CimMethod` scripts that emit
+// JSON (parsed back with `parse_json_value`).
+//
+// Every PowerShell script is produced by a pure builder
+// (`hyperv_list_script`, `hyperv_state_script`, ...) and every JSON
+// payload is decoded by a pure parser (`parse_hyperv_list_output`,
+// `parse_hyperv_bool_output`, ...), so the whole surface is
+// unit-testable on Linux. VM and snapshot names are strictly validated
+// (a printable allowlist — no quotes, separators, shell metacharacters,
+// or control characters) and additionally single-quoted for
+// PowerShell. Mutating operations honor `--dry-run` (log and succeed)
+// and `--no-exec`; on non-Windows hosts everything except dry-run
+// fails with a clean "only supported on Windows" error.
+
+/// Returns `true` for the `win/hyperv` functions.
+pub fn is_hyperv_builtin(name: str) -> bool {
+    name == "hyperv-list" || name == "hyperv-get" || name == "hyperv-new" || name == "hyperv-start"
+        || name == "hyperv-stop" || name == "hyperv-restart" || name == "hyperv-remove"
+        || name == "hyperv-snapshot-list" || name == "hyperv-snapshot-create" || name == "hyperv-snapshot-remove"
+}
+
+priv fn hv_fail(op: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "win/hyperv: ${op}: ${message}", trace: [] }
+}
+
+/// Reports whether `name` is a safe Hyper-V VM/snapshot name: 1-64
+/// chars from `[A-Za-z0-9 ._\-\(\)\[\]]` (no quotes, path separators,
+/// shell metacharacters, or control characters).
+pub fn hyperv_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 32u8 || b == 46u8 || b == 95u8 || b == 45u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Single-quotes `s` as a PowerShell literal (embedded quotes doubled).
+pub fn hyperv_ps_quote(s: str) -> str {
+    "'${s.replace("'", "''")}'"
+}
+
+/// Maps a WMI `Msvm_ComputerSystem.EnabledState` code onto its text form.
+pub fn hyperv_state_text(code: i64) -> str {
+    match code {
+        2i64 => "running",
+        3i64 => "stopped",
+        4i64 => "stopped",
+        5i64 => "paused",
+        32768i64 => "paused",
+        32769i64 => "saved",
+        _ => "unknown",
+    }
+}
+
+priv fn hv_field_text(rec: Value, primary: str, fallback: str) -> str {
+    match hv_first_field(rec.clone(), primary.clone(), fallback.clone()) {
+        .Null => "",
+        .Undefined => "",
+        v => Value.to_text(v.clone()),
+    }
+}
+
+priv fn hv_first_field(rec: Value, primary: str, fallback: str) -> Value {
+    match rec.clone() {
+        .Record(m) => match m.lookup(primary.clone()) {
+            .Some(v) => v,
+            .None => match m.lookup(fallback.clone()) {
+                .Some(v2) => v2,
+                .None => Value.Null,
+            },
+        },
+        _ => Value.Null,
+    }
+}
+
+priv fn hv_state_field_text(v: Value) -> str {
+    match v.clone() {
+        .Long(n) => hyperv_state_text(n),
+        .Double(f) => hyperv_state_text(f.to_i64()),
+        .Str(s) => {
+            let t = s.trim()
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(t.clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(code) => hyperv_state_text(code),
+                .None => t.clone(),
+            }
+        },
+        Value.Null => "unknown",
+        other => Value.to_text(other.clone()),
+    }
+}
+
+/// Builds one `{ name, id, state, uptime_ms, notes }` Hyper-V VM record
+/// from a parsed JSON value (tolerates both the normalized keys the
+/// builders emit and raw CIM property names).
+pub fn hyperv_vm_record(v: Value) -> Value {
+    let rec: Map<str, Value> = Map.new()
+    let name = hv_field_text(v.clone(), "name", "ElementName")
+    rec.insert("name", Value.Str(name.clone()))
+    let id = hv_field_text(v.clone(), "id", "Name")
+    rec.insert("id", Value.Str(id.clone()))
+    rec.insert("state", Value.Str(hv_state_field_text(hv_first_field(v.clone(), "state", "EnabledState"))))
+    let up = hv_first_field(v.clone(), "uptime_ms", "UpTime")
+    rec.insert("uptime_ms", Value.Long(pn_value_to_i64(up.clone())))
+    rec.insert("notes", Value.Str(hv_field_text(v.clone(), "notes", "Description")))
+    Value.Record(rec)
+}
+
+priv fn hv_sort_by_name(records: Vec<Value>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for r in records.clone() {
+        out.push(r.clone())
+    }
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let key_name = pn_rec_str(key.clone(), "name")
+        let mut_j = i
+        while mut_j > 0u64 && pn_rec_str(out[mut_j - 1u64].clone(), "name") > key_name {
+            out[mut_j] = out[mut_j - 1u64].clone()
+            mut_j -= 1u64
+        }
+        out[mut_j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn hv_parse_json_opt(text: str) -> Option<Value> {
+    let t = text.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let got: Option<Value> = try { Option.Some(parse_json_value(t.clone())?) } catch { _ => Option.None }
+    got
+}
+
+/// Parses `hyperv_list_script` JSON output into sorted VM records.
+pub fn parse_hyperv_list_output(text: str) -> Vec<Value> {
+    let root = match hv_parse_json_opt(text.clone()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let items: Vec<Value> = []
+    match root.clone() {
+        .List(xs) => items = xs.clone(),
+        .Null => return [],
+        other => items.push(other.clone()),
+    }
+    let out: Vec<Value> = []
+    for item in items.clone() {
+        let rec = hyperv_vm_record(item.clone())
+        if !pn_rec_str(rec.clone(), "name").is_empty() {
+            out.push(rec.clone())
+        }
+    }
+    hv_sort_by_name(out)
+}
+
+/// Parses `hyperv_get_script` JSON output into one VM record or `null`.
+pub fn parse_hyperv_get_output(text: str) -> Value {
+    let root = match hv_parse_json_opt(text.clone()) {
+        .Some(v) => v,
+        .None => return Value.Null,
+    }
+    let one = match root.clone() {
+        .List(xs) => {
+            if xs.is_empty() {
+                return Value.Null
+            }
+            xs[0].clone()
+        },
+        .Null => return Value.Null,
+        other => other,
+    }
+    let rec = hyperv_vm_record(one.clone())
+    if pn_rec_str(rec.clone(), "name").is_empty() {
+        Value.Null
+    } else {
+        rec
+    }
+}
+
+/// Parses snapshot-list JSON output into `{ name, id, vm, created }`
+/// records (`vm` comes from the payload when present, else `vm_hint`).
+pub fn parse_hyperv_snapshots_output(text: str, vm_hint: str) -> Vec<Value> {
+    let root = match hv_parse_json_opt(text.clone()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let items: Vec<Value> = []
+    match root.clone() {
+        .List(xs) => items = xs.clone(),
+        .Null => return [],
+        other => items.push(other.clone()),
+    }
+    let out: Vec<Value> = []
+    for item in items.clone() {
+        let nm = hv_field_text(item.clone(), "name", "ElementName")
+        if nm.is_empty() {
+            continue
+        }
+        let rec: Map<str, Value> = Map.new()
+        rec.insert("name", Value.Str(nm.clone()))
+        rec.insert("id", Value.Str(hv_field_text(item.clone(), "id", "Name")))
+        let vmf = hv_field_text(item.clone(), "vm", "VM")
+        rec.insert("vm", Value.Str(if vmf.is_empty() { vm_hint.clone() } else { vmf.clone() }))
+        rec.insert("created", Value.Str(hv_field_text(item.clone(), "created", "CreationTime")))
+        out.push(Value.Record(rec))
+    }
+    hv_sort_by_name(out)
+}
+
+/// Parses a boolean Hyper-V operation result (`{ok}`, `{created}`, or
+/// `{return_value}` JSON; `0`/`4096` WMI return codes mean success).
+pub fn parse_hyperv_bool_output(text: str) -> bool {
+    let root = match hv_parse_json_opt(text.clone()) {
+        .Some(v) => v,
+        .None => {
+            let t = text.trim()
+            return t == "true" || t == "True" || t == "1"
+        },
+    }
+    let one = match root.clone() {
+        .List(xs) => {
+            if xs.is_empty() {
+                return false
+            }
+            xs[0].clone()
+        },
+        other => other,
+    }
+    match one.clone() {
+        .Bool(b) => b,
+        .Record(m) => {
+            match m.lookup("ok") {
+                .Some(.Bool(b)) => return b,
+                .Some(other) => return Value.is_truthy(other.clone()),
+                .None => (),
+            }
+            match m.lookup("created") {
+                .Some(.Bool(b)) => return b,
+                .Some(other) => return Value.is_truthy(other.clone()),
+                .None => (),
+            }
+            let rv = match m.lookup("return_value") {
+                .Some(v) => pn_value_to_i64(v.clone()),
+                .None => match m.lookup("ReturnValue") {
+                    .Some(v2) => pn_value_to_i64(v2.clone()),
+                    .None => -1i64,
+                },
+            }
+            rv == 0i64 || rv == 4096i64
+        },
+        other => Value.is_truthy(other.clone()),
+    }
+}
+
+// --- `win/hyperv`: pure PowerShell/WMI script builders ------------------------
+
+const HV_NS: str = "root\\virtualization\\v2"
+
+/// Builds the `hyperv-list` PowerShell script (JSON array of VMs).
+pub fn hyperv_list_script() -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    "$$vms = @(Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.Caption -eq 'Virtual Machine' }); @($$vms | ForEach-Object { [ordered]@{ name = $$_.ElementName; id = $$_.Name; state = [int]$$_.EnabledState; uptime_ms = 0; notes = [string]$$_.Description } }) | ConvertTo-Json -Depth 4 -Compress"
+}
+
+/// Builds the `hyperv-get` PowerShell script for `name` (JSON object or `null`).
+pub fn hyperv_get_script(name: str) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qn = hyperv_ps_quote(name.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qn} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; if ($$null -eq $$vm) { 'null' } else { [ordered]@{ name = $$vm.ElementName; id = $$vm.Name; state = [int]$$vm.EnabledState; uptime_ms = 0; notes = [string]$$vm.Description } | ConvertTo-Json -Depth 4 -Compress }"
+}
+
+/// Builds the `hyperv-new` PowerShell script (`DefineSystem` with
+/// memory/CPU resource settings and optional switch/VHD attachments).
+pub fn hyperv_new_script(name: str, memory_mb: i64, cpus: i64, generation: i64, switch_name: str, vhd_path: str) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qn = hyperv_ps_quote(name.clone())
+    let gen = if generation == 1i64 { 1i64 } else { 2i64 }
+    let mem = if memory_mb > 0i64 { memory_mb } else { 2048i64 }
+    let cpu_count = if cpus > 0i64 { cpus } else { 2i64 }
+    let script = std.bytes.Bytes.new()
+    script.push_str("$$svc = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemManagementService | Select-Object -First 1; ")
+    script.push_str("$$settings = New-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemSettingData -Property @{ ElementName = '${name}'; Caption = 'Virtual Machine'; VirtualSystemType = 'Microsoft:Hyper-V' } -ClientOnly; ")
+    script.push_str("$$settings.Generation = ${gen}; ")
+    script.push_str("$$mem = New-CimInstance -Namespace ${qns} -ClassName Msvm_ResourceAllocationSettingData -Property @{ ResourceType = 4; VirtualQuantity = ${mem} } -ClientOnly; $$mem.HostResource = @('Msvm_Memory'); ")
+    script.push_str("$$cpu = New-CimInstance -Namespace ${qns} -ClassName Msvm_ResourceAllocationSettingData -Property @{ ResourceType = 3; VirtualQuantity = ${cpu_count} } -ClientOnly; $$cpu.HostResource = @('Msvm_Processor'); ")
+    script.push_str("$$resources = @($$mem, $$cpu); ")
+    if !switch_name.is_empty() {
+        let qs = hyperv_ps_quote(switch_name.clone())
+        script.push_str("$$sw = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualEthernetSwitch | Where-Object { $$_.ElementName -eq ${qs} } | Select-Object -First 1; ")
+        script.push_str("$$net = New-CimInstance -Namespace ${qns} -ClassName Msvm_ResourceAllocationSettingData -Property @{ ResourceType = 10 } -ClientOnly; $$net.HostResource = @($$sw.Path); $$resources += $$net; ")
+    }
+    if !vhd_path.is_empty() {
+        let qv = hyperv_ps_quote(vhd_path.clone())
+        script.push_str("$$dsk = New-CimInstance -Namespace ${qns} -ClassName Msvm_ResourceAllocationSettingData -Property @{ ResourceType = 31 } -ClientOnly; $$dsk.HostResource = @(${qv}); $$resources += $$dsk; ")
+    }
+    script.push_str("$$r = Invoke-CimMethod -InputObject $$svc -MethodName DefineSystem -Arguments @{ SystemSettings = $$settings; ResourceSettings = $$resources }; ")
+    script.push_str("@{ name = ${qn}; created = ($$r.ReturnValue -eq 0 -or $$r.ReturnValue -eq 4096); return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress")
+    script.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Builds a `RequestStateChange` PowerShell script for `name`
+/// (`2` = start, `3` = stop, `11` = restart).
+pub fn hyperv_state_script(name: str, state_code: i64) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qn = hyperv_ps_quote(name.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qn} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; $$svc = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemManagementService | Select-Object -First 1; $$r = Invoke-CimMethod -InputObject $$svc -MethodName RequestStateChange -Arguments @{ RequestedState = ${state_code}; VirtualSystem = $$vm.Path }; @{ ok = ($$r.ReturnValue -eq 0 -or $$r.ReturnValue -eq 4096); return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress"
+}
+
+/// Builds the `hyperv-stop` PowerShell script: graceful shutdown via
+/// `Msvm_ShutdownComponent.InitiateShutdown`, or a hard
+/// `RequestStateChange(3)` when `force` is set.
+pub fn hyperv_stop_script(name: str, force: bool) -> str {
+    if force {
+        return hyperv_state_script(name.clone(), 3i64)
+    }
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qn = hyperv_ps_quote(name.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qn} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; $$sd = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ShutdownComponent | Where-Object { $$_.SystemName -eq $$vm.Name } | Select-Object -First 1; if ($$null -ne $$sd) { $$r = Invoke-CimMethod -InputObject $$sd -MethodName InitiateShutdown -Arguments @{ Force = $$false; Reason = 'hyperv-stop' }; @{ ok = $$true; return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress } else { $$svc = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemManagementService | Select-Object -First 1; $$r = Invoke-CimMethod -InputObject $$svc -MethodName RequestStateChange -Arguments @{ RequestedState = 3; VirtualSystem = $$vm.Path }; @{ ok = ($$r.ReturnValue -eq 0 -or $$r.ReturnValue -eq 4096); return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress }"
+}
+
+/// Builds the `hyperv-remove` PowerShell script (`DestroySystem`).
+pub fn hyperv_remove_script(name: str) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qn = hyperv_ps_quote(name.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qn} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; $$svc = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemManagementService | Select-Object -First 1; $$r = Invoke-CimMethod -InputObject $$svc -MethodName DestroySystem -Arguments @{ VirtualSystem = $$vm.Path }; @{ ok = ($$r.ReturnValue -eq 0 -or $$r.ReturnValue -eq 4096); return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress"
+}
+
+/// Builds the `hyperv-snapshot-list` PowerShell script for `vm`.
+pub fn hyperv_snapshot_list_script(vm: str) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qv = hyperv_ps_quote(vm.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qv} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; $$snaps = @(Get-CimAssociatedInstance -InputObject $$vm -ResultClassName Msvm_VirtualSystemSnapshot); @($$snaps | ForEach-Object { [ordered]@{ name = $$_.ElementName; id = $$_.Name; vm = ${qv}; created = [string]$$_.CreationTime } }) | ConvertTo-Json -Depth 4 -Compress"
+}
+
+/// Builds the `hyperv-snapshot-create` PowerShell script.
+pub fn hyperv_snapshot_create_script(vm: str, snap_name: str) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qv = hyperv_ps_quote(vm.clone())
+    let qs = hyperv_ps_quote(snap_name.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qv} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; $$svc = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemSnapshotService | Select-Object -First 1; $$r = Invoke-CimMethod -InputObject $$svc -MethodName CreateSnapshot -Arguments @{ VirtualSystem = $$vm.Path }; @{ vm = ${qv}; name = ${qs}; created = ($$r.ReturnValue -eq 0 -or $$r.ReturnValue -eq 4096); return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress"
+}
+
+/// Builds the `hyperv-snapshot-remove` PowerShell script.
+pub fn hyperv_snapshot_remove_script(vm: str, snap_name: str) -> str {
+    let qns = hyperv_ps_quote(HV_NS.clone())
+    let qv = hyperv_ps_quote(vm.clone())
+    let qs = hyperv_ps_quote(snap_name.clone())
+    "$$vm = Get-CimInstance -Namespace ${qns} -ClassName Msvm_ComputerSystem | Where-Object { $$_.ElementName -eq ${qv} -and $$_.Caption -eq 'Virtual Machine' } | Select-Object -First 1; $$snap = Get-CimAssociatedInstance -InputObject $$vm -ResultClassName Msvm_VirtualSystemSnapshot | Where-Object { $$_.ElementName -eq ${qs} } | Select-Object -First 1; $$svc = Get-CimInstance -Namespace ${qns} -ClassName Msvm_VirtualSystemSnapshotService | Select-Object -First 1; $$r = Invoke-CimMethod -InputObject $$svc -MethodName DestroySnapshot -Arguments @{ Snapshot = $$snap.Path }; @{ ok = ($$r.ReturnValue -eq 0 -or $$r.ReturnValue -eq 4096); return_value = [int]$$r.ReturnValue } | ConvertTo-Json -Depth 4 -Compress"
+}
+
+// --- `win/hyperv`: evaluator dispatch -----------------------------------------
+
+priv fn hv_opt_text(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(_) => return .Some(""),
+                v => return .Some(Value.to_text(v)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn hv_opt_long(opts: Vec<(str, Value)>, key: str) -> Option<i64> {
+    for o in opts.clone() {
+        if o.0 == key {
+            return .Some(pn_value_to_i64(o.1.clone()))
+        }
+    }
+    .None
+}
+
+priv fn hv_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(b) => return b,
+                v => return Value.is_truthy(v.clone()),
+            }
+        }
+    }
+    false
+}
+
+priv fn hv_arg_text(vals: Vec<Value>, piped_in: Option<Value>, idx: u64) -> str {
+    if idx < vals.len() {
+        return Value.to_text(vals[idx].clone())
+    }
+    match piped_in.clone() {
+        .Some(pv) => Value.to_text(pv),
+        .None => "",
+    }
+}
+
+priv fn hv_require_valid(op: str, label: str, name: str) -> str fails { VshError } {
+    if name.is_empty() {
+        fail hv_fail(op, "${op} requires a ${label} name")
+    }
+    if !hyperv_name_valid(name.clone()) {
+        fail hv_fail(op, "invalid ${label} name '${name}'")
+    }
+    name.clone()
+}
+
+priv fn hv_checked(op: str, desc: str, mut ev: Evaluator) -> bool fails { VshError } {
+    if ev.no_exec {
+        fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+    }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ${desc}\n")
+        return true
+    }
+    false
+}
+
+priv fn hv_require_windows(op: str) -> () fails { VshError } {
+    if os_host_name() != "windows" {
+        fail .RuntimeError { code: 1i64, message: "win/hyperv: ${op} is only supported on Windows", trace: [] }
+    }
+}
+
+priv fn hv_tail(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..argv.len() {
+        out.push(argv[i].clone())
+    }
+    out
+}
+
+priv fn hv_run_ps(script: str, env_map: Map<str, str>, timeout_ms: i64) -> Option<(i64, str)> needs { std.sys.Process } {
+    let argv: Vec<str> = ["powershell.exe".clone(), "-NoProfile".clone(), "-NonInteractive".clone(), "-Command".clone(), script.clone()]
+    let cmd = neotales.exec.Command.new(argv[0u64].clone()).args(hv_tail(argv.clone())).env_clear()
+    for k in env_map.keys_view() {
+        match env_map.lookup(k.clone()) {
+            .Some(v) => {
+                cmd = cmd.env(k.clone(), v.clone())
+            },
+            .None => (),
+        }
+    }
+    if timeout_ms > 0i64 {
+        cmd = cmd.timeout_ms(timeout_ms.to_u64())
+    }
+    let got: Option<neotales.exec.Output> = try { Option.Some(cmd.output()?) } catch {
+        _ => Option.None,
+    }
+    match got {
+        .Some(out) => {
+            let text = out.text()
+            let err_text = out.error_text()
+            .Some((out.code.to_i64(), "${text}${err_text}"))
+        },
+        .None => .None,
+    }
+}
+
+priv fn hv_run_or_fail(op: str, script: str, env_map: Map<str, str>, timeout_ms: i64) -> str needs { std.sys.Process } fails { VshError } {
+    match hv_run_ps(script.clone(), env_map.clone(), timeout_ms) {
+        .Some(pair) => pair.1.clone(),
+        .None => fail hv_fail(op, "failed to run 'powershell.exe'"),
+    }
+}
+
+/// Evaluates a `win/hyperv` function (`hyperv-list`, `hyperv-get`,
+/// `hyperv-new`, `hyperv-start`, `hyperv-stop`, `hyperv-restart`,
+/// `hyperv-remove`, `hyperv-snapshot-list`, `hyperv-snapshot-create`,
+/// `hyperv-snapshot-remove`) in call or command/pipeline form.
+/// Mutating operations honor `--dry-run`/`--no-exec`; off Windows they
+/// fail with a clean platform error (after dry-run handling).
+pub fn Evaluator.eval_hyperv_op(mut ev: Evaluator, op: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    if op == "hyperv-list" {
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] hyperv-list\n")
+            return Value.List([])
+        }
+        if ev.no_exec {
+            fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+        }
+        hv_require_windows(op.clone())?
+        let text = hv_run_or_fail(op.clone(), hyperv_list_script(), ev.env_vars.clone(), ev.timeout_ms)?
+        return Value.List(parse_hyperv_list_output(text.clone()))
+    }
+    if op == "hyperv-get" {
+        let name = hv_require_valid(op.clone(), "virtual machine", hv_arg_text(vals.clone(), piped_in.clone(), 0u64))?
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] hyperv-get ${name}\n")
+            return Value.Null
+        }
+        if ev.no_exec {
+            fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+        }
+        hv_require_windows(op.clone())?
+        let text = hv_run_or_fail(op.clone(), hyperv_get_script(name.clone()), ev.env_vars.clone(), ev.timeout_ms)?
+        return parse_hyperv_get_output(text.clone())
+    }
+    if op == "hyperv-new" {
+        let name = hv_require_valid(op.clone(), "virtual machine", hv_arg_text(vals.clone(), piped_in.clone(), 0u64))?
+        let memory_mb = hv_opt_long(opts.clone(), "memory-mb") ?? 2048i64
+        let cpus = hv_opt_long(opts.clone(), "cpus") ?? 2i64
+        let generation = hv_opt_long(opts.clone(), "generation") ?? 2i64
+        let switch_name = hv_opt_text(opts.clone(), "switch") ?? ""
+        let vhd_path = hv_opt_text(opts.clone(), "vhd") ?? ""
+        if memory_mb < 1i64 {
+            fail hv_fail(op.clone(), "invalid --memory-mb ${memory_mb} (expected a positive MiB count)")
+        }
+        if cpus < 1i64 {
+            fail hv_fail(op.clone(), "invalid --cpus ${cpus} (expected a positive count)")
+        }
+        if generation != 1i64 && generation != 2i64 {
+            fail hv_fail(op.clone(), "invalid --generation ${generation} (expected 1 or 2)")
+        }
+        if !switch_name.is_empty() {
+            let _sw = hv_require_valid(op.clone(), "virtual switch", switch_name.clone())?
+        }
+        if !vhd_path.is_empty() && (vhd_path.contains("\n") || vhd_path.contains("\r") || vhd_path.contains("\0")) {
+            fail hv_fail(op.clone(), "invalid --vhd path (control characters are not allowed)")
+        }
+        let desc = "hyperv-new ${name} (memory_mb=${memory_mb}, cpus=${cpus}, generation=${generation})"
+        if hv_checked(op.clone(), desc, mut ev)? {
+            let dm: Map<str, Value> = Map.new()
+            dm.insert("name", Value.Str(name.clone()))
+            dm.insert("created", Value.Bool(true))
+            return Value.Record(dm)
+        }
+        hv_require_windows(op.clone())?
+        let script = hyperv_new_script(name.clone(), memory_mb, cpus, generation, switch_name.clone(), vhd_path.clone())
+        let text = hv_run_or_fail(op.clone(), script, ev.env_vars.clone(), ev.timeout_ms)?
+        let dm: Map<str, Value> = Map.new()
+        dm.insert("name", Value.Str(name.clone()))
+        dm.insert("created", Value.Bool(parse_hyperv_bool_output(text.clone())))
+        return Value.Record(dm)
+    }
+    if op == "hyperv-snapshot-list" {
+        let vm = hv_require_valid(op.clone(), "virtual machine", hv_arg_text(vals.clone(), piped_in.clone(), 0u64))?
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] hyperv-snapshot-list ${vm}\n")
+            return Value.List([])
+        }
+        if ev.no_exec {
+            fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+        }
+        hv_require_windows(op.clone())?
+        let text = hv_run_or_fail(op.clone(), hyperv_snapshot_list_script(vm.clone()), ev.env_vars.clone(), ev.timeout_ms)?
+        return Value.List(parse_hyperv_snapshots_output(text.clone(), vm.clone()))
+    }
+    if op == "hyperv-snapshot-create" || op == "hyperv-snapshot-remove" {
+        let vm = hv_require_valid(op.clone(), "virtual machine", hv_arg_text(vals.clone(), piped_in.clone(), 0u64))?
+        let snap_raw = if vals.len() >= 2u64 {
+            Value.to_text(vals[1u64].clone())
+        } else {
+            ""
+        }
+        let snap = hv_require_valid(op.clone(), "snapshot", snap_raw.clone())?
+        if hv_checked(op.clone(), "${op} ${vm} ${snap}", mut ev)? {
+            if op == "hyperv-snapshot-create" {
+                let dm: Map<str, Value> = Map.new()
+                dm.insert("vm", Value.Str(vm.clone()))
+                dm.insert("name", Value.Str(snap.clone()))
+                dm.insert("created", Value.Bool(true))
+                return Value.Record(dm)
+            }
+            return Value.Bool(true)
+        }
+        hv_require_windows(op.clone())?
+        let script = if op == "hyperv-snapshot-create" {
+            hyperv_snapshot_create_script(vm.clone(), snap.clone())
+        } else {
+            hyperv_snapshot_remove_script(vm.clone(), snap.clone())
+        }
+        let text = hv_run_or_fail(op.clone(), script, ev.env_vars.clone(), ev.timeout_ms)?
+        if op == "hyperv-snapshot-create" {
+            let dm: Map<str, Value> = Map.new()
+            dm.insert("vm", Value.Str(vm.clone()))
+            dm.insert("name", Value.Str(snap.clone()))
+            dm.insert("created", Value.Bool(parse_hyperv_bool_output(text.clone())))
+            return Value.Record(dm)
+        }
+        return Value.Bool(parse_hyperv_bool_output(text.clone()))
+    }
+    // hyperv-start / hyperv-stop / hyperv-restart / hyperv-remove
+    let name = hv_require_valid(op.clone(), "virtual machine", hv_arg_text(vals.clone(), piped_in.clone(), 0u64))?
+    let force = hv_opt_truthy(opts.clone(), "force") || hv_opt_truthy(opts.clone(), "f")
+    let desc = if op == "hyperv-stop" && force {
+        "hyperv-stop ${name} --force"
+    } else {
+        "${op} ${name}"
+    }
+    if hv_checked(op.clone(), desc.clone(), mut ev)? {
+        return Value.Bool(true)
+    }
+    hv_require_windows(op.clone())?
+    let script = if op == "hyperv-start" {
+        hyperv_state_script(name.clone(), 2i64)
+    } else if op == "hyperv-restart" {
+        hyperv_state_script(name.clone(), 11i64)
+    } else if op == "hyperv-remove" {
+        hyperv_remove_script(name.clone())
+    } else {
+        hyperv_stop_script(name.clone(), force)
+    }
+    let text = hv_run_or_fail(op.clone(), script, ev.env_vars.clone(), ev.timeout_ms)?
+    Value.Bool(parse_hyperv_bool_output(text.clone()))
+}

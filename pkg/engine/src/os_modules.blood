@@ -68,6 +68,7 @@ pub fn is_os_module_command(name: str) -> bool {
     if name == "schtask-list" || name == "schtask-get" || name == "schtask-create" || name == "schtask-delete" || name == "schtask-run" || name == "schtask-enable" || name == "schtask-disable" { return true }
     if name == "win-users" || name == "win-groups" || name == "win-whoami" { return true }
     if name == "win-svc-list" || name == "win-svc-status" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" { return true }
+    if name == "hyperv-list" || name == "hyperv-get" || name == "hyperv-new" || name == "hyperv-start" || name == "hyperv-stop" || name == "hyperv-restart" || name == "hyperv-remove" || name == "hyperv-snapshot-list" || name == "hyperv-snapshot-create" || name == "hyperv-snapshot-remove" { return true }
     if name == "cred-get" || name == "cred-set" || name == "cred-delete" || name == "cred-list" { return true }
     if name == "systemd-status" || name == "systemd-is-active" || name == "systemd-start" || name == "systemd-stop" || name == "systemd-restart" || name == "systemd-enable" || name == "systemd-disable" || name == "systemd-list" || name == "systemd-logs" { return true }
     if name == "mount-list" || name == "mount-find" || name == "is-mounted" { return true }
@@ -87,6 +88,7 @@ pub fn os_module_for_command(name: str) -> Option<str> {
     if name == "schtask-list" || name == "schtask-get" || name == "schtask-create" || name == "schtask-delete" || name == "schtask-run" || name == "schtask-enable" || name == "schtask-disable" { return .Some("win/scheduler") }
     if name == "win-users" || name == "win-groups" || name == "win-whoami" { return .Some("win/accounts") }
     if name == "win-svc-list" || name == "win-svc-status" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" { return .Some("win/svc") }
+    if name == "hyperv-list" || name == "hyperv-get" || name == "hyperv-new" || name == "hyperv-start" || name == "hyperv-stop" || name == "hyperv-restart" || name == "hyperv-remove" || name == "hyperv-snapshot-list" || name == "hyperv-snapshot-create" || name == "hyperv-snapshot-remove" { return .Some("win/hyperv") }
     if name == "cred-get" || name == "cred-set" || name == "cred-delete" || name == "cred-list" { return .Some("win/creds") }
     if name == "systemd-status" || name == "systemd-is-active" || name == "systemd-start" || name == "systemd-stop" || name == "systemd-restart" || name == "systemd-enable" || name == "systemd-disable" || name == "systemd-list" || name == "systemd-logs" { return .Some("linux/systemd") }
     if name == "mount-list" || name == "mount-find" || name == "is-mounted" { return .Some("linux/mounts") }
@@ -925,7 +927,7 @@ pub fn eval_os_module_op(
     op: str,
     vals: Vec<Value>,
     opts: Vec<(str, Value)>,
-) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let mod_name = os_module_for_command(op.clone()) ?? ""
     let m = eval_os_module_prefix(op.clone())
 

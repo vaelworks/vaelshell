@@ -81,7 +81,7 @@ pub fn sort_strings(items: Vec<str>) -> Vec<str> {
 /// Returns the canonical list of built-in `std/*` module short names.
 pub fn all_std_modules() -> Vec<str> {
     [
-        "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
+        "json", "yaml", "toml", "ini", "csv", "tsv", "dotenv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
         "fs", "regex", "http", "env", "checksum", "archive", "process", "net", "schedule", "desktop",
@@ -93,7 +93,7 @@ pub fn all_std_modules() -> Vec<str> {
 /// `win/registry` is an alias of `std/winreg`; both names work.
 pub fn all_os_modules() -> Vec<str> {
     [
-        "win/registry", "win/acl", "win/scheduler", "win/accounts", "win/creds", "win/svc",
+        "win/registry", "win/acl", "win/scheduler", "win/accounts", "win/creds", "win/svc", "win/hyperv",
         "linux/systemd", "linux/mounts", "linux/libsecret",
         "darwin/launchd", "darwin/plists", "darwin/keychain",
         "std/keychain",
@@ -114,6 +114,9 @@ pub fn os_module_functions(mod_key: str) -> Vec<str> {
     if mod_key == "win/svc" {
         return ["win-svc-list", "win-svc-status", "win-svc-install", "win-svc-remove", "win-svc-start", "win-svc-stop", "win-svc-restart"]
     }
+    if mod_key == "win/hyperv" {
+        return ["hyperv-list", "hyperv-get", "hyperv-new", "hyperv-start", "hyperv-stop", "hyperv-restart", "hyperv-remove", "hyperv-snapshot-list", "hyperv-snapshot-create", "hyperv-snapshot-remove"]
+    }
     if mod_key == "win/creds" { return ["cred-get", "cred-set", "cred-delete", "cred-list"] }
     if mod_key == "linux/systemd" {
         return ["systemd-status", "systemd-is-active", "systemd-start", "systemd-stop", "systemd-restart", "systemd-enable", "systemd-disable", "systemd-list", "systemd-logs"]
@@ -131,12 +134,13 @@ pub fn os_module_functions(mod_key: str) -> Vec<str> {
 
 /// Returns the exported function names for a built-in `std/*` module.
 pub fn std_module_functions(mod_name: str) -> Vec<str> {
-    if mod_name == "json" { return ["parse-json", "emit-json"] }
-    if mod_name == "yaml" { return ["parse-yaml", "emit-yaml"] }
-    if mod_name == "toml" { return ["parse-toml", "emit-toml"] }
-    if mod_name == "ini" { return ["parse-ini", "emit-ini"] }
-    if mod_name == "csv" { return ["parse-csv", "emit-csv", "parse-tsv", "emit-tsv"] }
-    if mod_name == "tsv" { return ["parse-tsv", "emit-tsv"] }
+    if mod_name == "json" { return ["json-parse", "json-stringify", "parse-json", "emit-json", "to-json"] }
+    if mod_name == "yaml" { return ["yaml-parse", "yaml-stringify", "parse-yaml", "emit-yaml", "to-yaml"] }
+    if mod_name == "toml" { return ["toml-parse", "toml-stringify", "parse-toml", "emit-toml", "to-toml"] }
+    if mod_name == "ini" { return ["ini-parse", "ini-stringify", "parse-ini", "emit-ini", "to-ini"] }
+    if mod_name == "csv" { return ["csv-parse", "csv-stringify", "tsv-parse", "tsv-stringify", "parse-csv", "emit-csv", "to-csv", "parse-tsv", "emit-tsv", "to-tsv"] }
+    if mod_name == "tsv" { return ["tsv-parse", "tsv-stringify", "parse-tsv", "emit-tsv", "to-tsv"] }
+    if mod_name == "dotenv" { return ["dotenv-parse", "dotenv-stringify", "parse-dotenv", "emit-dotenv", "to-dotenv"] }
     if mod_name == "semver" { return ["parse-semver", "emit-semver", "bump-semver", "semver-satisfies"] }
     if mod_name == "ansi" {
         return [
@@ -202,7 +206,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
         return ["process-list", "process-start", "process-kill", "process-exists"]
     }
     if mod_name == "net" {
-        return ["ping"]
+        return ["net-ping", "net-interfaces", "net-dns-lookup", "net-dns-reverse", "net-port-open", "ping"]
     }
     if mod_name == "schedule" {
         return ["schedule-backend", "schedule-list", "schedule-create", "schedule-remove", "schedule-enable", "schedule-disable", "schedule-run"]
@@ -557,19 +561,19 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     if name == "help-info" {
         return [builtin_param_record("function", "string", [], false, 0i64, false, "function to return structured help metadata for")]
     }
-    if name == "parse-json" {
+    if name == "parse-json" || name == "json-parse" {
         return [builtin_param_record("text", "string", [], true, 0i64, false, "JSON text to parse (piped input binds here)")]
     }
-    if name == "emit-json" {
+    if name == "emit-json" || name == "json-stringify" || name == "to-json" {
         return [
             builtin_param_record("value", "any", [], true, 0i64, false, "value to serialize (piped input binds here)"),
             builtin_param_record("indent", "long", [], false, -1i64, true, "pretty-print indentation width"),
         ]
     }
-    if name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" {
+    if name == "parse-yaml" || name == "yaml-parse" || name == "parse-toml" || name == "toml-parse" || name == "parse-ini" || name == "ini-parse" || name == "parse-csv" || name == "csv-parse" || name == "parse-tsv" || name == "tsv-parse" || name == "parse-dotenv" || name == "dotenv-parse" {
         return [builtin_param_record("text", "string", [], true, 0i64, false, "text to parse (piped input binds here)")]
     }
-    if name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" {
+    if name == "emit-yaml" || name == "yaml-stringify" || name == "to-yaml" || name == "emit-toml" || name == "toml-stringify" || name == "to-toml" || name == "emit-ini" || name == "ini-stringify" || name == "to-ini" || name == "emit-csv" || name == "csv-stringify" || name == "to-csv" || name == "emit-tsv" || name == "tsv-stringify" || name == "to-tsv" || name == "emit-dotenv" || name == "dotenv-stringify" || name == "to-dotenv" {
         return [builtin_param_record("value", "any", [], true, 0i64, false, "value to serialize (piped input binds here)")]
     }
     if name == "ok" || name == "assert-ok" || name == "assert-true" {
@@ -734,11 +738,63 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
             builtin_param_record("pid", "long", [], true, 0i64, false, "process id to test (piped input binds here)"),
         ]
     }
-    if name == "ping" {
+    if name == "ping" || name == "net-ping" {
         return [
             builtin_param_record("host", "string", [], true, 0i64, false, "hostname or IP to ping (piped input binds here; no whitespace, NUL, or leading '-')"),
             builtin_param_record("count", "long", ["c"], false, -1i64, true, "number of echo requests (default 4)"),
             builtin_param_record("timeout", "duration", [], false, -1i64, true, "per-reply timeout (default 2s)"),
+        ]
+    }
+    if name == "net-interfaces" {
+        return []
+    }
+    if name == "net-dns-lookup" {
+        return [
+            builtin_param_record("host", "string", [], true, 0i64, false, "hostname to resolve (piped input binds here; no whitespace, NUL, or leading '-')"),
+            builtin_param_record("type", "string", ["t"], false, -1i64, true, "record type: A (default), AAAA, MX, TXT, CNAME, NS, PTR, or ANY"),
+        ]
+    }
+    if name == "net-dns-reverse" {
+        return [
+            builtin_param_record("ip", "string", [], true, 0i64, false, "IPv4/IPv6 address for reverse PTR lookup (piped input binds here)"),
+        ]
+    }
+    if name == "net-port-open" {
+        return [
+            builtin_param_record("host", "string", [], true, 0i64, false, "hostname or IP to connect to (piped input binds here; no whitespace, NUL, or leading '-')"),
+            builtin_param_record("port", "long", [], false, 1i64, false, "TCP port (1-65535)"),
+            builtin_param_record("timeout", "duration", [], false, -1i64, true, "connect timeout (default 2s)"),
+        ]
+    }
+    if name == "hyperv-list" {
+        return []
+    }
+    if name == "hyperv-get" || name == "hyperv-start" || name == "hyperv-remove" || name == "hyperv-restart" {
+        return [builtin_param_record("name", "string", [], true, 0i64, false, "virtual machine name (piped input binds here)")]
+    }
+    if name == "hyperv-stop" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "virtual machine name (piped input binds here)"),
+            builtin_param_record("force", "bool", ["f"], false, -1i64, true, "force a hard stop (RequestStateChange 3) instead of a graceful shutdown"),
+        ]
+    }
+    if name == "hyperv-new" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "virtual machine name (piped input binds here)"),
+            builtin_param_record("memory-mb", "long", [], false, -1i64, true, "memory in MiB (default 2048)"),
+            builtin_param_record("cpus", "long", [], false, -1i64, true, "virtual processors (default 2)"),
+            builtin_param_record("generation", "long", [], false, -1i64, true, "VM generation (default 2)"),
+            builtin_param_record("switch", "string", [], false, -1i64, true, "virtual switch name to attach"),
+            builtin_param_record("vhd", "string", [], false, -1i64, true, "path to an existing VHD/VHDX to attach"),
+        ]
+    }
+    if name == "hyperv-snapshot-list" {
+        return [builtin_param_record("vm", "string", [], true, 0i64, false, "virtual machine name (piped input binds here)")]
+    }
+    if name == "hyperv-snapshot-create" || name == "hyperv-snapshot-remove" {
+        return [
+            builtin_param_record("vm", "string", [], true, 0i64, false, "virtual machine name (piped input binds here)"),
+            builtin_param_record("name", "string", [], false, 1i64, false, "snapshot name"),
         ]
     }
     if name == "win-svc-install" {
@@ -917,6 +973,9 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "font-remove" || name == "icon-remove" || name == "menu-remove" || name == "shortcut-remove" || name == "filetype-remove" {
         return "bool"
     }
+    if name == "net-port-open" || name == "hyperv-start" || name == "hyperv-stop" || name == "hyperv-restart" || name == "hyperv-remove" || name == "hyperv-snapshot-remove" {
+        return "bool"
+    }
     if name == "font-install" || name == "icon-install" || name == "menu-install" || name == "shortcut-install" || name == "desktop-shortcut-install" || name == "filetype-register" {
         return "record"
     }
@@ -929,10 +988,10 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "checksum-file" || name == "checksum-create" {
         return "string"
     }
-    if name == "checksum-verify-file" || name == "archive-extract" || name == "archive-create" || name == "http-download" || name == "process-start" || name == "ping" || name == "start" || name == "open" {
+    if name == "checksum-verify-file" || name == "archive-extract" || name == "archive-create" || name == "http-download" || name == "process-start" || name == "ping" || name == "net-ping" || name == "net-dns-lookup" || name == "net-dns-reverse" || name == "hyperv-get" || name == "hyperv-new" || name == "hyperv-snapshot-create" || name == "start" || name == "open" {
         return "record"
     }
-    if name == "process-list" || name == "win-svc-list" || name == "schedule-list" {
+    if name == "process-list" || name == "win-svc-list" || name == "schedule-list" || name == "net-interfaces" || name == "hyperv-list" || name == "hyperv-snapshot-list" {
         return "list"
     }
     if name == "archive-list" {
@@ -950,7 +1009,7 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "get-function" || name == "get-module" || name == "get-work-info" || name == "mount-find" || name == "systemd-status" || name == "help-info" {
         return "record"
     }
-    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "read-file" || name == "pwd" || name == "cwd" || name == "history" {
+    if is_format_parse_builtin(name) || is_format_stringify_builtin(name) || name == "read-file" || name == "pwd" || name == "cwd" || name == "history" {
         return "any"
     }
     "any"
@@ -1170,11 +1229,11 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
 
     lines.push("")
     lines.push("Standard Modules (import std/<name>):")
-    lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
+    lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/dotenv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
     lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, std/desktop")
     lines.push("OS Modules (top-level imports):")
-    lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds, win/svc")
+    lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds, win/svc, win/hyperv")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
     lines.push("  darwin/launchd, darwin/plists, darwin/keychain")
     std.text.join(lines, "\n")
@@ -1305,7 +1364,22 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "process-start" { return .Some("process-start <cmd> [args...] [--detached|--nohup] [--wait] [--cwd <dir>] [--env <record>] [--stdout <file>] [--stderr <file>] — Spawn a process; {pid, detached} record (plus code with --wait) (std/process).") }
     if name == "process-kill" { return .Some("process-kill <pid> [--signal TERM|KILL|INT|HUP] [--force] — Signal a process (SIGKILL/taskkill /F with --force); returns bool (std/process).") }
     if name == "process-exists" { return .Some("process-exists <pid> — True when the pid is a live process (/proc check on Linux, kill -0 on macOS, tasklist on Windows) (std/process).") }
-    if name == "ping" { return .Some("ping <host> [--count <n>] [--timeout <dur>] — Structured OS ping {host, transmitted, received, loss_percent, min_ms, avg_ms, max_ms, ok, rtts} (std/net).") }
+    if name == "ping" { return .Some("ping <host> [--count <n>] [--timeout <dur>] — Alias of net-ping: structured OS ping {host, transmitted, received, loss_percent, min_ms, avg_ms, max_ms, ok, rtts} (std/net).") }
+    if name == "net-ping" { return .Some("net-ping <host> [--count <n>] [--timeout <dur>] — Structured OS ping {host, transmitted, received, loss_percent, min_ms, avg_ms, max_ms, ok, rtts} (std/net; alias: ping).") }
+    if name == "net-interfaces" { return .Some("net-interfaces — Network interfaces as [{name, mac, up, loopback, ipv4, ipv6}] (Linux ip -j addr, macOS ifconfig, Windows ipconfig; std/net).") }
+    if name == "net-dns-lookup" { return .Some("net-dns-lookup <host> [--type A|AAAA|MX|TXT|CNAME|NS|PTR] — DNS lookup {host, type, records, ok} (std/net).") }
+    if name == "net-dns-reverse" { return .Some("net-dns-reverse <ip> — Reverse PTR lookup {ip, hostnames, ok} (std/net).") }
+    if name == "net-port-open" { return .Some("net-port-open <host> <port> [--timeout <dur>] — True when a native TCP connect to host:port succeeds within the timeout (default 2s); no subprocess (std/net).") }
+    if name == "hyperv-list" { return .Some("hyperv-list — List Hyper-V VMs as [{name, id, state, uptime_ms, notes}] via WMI root\\virtualization\\v2 (win/hyperv; Windows only).") }
+    if name == "hyperv-get" { return .Some("hyperv-get <name> — One Hyper-V VM record {name, id, state, uptime_ms, notes}, or null (win/hyperv; Windows only).") }
+    if name == "hyperv-new" { return .Some("hyperv-new <name> [--memory-mb 2048] [--cpus 2] [--generation 2] [--switch <name>] [--vhd <path>] — Create a Hyper-V VM; {name, created} (win/hyperv; Windows only).") }
+    if name == "hyperv-start" { return .Some("hyperv-start <name> — Start a Hyper-V VM (RequestStateChange 2); true (win/hyperv; Windows only).") }
+    if name == "hyperv-stop" { return .Some("hyperv-stop <name> [--force] — Stop a Hyper-V VM (graceful shutdown, or RequestStateChange 3 with --force); true (win/hyperv; Windows only).") }
+    if name == "hyperv-restart" { return .Some("hyperv-restart <name> — Restart a Hyper-V VM (RequestStateChange 11); true (win/hyperv; Windows only).") }
+    if name == "hyperv-remove" { return .Some("hyperv-remove <name> — Delete a Hyper-V VM (DestroySystem); true (win/hyperv; Windows only).") }
+    if name == "hyperv-snapshot-list" { return .Some("hyperv-snapshot-list <vm> — Snapshots of a VM as [{name, id, vm, created}] (win/hyperv; Windows only).") }
+    if name == "hyperv-snapshot-create" { return .Some("hyperv-snapshot-create <vm> <name> — Snapshot a Hyper-V VM; {vm, name, created} (win/hyperv; Windows only).") }
+    if name == "hyperv-snapshot-remove" { return .Some("hyperv-snapshot-remove <vm> <name> — Delete a VM snapshot; true (win/hyperv; Windows only).") }
     if name == "start" { return .Some("start <target> [args...] [-e|--edit] [-w|--wait] [--cwd <dir>] — Open a URL/file/directory with the OS opener (xdg-open/open/cmd start), spawn a command/app detached, or with -e edit the target in $$VISUAL/$$EDITOR (global; alias: open).") }
     if name == "open" { return .Some("open <target> [args...] [-e|--edit] [-w|--wait] [--cwd <dir>] — Alias of start: OS-open a URL/file/directory, spawn a command/app, or edit with -e (global).") }
     if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
@@ -1361,8 +1435,25 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "take" { return .Some("take <list> <n> — First n elements (global).") }
     if name == "skip" { return .Some("skip <list> <n> — Elements after the first n (global).") }
     if name == "on-exit" { return .Some("on-exit { ... } — Register a block to run (LIFO) when the script exits (global).") }
-    if name == "parse-json" { return .Some("parse-json [text] — Parse JSON text into a value (std/json).") }
-    if name == "emit-json" { return .Some("emit-json [value] [--indent <n>] — Serialize a value as JSON (std/json).") }
+    if name == "parse-json" { return .Some("parse-json [text] — Alias of json-parse: parse JSON text into a value (std/json).") }
+    if name == "json-parse" { return .Some("json-parse [text] — Parse JSON text into a value (std/json; alias: parse-json).") }
+    if name == "emit-json" { return .Some("emit-json [value] [--indent <n>] — Alias of json-stringify: serialize a value as JSON (std/json).") }
+    if name == "json-stringify" { return .Some("json-stringify [value] [--indent <n>] — Serialize a value as JSON (std/json; aliases: emit-json, to-json).") }
+    if name == "to-json" { return .Some("to-json [value] [--indent <n>] — Alias of json-stringify: serialize a value as JSON (std/json).") }
+    if name == "yaml-parse" { return .Some("yaml-parse [text] — Parse YAML text into a value (std/yaml; alias: parse-yaml).") }
+    if name == "yaml-stringify" { return .Some("yaml-stringify [value] — Serialize a value as YAML (std/yaml; aliases: emit-yaml, to-yaml).") }
+    if name == "parse-yaml" { return .Some("parse-yaml [text] — Alias of yaml-parse (std/yaml).") }
+    if name == "to-yaml" { return .Some("to-yaml [value] — Alias of yaml-stringify (std/yaml).") }
+    if name == "toml-parse" { return .Some("toml-parse [text] — Parse TOML text into a value (std/toml; alias: parse-toml).") }
+    if name == "toml-stringify" { return .Some("toml-stringify [value] — Serialize a value as TOML (std/toml; aliases: emit-toml, to-toml).") }
+    if name == "ini-parse" { return .Some("ini-parse [text] — Parse INI text into a value (std/ini; alias: parse-ini).") }
+    if name == "ini-stringify" { return .Some("ini-stringify [value] — Serialize a value as INI (std/ini; aliases: emit-ini, to-ini).") }
+    if name == "csv-parse" { return .Some("csv-parse [text] — Parse CSV text into a list of records (std/csv; alias: parse-csv).") }
+    if name == "csv-stringify" { return .Some("csv-stringify [value] — Serialize records as CSV (std/csv; aliases: emit-csv, to-csv).") }
+    if name == "tsv-parse" { return .Some("tsv-parse [text] — Parse TSV text into a list of records (std/tsv; alias: parse-tsv).") }
+    if name == "tsv-stringify" { return .Some("tsv-stringify [value] — Serialize records as TSV (std/tsv; aliases: emit-tsv, to-tsv).") }
+    if name == "dotenv-parse" { return .Some("dotenv-parse [text] — Parse dotenv text into a flat record (std/dotenv; alias: parse-dotenv).") }
+    if name == "dotenv-stringify" { return .Some("dotenv-stringify [value] — Serialize a record as dotenv KEY=value lines (std/dotenv; aliases: emit-dotenv, to-dotenv).") }
     .None
 }
 

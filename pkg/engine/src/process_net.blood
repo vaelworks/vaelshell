@@ -24,7 +24,7 @@ pub fn is_process_builtin(name: str) -> bool {
 
 /// Returns `true` for the `std/net` functions.
 pub fn is_net_builtin(name: str) -> bool {
-    name == "ping"
+    name == "ping" || name == "net-ping" || name == "net-interfaces" || name == "net-dns-lookup" || name == "net-dns-reverse" || name == "net-port-open"
 }
 
 /// Returns `true` for the global `start` builtin and its `open` alias.
@@ -1040,7 +1040,7 @@ priv fn pn_pid_arg(vals: Vec<Value>, piped_in: Option<Value>) -> i64 {
 /// Evaluates a `std/process` function (`process-list`, `process-start`,
 /// `process-kill`, `process-exists`) in call or command/pipeline form,
 /// honoring `--no-exec` and `--dry-run`.
-pub fn Evaluator.eval_process_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_process_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if name == "process-list" {
         let filter = pn_opt_str(opts.clone(), "filter") ?? ""
         if ev.dry_run {
@@ -1416,9 +1416,825 @@ pub fn parse_ping_output(host: str, text: str) -> Value {
     Value.Record(rec)
 }
 
+// --- std/net: interfaces -----------------------------------------------------
+
+/// Builds one `{ name, mac, up, loopback, ipv4, ipv6 }` interface record.
+pub fn net_iface_record(name: str, mac: str, up: bool, loopback: bool, ipv4: Vec<str>, ipv6: Vec<str>) -> Value {
+    let v4: Vec<Value> = []
+    for a in ipv4.clone() { v4.push(Value.Str(a.clone())) }
+    let v6: Vec<Value> = []
+    for a in ipv6.clone() { v6.push(Value.Str(a.clone())) }
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("name", Value.Str(name.clone()))
+    rec.insert("mac", Value.Str(mac.clone()))
+    rec.insert("up", Value.Bool(up))
+    rec.insert("loopback", Value.Bool(loopback))
+    rec.insert("ipv4", Value.List(v4.clone()))
+    rec.insert("ipv6", Value.List(v6.clone()))
+    Value.Record(rec)
+}
+
+priv fn net_str_list_value(xs: Vec<Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs.clone() {
+        out.push(Value.to_text(x.clone()))
+    }
+    out
+}
+
+priv fn net_list_has(xs: Vec<Value>, needle: str) -> bool {
+    for x in xs.clone() {
+        if Value.to_text(x.clone()) == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn net_strip_scope(addr: str) -> str {
+    match pn_find(addr.clone(), "%") {
+        .Some(p) => addr[0u64..p].clone(),
+        .None => addr.clone(),
+    }
+}
+
+/// Parses Linux `ip -j addr show` JSON output into interface records.
+pub fn parse_ip_addr_json(text: str) -> Vec<Value> {
+    let got: Option<Value> = try { Option.Some(parse_json_value(text.clone())?) } catch { _ => Option.None }
+    let root = match got {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let items: Vec<Value> = []
+    match root.clone() {
+        .List(xs) => items = xs.clone(),
+        other => items.push(other.clone()),
+    }
+    let out: Vec<Value> = []
+    for item in items.clone() {
+        let name = pn_rec_str(item.clone(), "ifname")
+        if name.is_empty() {
+            continue
+        }
+        let flags = pn_rec_list(item.clone(), "flags")
+        let operstate = pn_rec_str(item.clone(), "operstate")
+        let up = net_list_has(flags.clone(), "UP") || operstate == "UP" || operstate == "UNKNOWN"
+        let loopback = net_list_has(flags.clone(), "LOOPBACK") || name == "lo"
+        let mac = pn_rec_str(item.clone(), "address")
+        let ipv4: Vec<str> = []
+        let ipv6: Vec<str> = []
+        for ai in pn_rec_list(item.clone(), "addr_info") {
+            let fam = pn_rec_str(ai.clone(), "family")
+            let local = pn_rec_str(ai.clone(), "local")
+            if local.is_empty() {
+                continue
+            }
+            if fam == "inet" {
+                ipv4.push(local.clone())
+            } else if fam == "inet6" {
+                ipv6.push(net_strip_scope(local.clone()))
+            }
+        }
+        out.push(net_iface_record(name.clone(), mac.clone(), up, loopback, ipv4.clone(), ipv6.clone()))
+    }
+    out
+}
+
+/// Parses plain Linux `ip addr show` text output into interface records.
+pub fn parse_ip_addr_text(text: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let cur_name = ""
+    let cur_mac = ""
+    let cur_up = false
+    let cur_loop = false
+    let cur_v4: Vec<str> = []
+    let cur_v6: Vec<str> = []
+    let started = false
+    for raw_ln in text.lines() {
+        let ln = raw_ln.clone()
+        let trimmed = pn_trim(ln.clone())
+        if trimmed.is_empty() {
+            continue
+        }
+        let is_header = !ln.starts_with(" ") && !ln.starts_with("\t") && trimmed.contains(": ") && pn_parse_long(trimmed.clone()) > 0i64
+        if is_header || (!started && trimmed.contains(": ")) {
+            if started || !cur_name.is_empty() {
+                out.push(net_iface_record(cur_name.clone(), cur_mac.clone(), cur_up, cur_loop, cur_v4.clone(), cur_v6.clone()))
+                cur_v4 = []
+                cur_v6 = []
+            }
+            started = true
+            let toks = pn_split_ws(trimmed.clone())
+            let mut_name = if toks.len() >= 2u64 { toks[1].clone() } else { "" }
+            let at_pos: Option<u64> = try { Option.Some(mut_name.find("@")?) } catch { NotFound { .. } => Option.None }
+            cur_name = match at_pos {
+                .Some(p) => mut_name[0u64..p].clone(),
+                .None => mut_name.clone(),
+            }
+            if cur_name.ends_with(":") {
+                cur_name = cur_name[0u64..(cur_name.len() - 1u64)].clone()
+            }
+            cur_mac = ""
+            cur_up = trimmed.contains("<UP") || trimmed.contains("UP,") || trimmed.contains(",UP")
+            cur_loop = trimmed.contains("LOOPBACK") || cur_name.clone() == "lo"
+            continue
+        }
+        let toks = pn_split_ws(trimmed.clone())
+        if toks.is_empty() {
+            continue
+        }
+        if toks[0].clone() == "link/ether" && toks.len() >= 2u64 {
+            cur_mac = toks[1].clone()
+        } else if toks[0].clone() == "inet" && toks.len() >= 2u64 {
+            let addr = toks[1].clone()
+            match pn_find(addr.clone(), "/") {
+                .Some(p) => cur_v4.push(addr[0u64..p].clone()),
+                .None => cur_v4.push(addr.clone()),
+            }
+        } else if toks[0].clone() == "inet6" && toks.len() >= 2u64 {
+            let addr = toks[1].clone()
+            let bare = match pn_find(addr.clone(), "/") {
+                .Some(p) => addr[0u64..p].clone(),
+                .None => addr.clone(),
+            }
+            cur_v6.push(net_strip_scope(bare.clone()))
+        }
+    }
+    if started || !cur_name.is_empty() {
+        out.push(net_iface_record(cur_name.clone(), cur_mac.clone(), cur_up, cur_loop, cur_v4.clone(), cur_v6.clone()))
+    }
+    out
+}
+
+/// Parses macOS `ifconfig` output into interface records.
+pub fn parse_ifconfig_output(text: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let cur_name = ""
+    let cur_mac = ""
+    let cur_up = false
+    let cur_loop = false
+    let cur_v4: Vec<str> = []
+    let cur_v6: Vec<str> = []
+    let started = false
+    for raw_ln in text.lines() {
+        let ln = raw_ln.clone()
+        let trimmed = pn_trim(ln.clone())
+        if trimmed.is_empty() {
+            continue
+        }
+        let is_header = !ln.starts_with(" ") && !ln.starts_with("\t") && trimmed.contains(":")
+        if is_header {
+            if started {
+                out.push(net_iface_record(cur_name.clone(), cur_mac.clone(), cur_up, cur_loop, cur_v4.clone(), cur_v6.clone()))
+                cur_v4 = []
+                cur_v6 = []
+            }
+            started = true
+            match pn_find(trimmed.clone(), ":") {
+                .Some(p) => cur_name = trimmed[0u64..p].clone(),
+                .None => cur_name = trimmed.clone(),
+            }
+            cur_mac = ""
+            cur_up = trimmed.contains("<UP") || trimmed.contains(",UP,") || trimmed.contains(",UP>")
+            cur_loop = trimmed.contains("LOOPBACK") || cur_name.clone() == "lo0"
+            continue
+        }
+        if !started {
+            continue
+        }
+        let toks = pn_split_ws(trimmed.clone())
+        if toks.is_empty() {
+            continue
+        }
+        if toks[0].clone() == "ether" && toks.len() >= 2u64 {
+            cur_mac = toks[1].clone()
+        } else if toks[0].clone() == "inet" && toks.len() >= 2u64 {
+            cur_v4.push(toks[1].clone())
+        } else if toks[0].clone() == "inet6" && toks.len() >= 2u64 {
+            cur_v6.push(net_strip_scope(toks[1].clone()))
+        }
+    }
+    if started {
+        out.push(net_iface_record(cur_name.clone(), cur_mac.clone(), cur_up, cur_loop, cur_v4.clone(), cur_v6.clone()))
+    }
+    out
+}
+
+priv fn net_ipconfig_field(line: str) -> (str, str) {
+    let trimmed = pn_trim(line.clone())
+    match pn_last_find(trimmed.clone(), ": ") {
+        .Some(p) => {
+            let label = trimmed[0u64..p].clone()
+            while label.ends_with(".") || label.ends_with(" ") {
+                label = label[0u64..(label.len() - 1u64)].clone()
+            }
+            (label, pn_trim(trimmed[(p + 2u64)..trimmed.len()].clone()))
+        },
+        .None => ("".clone(), "".clone()),
+    }
+}
+
+/// Parses Windows `ipconfig /all` output into interface records.
+pub fn parse_ipconfig_output(text: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let cur_name = ""
+    let cur_mac = ""
+    let cur_up = true
+    let cur_loop = false
+    let cur_v4: Vec<str> = []
+    let cur_v6: Vec<str> = []
+    let started = false
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.is_empty() {
+            continue
+        }
+        if ln.ends_with(":") && ln.contains("adapter") {
+            if started {
+                out.push(net_iface_record(cur_name.clone(), cur_mac.clone(), cur_up, cur_loop, cur_v4.clone(), cur_v6.clone()))
+                cur_v4 = []
+                cur_v6 = []
+            }
+            started = true
+            let nm = ln.clone()
+            match pn_find(nm.clone(), "adapter ") {
+                .Some(p) => nm = nm[(p + 8u64)..nm.len()].clone(),
+                .None => (),
+            }
+            if nm.ends_with(":") {
+                nm = nm[0u64..(nm.len() - 1u64)].clone()
+            }
+            cur_name = nm.clone()
+            cur_mac = ""
+            cur_up = true
+            cur_loop = pn_lower(nm.clone()).contains("loopback")
+            continue
+        }
+        if !started {
+            continue
+        }
+        let fld = net_ipconfig_field(ln.clone())
+        let label = fld.0.clone()
+        let value = fld.1.clone()
+        if value.is_empty() {
+            continue
+        }
+        if label.contains("Media State") && pn_lower(value.clone()).contains("disconnected") {
+            cur_up = false
+        } else if label.contains("Physical Address") {
+            cur_mac = value.replace("-", ":")
+        } else if label.contains("IPv4 Address") {
+            cur_v4.push(pn_split_ws(value.clone())[0u64].clone())
+        } else if label.contains("IPv6 Address") {
+            cur_v6.push(net_strip_scope(pn_split_ws(value.clone())[0u64].clone()))
+        }
+    }
+    if started {
+        out.push(net_iface_record(cur_name.clone(), cur_mac.clone(), cur_up, cur_loop, cur_v4.clone(), cur_v6.clone()))
+    }
+    out
+}
+
+priv fn net_nl_dedup(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items.clone() {
+        if !it.is_empty() && !out.contains(it.clone()) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+priv fn net_list_from_sys() -> Option<Vec<Value>> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list("/sys/class/net")?) } catch { _ => Option.None }
+    let list = match entries {
+        .Some(es) => es,
+        .None => return .None,
+    }
+    let out: Vec<Value> = []
+    for e in list.clone() {
+        let nm = e.name.clone()
+        if nm.is_empty() || nm == "." || nm == ".." {
+            continue
+        }
+        let mac = pn_trim(pn_read_text_opt("/sys/class/net/${nm}/address") ?? "")
+        let oper = pn_trim(pn_read_text_opt("/sys/class/net/${nm}/operstate") ?? "")
+        let up = oper == "up" || oper == "unknown"
+        out.push(net_iface_record(nm.clone(), mac.clone(), up, nm == "lo", [], []))
+    }
+    .Some(out)
+}
+
+priv fn net_list_interfaces(env_map: Map<str, str>, timeout_ms: i64, allow_sub: bool) -> Option<Vec<Value>> needs { std.sys.Fs, std.sys.Process } {
+    let os_name = os_host_name()
+    if os_name == "linux" {
+        if allow_sub {
+            let got = pn_run_capture(["ip".clone(), "-j".clone(), "addr".clone(), "show".clone()], env_map.clone(), "".clone(), timeout_ms)
+            match got {
+                .Some(pair) => {
+                    let recs = parse_ip_addr_json(pair.1.clone())
+                    if !recs.is_empty() {
+                        return .Some(recs)
+                    }
+                },
+                .None => (),
+            }
+            let got2 = pn_run_capture(["ip".clone(), "addr".clone(), "show".clone()], env_map.clone(), "".clone(), timeout_ms)
+            match got2 {
+                .Some(pair2) => {
+                    let recs2 = parse_ip_addr_text(pair2.1.clone())
+                    if !recs2.is_empty() {
+                        return .Some(recs2)
+                    }
+                },
+                .None => (),
+            }
+        }
+        return net_list_from_sys()
+    }
+    if !allow_sub {
+        return .None
+    }
+    if os_name == "macos" {
+        let got = pn_run_capture(["ifconfig".clone()], env_map.clone(), "".clone(), timeout_ms)
+        return match got {
+            .Some(pair) => .Some(parse_ifconfig_output(pair.1.clone())),
+            .None => .None,
+        }
+    }
+    if os_name == "windows" {
+        let got = pn_run_capture(["ipconfig".clone(), "/all".clone()], env_map.clone(), "".clone(), timeout_ms)
+        return match got {
+            .Some(pair) => .Some(parse_ipconfig_output(pair.1.clone())),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+/// Returns the argv used to list network interfaces on `os_name`.
+pub fn net_interfaces_argv(os_name: str) -> Vec<str> {
+    if os_name == "windows" {
+        return ["ipconfig".clone(), "/all".clone()]
+    }
+    if os_name == "macos" {
+        return ["ifconfig".clone()]
+    }
+    ["ip".clone(), "-j".clone(), "addr".clone(), "show".clone()]
+}
+
+// --- std/net: DNS ------------------------------------------------------------
+
+/// Reports whether `ip` looks like an IPv4/IPv6 literal (digits, hex
+/// letters, `.`, `:`, `%` scope) with no whitespace/NUL/leading `-`.
+pub fn net_ip_valid(ip: str) -> bool {
+    if ip.is_empty() || ip.starts_with("-") {
+        return false
+    }
+    let has_dot = false
+    let has_colon = false
+    for i in 0..ip.len() {
+        let b = ip.byte(i)
+        if b == 46u8 {
+            has_dot = true
+        } else if b == 58u8 {
+            has_colon = true
+        } else if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) || b == 37u8 {
+            ()
+        } else {
+            return false
+        }
+    }
+    has_dot || has_colon
+}
+
+/// Normalizes a DNS record type to uppercase (`""` becomes `"A"`).
+pub fn net_normalize_dns_type(raw: str) -> str {
+    let up = pn_upper(pn_trim(raw.clone()))
+    if up.is_empty() { "A".clone() } else { up }
+}
+
+/// Reports whether `rtype` (already normalized) is a supported DNS type.
+pub fn net_dns_type_valid(rtype: str) -> bool {
+    rtype == "A" || rtype == "AAAA" || rtype == "MX" || rtype == "TXT" || rtype == "CNAME" || rtype == "NS" || rtype == "PTR" || rtype == "ANY"
+}
+
+/// Builds the argv for a DNS lookup of `host`/`rtype` on `os_name`:
+/// `dig +short <host> <type>` on Linux/macOS, `nslookup -type=<t> <host>`
+/// on Windows.
+pub fn net_dns_argv(os_name: str, host: str, rtype: str) -> Vec<str> {
+    let t = net_normalize_dns_type(rtype.clone())
+    let t = if t == "ANY" { "A".clone() } else { t }
+    if os_name == "windows" {
+        return ["nslookup".clone(), "-type=${pn_lower(t.clone())}".clone(), host.clone()]
+    }
+    ["dig".clone(), "+short".clone(), host.clone(), t.clone()]
+}
+
+/// Builds the argv for a reverse DNS lookup of `ip` on `os_name`.
+pub fn net_dns_reverse_argv(os_name: str, ip: str) -> Vec<str> {
+    if os_name == "windows" {
+        return ["nslookup".clone(), ip.clone()]
+    }
+    ["dig".clone(), "+short".clone(), "-x".clone(), ip.clone()]
+}
+
+/// Parses `dig +short` output (one record per line; surrounding quotes
+/// stripped, duplicates dropped).
+pub fn parse_dig_short_output(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.len() >= 2u64 && ln.starts_with("\"") && ln.ends_with("\"") {
+            ln = ln[1u64..(ln.len() - 1u64)].clone()
+        }
+        if !ln.is_empty() && !out.contains(ln.clone()) {
+            out.push(ln.clone())
+        }
+    }
+    out
+}
+
+/// Parses `getent ahosts <host>` output into a deduplicated address list.
+pub fn parse_getent_ahosts_output(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_ln in text.lines() {
+        let toks = pn_split_ws(raw_ln.clone())
+        if toks.is_empty() {
+            continue
+        }
+        let first = toks[0].clone()
+        if (first.contains(".") || first.contains(":")) && !out.contains(first.clone()) {
+            out.push(first.clone())
+        }
+    }
+    out
+}
+
+/// Parses `getent hosts <ip>` output into hostnames (fields after the IP).
+pub fn parse_getent_hosts_output(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_ln in text.lines() {
+        let toks = pn_split_ws(raw_ln.clone())
+        let i = 1u64
+        while i < toks.len() {
+            let h = toks[i].clone()
+            if !h.is_empty() && !out.contains(h.clone()) {
+                out.push(h.clone())
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Parses `nslookup <ip>` reverse output (`Name:` lines) into hostnames.
+pub fn parse_nslookup_reverse_output(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.starts_with("Name:") {
+            let h = pn_trim(ln[5u64..ln.len()].clone())
+            if !h.is_empty() && !out.contains(h.clone()) {
+                out.push(h.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Parses `nslookup -type=<t> <host>` output into record strings for the
+/// given (normalized) type.
+pub fn parse_nslookup_type_output(text: str, rtype: str) -> Vec<str> {
+    let t = net_normalize_dns_type(rtype.clone())
+    let out: Vec<str> = []
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.is_empty() {
+            continue
+        }
+        if t == "A" || t == "AAAA" || t == "ANY" {
+            if ln.starts_with("Address:") {
+                let v = pn_trim(ln[8u64..ln.len()].clone())
+                if !v.is_empty() && !out.contains(v.clone()) {
+                    out.push(v.clone())
+                }
+            }
+        } else if t == "MX" {
+            match pn_find(ln.clone(), "mail exchanger =") {
+                .Some(p) => {
+                    let v = pn_trim(ln[(p + 16u64)..ln.len()].clone())
+                    if !v.is_empty() && !out.contains(v.clone()) {
+                        out.push(v.clone())
+                    }
+                },
+                .None => (),
+            }
+        } else if t == "CNAME" {
+            match pn_find(ln.clone(), "canonical name =") {
+                .Some(p) => {
+                    let v = pn_trim(ln[(p + 16u64)..ln.len()].clone())
+                    if !v.is_empty() && !out.contains(v.clone()) {
+                        out.push(v.clone())
+                    }
+                },
+                .None => (),
+            }
+        } else if t == "NS" {
+            match pn_find(ln.clone(), "nameserver =") {
+                .Some(p) => {
+                    let v = pn_trim(ln[(p + 12u64)..ln.len()].clone())
+                    if !v.is_empty() && !out.contains(v.clone()) {
+                        out.push(v.clone())
+                    }
+                },
+                .None => (),
+            }
+        } else if t == "TXT" {
+            match pn_find(ln.clone(), "text =") {
+                .Some(p) => {
+                    let v = pn_trim(ln[(p + 6u64)..ln.len()].clone())
+                    if v.len() >= 2u64 && v.starts_with("\"") && v.ends_with("\"") {
+                        v = v[1u64..(v.len() - 1u64)].clone()
+                    }
+                    if !v.is_empty() && !out.contains(v.clone()) {
+                        out.push(v.clone())
+                    }
+                },
+                .None => (),
+            }
+        } else if t == "PTR" {
+            if ln.starts_with("Name:") {
+                let v = pn_trim(ln[5u64..ln.len()].clone())
+                if !v.is_empty() && !out.contains(v.clone()) {
+                    out.push(v.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn net_native_resolve(host: str) -> Vec<str> needs { std.sys.Dns } {
+    let got: Option<Vec<str>> = try { Option.Some(std.sys.Dns.resolve(host.clone())?) } catch { _ => Option.None }
+    match got {
+        .Some(xs) => xs,
+        .None => [],
+    }
+}
+
+priv fn net_filter_addr_family(addrs: Vec<str>, rtype: str) -> Vec<str> {
+    if rtype == "A" {
+        let out: Vec<str> = []
+        for a in addrs.clone() {
+            if a.contains(".") && !a.contains(":") {
+                out.push(a.clone())
+            }
+        }
+        return out
+    }
+    if rtype == "AAAA" {
+        let out: Vec<str> = []
+        for a in addrs.clone() {
+            if a.contains(":") {
+                out.push(a.clone())
+            }
+        }
+        return out
+    }
+    addrs.clone()
+}
+
+// --- std/net: native TCP connect --------------------------------------------
+
+priv fn net_ipv4_of(host: str) -> Option<std.sys.Ipv4Addr> {
+    let got: Option<std.sys.Ipv4Addr> = try { Option.Some(std.sys.Ipv4Addr.parse(host.clone())?) } catch { _ => Option.None }
+    got
+}
+
+priv fn net_tcp_connect(host: str, port_i: i64, timeout_ms: i64) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let ip4: Option<std.sys.Ipv4Addr> = match net_ipv4_of(host.clone()) {
+        .Some(ip) => .Some(ip),
+        .None => {
+            let addrs = net_native_resolve(host.clone())
+            let found: Option<std.sys.Ipv4Addr> = .None
+            for a in addrs.clone() {
+                match net_ipv4_of(a.clone()) {
+                    .Some(ip) => {
+                        found = .Some(ip)
+                        break
+                    },
+                    .None => (),
+                }
+            }
+            found
+        },
+    }
+    let ip = match ip4 {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let port_u16 = port_i.to_u64().to_u16()
+    let sec = timeout_ms / 1000i64
+    let nsec = (timeout_ms % 1000i64) * 1000000i64
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: port_u16 }
+    let ts = std.os.Timespec { sec: sec, nsec: nsec }
+    let got: Option<std.os.Fd> = try { Option.Some(std.sys.Net.connect(addr, .Some(ts))?) } catch { _ => Option.None }
+    match got {
+        .Some(fd) => {
+            let _closed: bool = try { std.sys.Net.close(fd)?; true } catch { _ => false }
+            true
+        },
+        .None => false,
+    }
+}
+
 /// Evaluates `std/net`'s `ping` in call or command/pipeline form,
 /// honoring `--no-exec` and `--dry-run`.
-pub fn Evaluator.eval_net_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_net_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    if name == "net-interfaces" {
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] net-interfaces\n")
+        }
+        let allow_sub = !ev.no_exec && !ev.dry_run
+        let listed = net_list_interfaces(ev.env_vars.clone(), ev.timeout_ms, allow_sub)
+        return match listed {
+            .Some(recs) => Value.List(recs.clone()),
+            .None => {
+                if ev.no_exec && os_host_name() != "linux" {
+                    fail pn_fail_no_exec(name.clone())
+                }
+                Value.List([])
+            },
+        }
+    }
+    if name == "net-dns-lookup" {
+        let host0 = if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv.clone())
+        } else {
+            ""
+        }
+        if !ping_host_valid(host0.clone()) {
+            fail pn_fail("std/net-dns-lookup", "invalid host (must be non-empty, contain no whitespace or NUL, and not start with '-')")
+        }
+        let raw_type = match pn_opt_value(opts.clone(), "type") {
+            .Some(v) => Value.to_text(v.clone()),
+            .None => match pn_opt_value(opts.clone(), "t") {
+                .Some(v2) => Value.to_text(v2.clone()),
+                .None => "A".clone(),
+            },
+        }
+        let rtype = net_normalize_dns_type(raw_type.clone())
+        if !net_dns_type_valid(rtype.clone()) {
+            fail pn_fail("std/net-dns-lookup", "invalid DNS record type '${rtype}' (expected A, AAAA, MX, TXT, CNAME, NS, PTR, or ANY)")
+        }
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] net-dns-lookup ${host0} ${rtype}\n")
+            let dm: Map<str, Value> = Map.new()
+            dm.insert("host", Value.Str(host0.clone()))
+            dm.insert("type", Value.Str(rtype.clone()))
+            dm.insert("records", Value.List([]))
+            dm.insert("ok", Value.Bool(true))
+            return Value.Record(dm)
+        }
+        if ev.no_exec {
+            fail pn_fail_no_exec(name.clone())
+        }
+        let records: Vec<str> = []
+        if rtype == "A" || rtype == "AAAA" || rtype == "ANY" {
+            records = net_filter_addr_family(net_native_resolve(host0.clone()), rtype.clone())
+        }
+        if records.is_empty() {
+            let os_name = os_host_name()
+            let argv = net_dns_argv(os_name.clone(), host0.clone(), rtype.clone())
+            let got = pn_run_capture(argv.clone(), ev.env_vars.clone(), "".clone(), ev.timeout_ms)
+            match got {
+                .Some(pair) => {
+                    records = if os_name == "windows" {
+                        parse_nslookup_type_output(pair.1.clone(), rtype.clone())
+                    } else {
+                        parse_dig_short_output(pair.1.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+        if records.is_empty() && (rtype == "A" || rtype == "AAAA" || rtype == "ANY") && os_host_name() == "linux" {
+            let got2 = pn_run_capture(["getent".clone(), "ahosts".clone(), host0.clone()], ev.env_vars.clone(), "".clone(), ev.timeout_ms)
+            match got2 {
+                .Some(pair2) => {
+                    records = net_filter_addr_family(parse_getent_ahosts_output(pair2.1.clone()), rtype.clone())
+                },
+                .None => (),
+            }
+        }
+        let rec_vals: Vec<Value> = []
+        for r in records.clone() { rec_vals.push(Value.Str(r.clone())) }
+        let dm: Map<str, Value> = Map.new()
+        dm.insert("host", Value.Str(host0.clone()))
+        dm.insert("type", Value.Str(rtype.clone()))
+        dm.insert("records", Value.List(rec_vals.clone()))
+        dm.insert("ok", Value.Bool(!records.is_empty()))
+        return Value.Record(dm)
+    }
+    if name == "net-dns-reverse" {
+        let ip0 = if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv.clone())
+        } else {
+            ""
+        }
+        if !net_ip_valid(ip0.clone()) {
+            fail pn_fail("std/net-dns-reverse", "invalid IP address (must be an IPv4 or IPv6 literal)")
+        }
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] net-dns-reverse ${ip0}\n")
+            let dm: Map<str, Value> = Map.new()
+            dm.insert("ip", Value.Str(ip0.clone()))
+            dm.insert("hostnames", Value.List([]))
+            dm.insert("ok", Value.Bool(true))
+            return Value.Record(dm)
+        }
+        if ev.no_exec {
+            fail pn_fail_no_exec(name.clone())
+        }
+        let hostnames: Vec<str> = []
+        let os_name = os_host_name()
+        let argv = net_dns_reverse_argv(os_name.clone(), ip0.clone())
+        let got = pn_run_capture(argv.clone(), ev.env_vars.clone(), "".clone(), ev.timeout_ms)
+        match got {
+            .Some(pair) => {
+                hostnames = if os_name == "windows" {
+                    parse_nslookup_reverse_output(pair.1.clone())
+                } else {
+                    parse_dig_short_output(pair.1.clone())
+                }
+            },
+            .None => (),
+        }
+        if hostnames.is_empty() && os_name == "linux" {
+            let got2 = pn_run_capture(["getent".clone(), "hosts".clone(), ip0.clone()], ev.env_vars.clone(), "".clone(), ev.timeout_ms)
+            match got2 {
+                .Some(pair2) => {
+                    hostnames = parse_getent_hosts_output(pair2.1.clone())
+                },
+                .None => (),
+            }
+        }
+        let hn_vals: Vec<Value> = []
+        for h in hostnames.clone() { hn_vals.push(Value.Str(h.clone())) }
+        let dm: Map<str, Value> = Map.new()
+        dm.insert("ip", Value.Str(ip0.clone()))
+        dm.insert("hostnames", Value.List(hn_vals.clone()))
+        dm.insert("ok", Value.Bool(!hostnames.is_empty()))
+        return Value.Record(dm)
+    }
+    if name == "net-port-open" {
+        let host1 = if vals.len() >= 2u64 {
+            Value.to_text(vals[0u64].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv.clone())
+        } else if !vals.is_empty() {
+            Value.to_text(vals[0u64].clone())
+        } else {
+            ""
+        }
+        let port_val: Option<Value> = if vals.len() >= 2u64 {
+            .Some(vals[1u64].clone())
+        } else if !vals.is_empty() && piped_in.is_some() {
+            .Some(vals[0u64].clone())
+        } else {
+            .None
+        }
+        if !ping_host_valid(host1.clone()) {
+            fail pn_fail("std/net-port-open", "invalid host (must be non-empty, contain no whitespace or NUL, and not start with '-')")
+        }
+        let port_i = match port_val.clone() {
+            .Some(v) => pn_value_to_i64(v),
+            .None => 0i64,
+        }
+        if port_i < 1i64 || port_i > 65535i64 {
+            fail pn_fail("std/net-port-open", "invalid port ${port_i} (expected 1-65535)")
+        }
+        let timeout_ms2 = match pn_opt_value(opts.clone(), "timeout") {
+            .Some(.Duration(n)) => n,
+            .Some(.Long(n)) => n,
+            .Some(v) => parse_duration_ms_str(Value.to_text(v.clone())),
+            .None => 2000i64,
+        }
+        let timeout_ms2 = if timeout_ms2 < 1i64 { 2000i64 } else { timeout_ms2 }
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] net-port-open ${host1}:${port_i}\n")
+            return Value.Bool(true)
+        }
+        if ev.no_exec {
+            fail pn_fail_no_exec(name.clone())
+        }
+        return Value.Bool(net_tcp_connect(host1.clone(), port_i, timeout_ms2))
+    }
     let host = if !vals.is_empty() {
         Value.to_text(vals[0u64].clone())
     } else if piped_in is .Some(pv) {
@@ -1445,7 +2261,7 @@ pub fn Evaluator.eval_net_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
     }
     let timeout_ms = if timeout_ms < 1i64 { 2000i64 } else { timeout_ms }
     if ev.dry_run {
-        ev.stderr_buf.push_str("[dry-run] ping ${host} (count=${count})\n")
+        ev.stderr_buf.push_str("[dry-run] ${name} ${host} (count=${count})\n")
         let rec: Map<str, Value> = Map.new()
         rec.insert("host", Value.Str(host.clone()))
         rec.insert("transmitted", Value.Long(0i64))
@@ -1566,7 +2382,7 @@ pub fn resolve_start_command(os_name: str, target: str, args: Vec<str>, edit: bo
 /// command/pipeline form, honoring `--no-exec` and `--dry-run`. Editing
 /// waits for the editor to exit; URL/file launches and executable spawns
 /// are detached unless `--wait` is given.
-pub fn Evaluator.eval_start_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_start_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let target = if !vals.is_empty() {
         Value.to_text(vals[0u64].clone())
     } else if piped_in is .Some(pv) {

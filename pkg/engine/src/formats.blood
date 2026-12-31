@@ -521,6 +521,129 @@ pub fn stringify_ini_value(v: Value) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
+// --- dotenv conversion ---
+
+/// Parses dotenv (`.env`) text into a flat record of strings: blank lines
+/// and `#` comments are skipped, an optional `export ` prefix is stripped,
+/// and surrounding single/double quotes are removed (double-quoted values
+/// also unescape `\n`, `\r`, and `\\`).
+pub fn parse_dotenv_value(text: str) -> Value {
+    let root: Map<str, Value> = Map.new()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("export ") {
+            line = line[7u64..line.len()].clone().trim()
+        }
+        let eq_opt: Option<u64> = try { Option.Some(line.find("=")?) } catch { NotFound { .. } => Option.None }
+        if eq_opt is .Some(eq_pos) {
+            let k = line[0u64..eq_pos].clone().trim()
+            if k.is_empty() {
+                continue
+            }
+            let v_raw = line[(eq_pos + 1u64)..line.len()].clone().trim()
+            let v_str = if v_raw.len() >= 2u64 && v_raw.starts_with("\"") && v_raw.ends_with("\"") {
+                let inner = v_raw[1u64..(v_raw.len() - 1u64)].clone()
+                let out = std.bytes.Bytes.new()
+                let i = 0u64
+                while i < inner.len() {
+                    let b = inner.byte(i)
+                    if b == 92u8 && i + 1u64 < inner.len() {
+                        let nb = inner.byte(i + 1u64)
+                        if nb == 110u8 {
+                            out.push_byte(10u8)
+                            i += 2u64
+                        } else if nb == 114u8 {
+                            out.push_byte(13u8)
+                            i += 2u64
+                        } else if nb == 92u8 {
+                            out.push_byte(92u8)
+                            i += 2u64
+                        } else if nb == 34u8 {
+                            out.push_byte(34u8)
+                            i += 2u64
+                        } else {
+                            out.push_byte(b)
+                            i += 1u64
+                        }
+                    } else {
+                        out.push_byte(b)
+                        i += 1u64
+                    }
+                }
+                out.to_str() catch { std.Malformed { .. } => inner.clone() }
+            } else if v_raw.len() >= 2u64 && v_raw.starts_with("'") && v_raw.ends_with("'") {
+                v_raw[1u64..(v_raw.len() - 1u64)].clone()
+            } else {
+                // Strip a trailing inline comment from unquoted values.
+                let cut = v_raw.find(" #") catch { NotFound { .. } => v_raw.len() }
+                v_raw[0u64..cut].clone().trim()
+            }
+            root.insert(k, Value.Str(v_str))
+        }
+    }
+    Value.Record(root)
+}
+
+priv fn dotenv_needs_quote(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 35u8 || b == 61u8 || b == 34u8 || b == 39u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Serializes a record as dotenv (`KEY=value`) lines, quoting values that
+/// contain whitespace, `#`, `=`, quotes, or newlines.
+pub fn stringify_dotenv_value(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    match v {
+        .Record(m) => {
+            let keys = m.keys_view()
+            for k in keys {
+                let val = m.lookup(k) ?? Value.Null
+                let text = Value.to_text(val)
+                if dotenv_needs_quote(text.clone()) {
+                    let esc = std.bytes.Bytes.new()
+                    esc.push_byte(34u8)
+                    for i in 0..text.len() {
+                        let b = text.byte(i)
+                        if b == 92u8 {
+                            esc.push_byte(92u8)
+                            esc.push_byte(92u8)
+                        } else if b == 34u8 {
+                            esc.push_byte(92u8)
+                            esc.push_byte(34u8)
+                        } else if b == 10u8 {
+                            esc.push_byte(92u8)
+                            esc.push_byte(110u8)
+                        } else if b == 13u8 {
+                            esc.push_byte(92u8)
+                            esc.push_byte(114u8)
+                        } else {
+                            esc.push_byte(b)
+                        }
+                    }
+                    esc.push_byte(34u8)
+                    let quoted = esc.to_str() catch { std.Malformed { .. } => text.clone() }
+                    out.push_str("${k}=${quoted}\n")
+                } else {
+                    out.push_str("${k}=${text}\n")
+                }
+            }
+        },
+        _ => out.push_str(Value.to_text(v)),
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
 // --- File Encodings (utf-8, utf-8-bom, utf-16le, utf-16be, latin1, ascii, binary) ---
 
 pub fn decode_bytes_with_encoding(bytes: Vec<u8>, encoding: str) -> str fails { VshError } {

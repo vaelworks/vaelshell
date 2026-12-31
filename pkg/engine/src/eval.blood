@@ -20,6 +20,8 @@ pub struct RunOptions {
     pub no_exec: bool = false,
     pub dry_run: bool = false,
     pub timeout_ms: i64 = 0i64,
+    pub allowed_modules: Option<Vec<str>> = .None,
+    pub denied_modules: Vec<str> = [],
 }
 
 pub fn RunOptions.default() -> RunOptions {
@@ -43,6 +45,68 @@ pub fn RunOptions.default() -> RunOptions {
         no_exec: false,
         dry_run: false,
         timeout_ms: 0i64,
+        allowed_modules: .None,
+        denied_modules: [],
+    }
+}
+
+/// Returns `opts` restricted to importing only modules matching one of
+/// `list` (exact names like `"std/json"`/`"win/hyperv"` or globs like
+/// `"std/*"`/`"*"`) — see [`is_module_permitted`].
+pub fn RunOptions.allow_only_modules(move opts: RunOptions, list: Vec<str>) -> RunOptions {
+    opts.allowed_modules = .Some(list.clone())
+    opts
+}
+
+/// Returns `opts` with `list` added to the denied module patterns.
+/// Denied patterns always win over the allowlist (fail-closed).
+pub fn RunOptions.deny_modules(move opts: RunOptions, list: Vec<str>) -> RunOptions {
+    for p in list.clone() {
+        opts.denied_modules.push(p.clone())
+    }
+    opts
+}
+
+/// Reports whether importing `mod_name` is permitted under `opts`:
+/// the name must match no pattern in `denied_modules` (which always
+/// wins), and — when `allowed_modules` is `.Some(allow)` — must match
+/// at least one allow pattern. Patterns are exact names
+/// (`"std/json"`, `"win/hyperv"`, `"./local.vsh"`) or `*`/`?` globs
+/// (`"std/*"`, `"win/*"`, `"linux/*"`, `"darwin/*"`, `"*"`).
+priv fn module_pattern_matches(pattern: str, mod_name: str) -> bool {
+    if glob_match(pattern.clone(), mod_name.clone()) {
+        return true
+    }
+    // Local paths may be written with or without a leading `./`.
+    if mod_name.starts_with("./") {
+        let stripped = mod_name[2u64..mod_name.len()].clone()
+        if glob_match(pattern.clone(), stripped.clone()) {
+            return true
+        }
+    } else {
+        if glob_match(pattern.clone(), "./${mod_name}".clone()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_module_permitted(opts: RunOptions, mod_name: str) -> bool {
+    for pat in opts.denied_modules.clone() {
+        if module_pattern_matches(pat.clone(), mod_name.clone()) {
+            return false
+        }
+    }
+    match opts.allowed_modules.clone() {
+        .Some(allow) => {
+            for pat in allow.clone() {
+                if module_pattern_matches(pat.clone(), mod_name.clone()) {
+                    return true
+                }
+            }
+            false
+        },
+        .None => true,
     }
 }
 
@@ -148,6 +212,8 @@ pub struct Evaluator {
     pub no_exec: bool,
     priv dry_run: bool,
     pub timeout_ms: i64,
+    priv allowed_modules: Option<Vec<str>>,
+    priv denied_modules: Vec<str>,
     priv defer_frames: Vec<Vec<Value>>,
     priv on_exit_handlers: Vec<Value>,
     priv call_stack: Vec<str>,
@@ -156,7 +222,7 @@ pub struct Evaluator {
 }
 
 /// Parses, statically checks, and evaluates a VaelShell script.
-pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let stmts = parse_program(src)?
     check_program(stmts)?
     eval_stmts_root(stmts, opts)?
@@ -201,6 +267,7 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "archive"
         || mod_name == "process"
         || mod_name == "net"
+        || mod_name == "dotenv"
         || mod_name == "schedule"
         || mod_name == "desktop"
 }
@@ -326,6 +393,8 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         no_exec: opts.no_exec,
         dry_run: opts.dry_run,
         timeout_ms: opts.timeout_ms,
+        allowed_modules: opts.allowed_modules.clone(),
+        denied_modules: opts.denied_modules.clone(),
         defer_frames: [],
         on_exit_handlers: [],
         call_stack: [],
@@ -474,7 +543,7 @@ priv fn Evaluator.history_result_value(ev: Evaluator, only_cwd: bool, only_ok: b
 }
 
 /// Evaluates one chunk of source inside a persistent `Evaluator` session (preserving variables, functions, cwd, env, and history).
-pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     ev.stdout_buf.clear()
     ev.stderr_buf.clear()
     let stmts = parse_program(src)?
@@ -509,13 +578,13 @@ pub fn Evaluator.eval_chunk(mut ev: Evaluator, src: str) -> RunOutput needs { st
     }
 }
 
-pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn eval_stmts_root(stmts: Vec<Stmt>, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let ev = Evaluator.new(opts)
     ev.run_startup_files()
     eval_stmts_with_evaluator(stmts, mut ev)?
 }
 
-fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let final_val = Value.Void
     let exit_code = 0i32
     let exec_res: Option<VshError> = try {
@@ -871,7 +940,7 @@ priv fn Evaluator.clear_var_in_place(mut ev: Evaluator, name: str) -> Value fail
 
 /// Runs and clears the top defer frame (LIFO, best-effort: deferred errors are swallowed
 /// so cleanup on an error path never masks the original error).
-fn Evaluator.run_defer_frame_top(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } {
+fn Evaluator.run_defer_frame_top(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } {
     if ev.defer_frames.is_empty() {
         return
     }
@@ -891,7 +960,7 @@ fn Evaluator.run_defer_frame_top(mut ev: Evaluator) needs { std.sys.Fs, std.sys.
 }
 
 /// Runs all registered `on-exit` handlers (LIFO, best-effort) and clears them.
-fn Evaluator.run_on_exit_handlers(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } {
+fn Evaluator.run_on_exit_handlers(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } {
     let handlers = ev.on_exit_handlers.clone()
     ev.on_exit_handlers.clear()
     let idx = handlers.len()
@@ -908,7 +977,7 @@ fn Evaluator.run_on_exit_handlers(mut ev: Evaluator) needs { std.sys.Fs, std.sys
     }
 }
 
-fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn Evaluator.exec_block_stmts(mut ev: Evaluator, stmts: Vec<Stmt>, new_scope: bool) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if new_scope {
         ev.push_scope()
     }
@@ -982,7 +1051,7 @@ priv fn stmt_line(stmt: Stmt) -> u64 {
     }
 }
 
-priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     ev.current_line = stmt_line(stmt)
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
@@ -1404,6 +1473,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             .Normal(v)
         },
         .ImportStmt { path, version, names, line: imp_line, .. } => {
+            ev.check_module_permitted(path.clone())?
             if all_os_modules().contains(path.clone()) && path != "std/keychain" {
                 if !version.is_empty() && !semver_satisfies_range(engine_semver(), version)? {
                     fail .RuntimeError {
@@ -1598,7 +1668,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
     }
 }
 
-fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     match expr {
         .StrLit(s) => Value.Str(s.clone()),
         .InterpStr(raw) => Value.Str(ev.interpolate_str(raw)?),
@@ -1974,7 +2044,7 @@ priv fn cmp_str(op: str, a: str, b: str) -> bool {
     a >= b
 }
 
-priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let out = std.bytes.Bytes.new()
     let len = raw.len()
     let i = 0u64
@@ -2080,7 +2150,7 @@ priv fn Evaluator.interpolate_str(mut ev: Evaluator, raw: str) -> str needs { st
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let saved_out = std.mem.replace(mut ev.stdout_buf, std.bytes.Bytes.new())
     ev.capture_depth += 1u64
     let stmts = parse_program(inner)?
@@ -2111,7 +2181,7 @@ priv fn Evaluator.eval_subexpr_str(mut ev: Evaluator, inner: str) -> str needs {
     text[0u64..end].clone()
 }
 
-priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     // Parse NAME [op word] where op is one of :-, -, :=, =, :+, +, :?, ?
     let len = inner.len()
     let i = 0u64
@@ -2311,7 +2381,7 @@ priv fn Evaluator.resolve_interp_path(ev: Evaluator, path: str) -> Value {
 
 // --- Format & method builtins ---
 
-priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if args.is_empty() {
         fail .RuntimeError { code: 1i64, message: "${ns}.${method} expects 1 argument", trace: [] }
     }
@@ -2334,7 +2404,7 @@ priv fn Evaluator.eval_format_call(mut ev: Evaluator, ns: str, method: str, args
     fail .RuntimeError { code: 1i64, message: "unknown method '${ns}.${method}'", trace: [] }
 }
 
-priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.eval_method_call(mut ev: Evaluator, recv: Value, method: str, args: Vec<CallArg>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if method == "len" || method == "length" {
         return Value.Long(value_length(recv))
     }
@@ -2554,7 +2624,7 @@ priv fn protect_master_from_value(v: Value) -> Option<Vec<u8>> {
 /// and storing a fresh 32-byte key there on first use — otherwise the
 /// `<state_dir>/protect.key` fallback file (base64 text, chmod 0600
 /// best-effort on Unix, minted on first use).
-priv fn Evaluator.protect_master_key(ev: Evaluator) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.protect_master_key(ev: Evaluator) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     // Headless/container opt-out: `$VSH_PROTECT_KEYFILE_ONLY` skips the OS
     // keychain entirely and uses only the 0600 keyfile fallback below.
     let skip_keychain = match ev.env_vars.lookup("VSH_PROTECT_KEYFILE_ONLY") {
@@ -2628,7 +2698,7 @@ priv fn Evaluator.protect_master_key(ev: Evaluator) -> Vec<u8> needs { std.sys.F
 /// Decrypts a VSHP blob into a string (payload type 1) or binary
 /// (payload type 2) value, resolving key material from `--key` when
 /// given and from the automatic master key otherwise.
-priv fn Evaluator.protect_decrypt_to_value(ev: Evaluator, blob: Vec<u8>, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.protect_decrypt_to_value(ev: Evaluator, blob: Vec<u8>, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let material = match key_opt.clone() {
         .Some(kv) => protect_key_material(kv),
         .None => ev.protect_master_key()?,
@@ -2643,7 +2713,7 @@ priv fn Evaluator.protect_decrypt_to_value(ev: Evaluator, blob: Vec<u8>, key_opt
 
 /// Implements the `protect` builtin (see `docs/spec.md` for the VSHP
 /// envelope format and key-resolution rules).
-priv fn Evaluator.do_protect(ev: Evaluator, target: Value, key_opt: Option<Value>, iterations_opt: Option<i64>, chunk_opt: Option<i64>, kdf_opt: Option<str>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.do_protect(ev: Evaluator, target: Value, key_opt: Option<Value>, iterations_opt: Option<i64>, chunk_opt: Option<i64>, kdf_opt: Option<str>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let plaintext: Vec<u8> = []
     let payload_type = 1u8
     let as_binary = false
@@ -2699,7 +2769,7 @@ priv fn Evaluator.do_protect(ev: Evaluator, target: Value, key_opt: Option<Value
 /// string/binary (backwards compatible), VSHP envelopes (binary,
 /// `"vshp1:..."` strings, or raw base64 of a VSHP blob) decrypt and
 /// authenticate, and any other value passes through unchanged.
-priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     match target.clone() {
         .Secret { bytes, is_string } => {
             if is_string {
@@ -2735,7 +2805,7 @@ priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Val
     }
 }
 
-fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if name == "builtin" {
         fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
     }
@@ -2969,8 +3039,8 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         let rng_s = Value.to_text(pos_vals[1u64].clone())
         return Value.Bool(semver_satisfies_range(ver_s, rng_s)?)
     }
-    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
-        let fmt = name[6u64..name.len()].clone()
+    if is_format_parse_builtin(name.clone()) {
+        let fmt = format_parse_name_of(name.clone()) ?? ""
         ev.require_std_format(fmt, name)?
         let txt_opt: Option<str> = .None
         let csv_opts = CsvOptions { delimiter: if fmt == "tsv" { 9u8 } else { 44u8 }, has_headers: true, columns: [] }
@@ -2999,8 +3069,8 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return eval_parse_format(fmt, txt)?
     }
-    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "emit-csv" || name == "emit-tsv" {
-        let fmt = name[5u64..name.len()].clone()
+    if is_format_stringify_builtin(name.clone()) {
+        let fmt = format_stringify_name_of(name.clone()) ?? ""
         ev.require_std_format(fmt, name)?
         let indent = 0u64
         let csv_opts = CsvOptions { delimiter: if fmt == "tsv" { 9u8 } else { 44u8 }, has_headers: true, columns: [] }
@@ -3587,6 +3657,18 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             }
         }
         return ev.eval_svc_op(name.clone(), svc_vals, piped_in.clone(), svc_opts)?
+    }
+    if is_hyperv_builtin(name.clone()) {
+        ev.require_os_mod("win/hyperv", name.clone())?
+        let hv_vals: Vec<Value> = []
+        let hv_opts: Vec<(str, Value)> = []
+        for a in args {
+            match a {
+                .Positional(e) => hv_vals.push(ev.eval_expr(e, .None)?),
+                .Named { name: k, value: e } => hv_opts.push((k.clone(), ev.eval_expr(e, .None)?)),
+            }
+        }
+        return ev.eval_hyperv_op(name.clone(), hv_vals, piped_in.clone(), hv_opts)?
     }
     if is_os_module_command(name.clone()) {
         let mod_key = os_module_for_command(name.clone()) ?? ""
@@ -4216,7 +4298,7 @@ fn Evaluator.invoke_user_fn(
     named: Map<str, Value>,
     raw_args: Vec<Value>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let fname = fdef.name.clone()
     ev.push_call_frame(fname.clone())
     let result_val = Value.Void
@@ -4240,7 +4322,7 @@ priv fn Evaluator.invoke_user_fn_inner(
     named: Map<str, Value>,
     raw_args: Vec<Value>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     ev.push_scope()
     ev.define_slot("args", Slot { kind: .Let, type_hint: .None, value: Value.List(raw_args.clone()), assigned: true })
 
@@ -4413,7 +4495,7 @@ priv fn Evaluator.eval_command(
     redirects: Vec<Redirect>,
     piped_in: Option<Value>,
     builtin_only: bool,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     ev.set_last_code(0i64)
     ev.history_items.push(name.clone())
 
@@ -4599,6 +4681,8 @@ priv fn Evaluator.eval_command(
                             no_exec: ev.no_exec,
                             dry_run: ev.dry_run,
                             timeout_ms: ev.timeout_ms,
+                            allowed_modules: ev.allowed_modules.clone(),
+                            denied_modules: ev.denied_modules.clone(),
                         }
                         let child_ev = Evaluator.new(child_opts)
                         let ekeys = ev.env_vars.keys_view()
@@ -4840,7 +4924,7 @@ priv fn Evaluator.dispatch_cmd_to_user_fn(
     fdef: FnDef,
     args: Vec<CmdArg>,
     piped_in: Option<Value>,
-) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let positional: Vec<Value> = []
     let named: Map<str, Value> = Map.new()
     let raw_args: Vec<Value> = []
@@ -4931,7 +5015,7 @@ priv fn resolve_alias(params: Vec<FnParam>, short_flag: str) -> Option<str> {
     .None
 }
 
-priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirects: Vec<Redirect>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let wrote_file = false
     for r in redirects {
         if r.kind == .StdoutTrunc || r.kind == .BothTrunc {
@@ -4977,7 +5061,7 @@ priv fn Evaluator.apply_output_redirects(mut ev: Evaluator, val: Value, redirect
     val.clone()
 }
 
-priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if name == "true" {
         ev.set_last_code(0i64)
         return .Some(Value.Bool(true))
@@ -5085,7 +5169,7 @@ fn resolve_path(cwd: str, path: str) -> str {
     std.path.normalize(std.path.join(cwd, path))
 }
 
-priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let dest = if target.is_empty() {
         ev.env_vars.lookup("HOME") ?? "."
     } else if target == "-" {
@@ -5097,12 +5181,12 @@ priv fn Evaluator.do_cd(mut ev: Evaluator, target: str) -> Value needs { std.sys
     ev.change_dir_with_hooks(resolved, "cd", false)?
 }
 
-priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.do_pushd(mut ev: Evaluator, target: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let resolved = ev.resolve_user_path(target)
     ev.change_dir_with_hooks(resolved, "pushd", true)?
 }
 
-priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.do_popd(mut ev: Evaluator) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if ev.dir_stack.is_empty() {
         ev.last_code = 1i64
         fail .RuntimeError { code: 1i64, message: "popd: directory stack empty", trace: [] }
@@ -5137,7 +5221,7 @@ priv fn Evaluator.remove_cd_hook(mut ev: Evaluator, handle: i64) -> bool {
     removed
 }
 
-priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     match cb {
         .ClosureVal { params, body } => ev.invoke_closure(params, body, call_vals)?,
         .FnRef(fname) => {
@@ -5151,7 +5235,7 @@ priv fn Evaluator.invoke_callback(mut ev: Evaluator, cb: Value, call_vals: Vec<V
     }
 }
 
-priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, cmd_name: str, push_old: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let old = ev.cwd.clone()
     let target = initial_target.clone()
 
@@ -5326,7 +5410,7 @@ priv fn apply_sub_assign(move cur: Value, move rhs: Value) -> Value fails { VshE
 /// Invokes a closure/block value with a `"<closure>"` runtime call-stack
 /// frame pushed for the duration (popped on success and error alike; an
 /// escaping runtime error gets the live stack attached as its trace first).
-fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     ev.push_call_frame("<closure>")
     let result_val = Value.Void
     let call_err: Option<VshError> = try {
@@ -5342,7 +5426,7 @@ fn Evaluator.invoke_closure(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>
     result_val
 }
 
-priv fn Evaluator.invoke_closure_inner(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.invoke_closure_inner(mut ev: Evaluator, params: Vec<str>, body: Vec<Stmt>, call_vals: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     ev.push_scope()
     for i in 0..params.len() {
         let v = if i < call_vals.len() { call_vals[i].clone() } else { Value.Undefined }
@@ -5362,7 +5446,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
     name: str,
     args: Vec<CmdArg>,
     piped_in: Option<Value>,
-) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let is_pipe_builtin = name == "length"
         || name == "first"
         || name == "contains"
@@ -5379,6 +5463,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || is_schedule_builtin(name)
         || is_desktop_builtin(name)
         || is_start_builtin(name)
+        || is_format_parse_builtin(name)
+        || is_format_stringify_builtin(name)
+        || is_hyperv_builtin(name)
         || name == "on-exit"
         || name == "index-of"
         || name == "split"
@@ -5601,6 +5688,42 @@ priv fn Evaluator.try_value_pipeline_builtin(
             svc_ai += 1u64
         }
         return .Some(ev.eval_svc_op(name.clone(), svc_vals, piped_in.clone(), svc_opts)?)
+    }
+
+    if is_hyperv_builtin(name.clone()) {
+        ev.require_os_mod("win/hyperv", name.clone())?
+        let hv_vals: Vec<Value> = []
+        let hv_opts: Vec<(str, Value)> = []
+        let hv_ai = 0u64
+        while hv_ai < args.len() {
+            match args[hv_ai].clone() {
+                .Positional(e) => hv_vals.push(ev.eval_expr(e, .None)?),
+                .LongOpt { name: oname, value } => {
+                    let ov = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if hv_ai + 1u64 < args.len() {
+                        if args[hv_ai + 1u64].clone() is .Positional(ne) {
+                            hv_ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Bool(true) }
+                    } else { Value.Bool(true) }
+                    hv_opts.push((oname.clone(), ov))
+                },
+                .ShortFlag { flag, value } => {
+                    let ov = if value is .Some(ve) {
+                        ev.eval_expr(ve, .None)?
+                    } else if hv_ai + 1u64 < args.len() {
+                        if args[hv_ai + 1u64].clone() is .Positional(ne) {
+                            hv_ai += 1u64
+                            ev.eval_expr(ne, .None)?
+                        } else { Value.Bool(true) }
+                    } else { Value.Bool(true) }
+                    hv_opts.push((flag.clone(), ov))
+                },
+            }
+            hv_ai += 1u64
+        }
+        return .Some(ev.eval_hyperv_op(name.clone(), hv_vals, piped_in.clone(), hv_opts)?)
     }
 
     if is_os_module_command(name.clone()) {
@@ -6394,8 +6517,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(eval_parse_format(fmt, txt)?)
     }
 
-    if name == "parse-json" || name == "parse-yaml" || name == "parse-toml" || name == "parse-ini" || name == "parse-csv" || name == "parse-tsv" {
-        let fmt = name[6u64..name.len()].clone()
+    if is_format_parse_builtin(name.clone()) {
+        let fmt = format_parse_name_of(name.clone()) ?? ""
         ev.require_std_format(fmt, name)?
         let txt = if !vals.is_empty() {
             Value.to_text(vals[0].clone())
@@ -6429,8 +6552,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(Value.Str(eval_emit_format(fmt, val, indent_opt)?))
     }
 
-    if name == "emit-json" || name == "emit-yaml" || name == "emit-toml" || name == "emit-ini" || name == "emit-csv" || name == "emit-tsv" {
-        let fmt = name[5u64..name.len()].clone()
+    if is_format_stringify_builtin(name.clone()) {
+        let fmt = format_stringify_name_of(name.clone()) ?? ""
         ev.require_std_format(fmt, name)?
         let val = if !vals.is_empty() {
             vals[0].clone()
@@ -7193,13 +7316,76 @@ fn Evaluator.materialize_slice(ev: Evaluator, source_var: str, offset: u64, len:
     out
 }
 
+/// Returns `true` for a format name handled by the `parse-*`/`*-parse`
+/// and `emit-*`/`to-*`/`*-stringify` builtins.
+pub fn is_known_format_name(fmt: str) -> bool {
+    fmt == "json" || fmt == "yaml" || fmt == "toml" || fmt == "ini" || fmt == "csv" || fmt == "tsv" || fmt == "dotenv"
+}
+
+/// Returns the format named by a parse builtin (`parse-json` and the
+/// canonical `json-parse` both yield `"json"`), or `.None`.
+pub fn format_parse_name_of(name: str) -> Option<str> {
+    if name.starts_with("parse-") {
+        let fmt = name[6u64..name.len()].clone()
+        if is_known_format_name(fmt.clone()) {
+            return .Some(fmt)
+        }
+        return .None
+    }
+    if name.ends_with("-parse") && name.len() > 6u64 {
+        let fmt = name[0u64..(name.len() - 6u64)].clone()
+        if is_known_format_name(fmt.clone()) {
+            return .Some(fmt)
+        }
+    }
+    .None
+}
+
+/// Returns the format named by a stringify builtin (`emit-json`,
+/// `to-json`, and the canonical `json-stringify` all yield `"json"`),
+/// or `.None`.
+pub fn format_stringify_name_of(name: str) -> Option<str> {
+    if name.starts_with("emit-") {
+        let fmt = name[5u64..name.len()].clone()
+        if is_known_format_name(fmt.clone()) {
+            return .Some(fmt)
+        }
+        return .None
+    }
+    if name.starts_with("to-") {
+        let fmt = name[3u64..name.len()].clone()
+        if is_known_format_name(fmt.clone()) {
+            return .Some(fmt)
+        }
+        return .None
+    }
+    if name.ends_with("-stringify") && name.len() > 10u64 {
+        let fmt = name[0u64..(name.len() - 10u64)].clone()
+        if is_known_format_name(fmt.clone()) {
+            return .Some(fmt)
+        }
+    }
+    .None
+}
+
+/// Returns `true` for a format parse builtin in either naming form.
+pub fn is_format_parse_builtin(name: str) -> bool {
+    format_parse_name_of(name.clone()).is_some()
+}
+
+/// Returns `true` for a format stringify builtin in any naming form.
+pub fn is_format_stringify_builtin(name: str) -> bool {
+    format_stringify_name_of(name.clone()).is_some()
+}
+
 priv fn eval_parse_format(fmt: str, text: str) -> Value fails { VshError } {
     if fmt == "json" { return parse_json_value(text)? }
     if fmt == "yaml" { return parse_yaml_value(text)? }
     if fmt == "toml" { return parse_toml_value(text)? }
     if fmt == "ini" { return parse_ini_value(text) }
+    if fmt == "dotenv" { return parse_dotenv_value(text) }
     if fmt == "semver" { return parse_semver_value(text)? }
-    fail .RuntimeError { code: 1i64, message: "unknown parse format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, or semver)", trace: [] }
+    fail .RuntimeError { code: 1i64, message: "unknown parse format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, dotenv, or semver)", trace: [] }
 }
 
 priv fn eval_emit_format(fmt: str, val: Value, indent: u64) -> str fails { VshError } {
@@ -7207,8 +7393,9 @@ priv fn eval_emit_format(fmt: str, val: Value, indent: u64) -> str fails { VshEr
     if fmt == "yaml" { return stringify_yaml_value(val) }
     if fmt == "toml" { return stringify_toml_value(val) }
     if fmt == "ini" { return stringify_ini_value(val) }
+    if fmt == "dotenv" { return stringify_dotenv_value(val) }
     if fmt == "semver" { return emit_semver_value(val)? }
-    fail .RuntimeError { code: 1i64, message: "unknown emit format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, or semver)", trace: [] }
+    fail .RuntimeError { code: 1i64, message: "unknown emit format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, dotenv, or semver)", trace: [] }
 }
 
 priv fn list_insert_at(target: Value, item: Value, idx_opt: Option<i64>, is_prepend: bool) -> Value fails { VshError } {
@@ -7335,7 +7522,7 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
 /// Loads a `module.vshm` manifest, resolves its typed `dep`/`deps` dependencies,
 /// executes all listed `files` in a shared private scope, and exposes exported functions/vars
 /// according to Option 2 (manifest allowlist if non-empty, otherwise `export fn`/`export let`/`export var`/`export const`).
-priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let canon_dir = std.path.normalize(mdir)
     if ev.loading_modules.contains(canon_dir) {
         fail .RuntimeError { code: 1i64, message: "import: circular module dependency detected for '${canon_dir}'", trace: [] }
@@ -7357,7 +7544,7 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     }
 }
 
-priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -7392,6 +7579,18 @@ priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfi
     let deps = parse_manifest_deps(manifest_val)?
     let mod_dir = resolve_modules_dir(ev.env_vars)
     for dep in deps {
+        let dep_candidate = if dep.dep_type == "std" && all_os_modules().contains(dep.name.clone()) {
+            dep.name.clone()
+        } else if dep.dep_type == "std" {
+            if dep.name.starts_with("std/") { dep.name.clone() } else { "std/${dep.name}" }
+        } else if !dep.name.is_empty() {
+            dep.name.clone()
+        } else {
+            dep.path.clone()
+        }
+        if !dep_candidate.is_empty() {
+            ev.check_module_permitted(dep_candidate.clone())?
+        }
         if dep.dep_type == "std" && all_os_modules().contains(dep.name.clone()) {
             if !dep.version.is_empty() && !semver_satisfies_range(engine_semver(), dep.version)? {
                 fail .RuntimeError {
@@ -7586,7 +7785,7 @@ priv fn Evaluator.import_module_stmts(
     allow_fns: Vec<str>,
     allow_vars: Vec<str>,
     selected: Vec<str>,
-) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let keyword_exported_vars: Vec<str> = []
     let keyword_exported_fns: Vec<str> = []
     let all_mod_vars: Vec<str> = []
@@ -7843,6 +8042,16 @@ pub fn find_matching_versioned_dir(
 }
 
 // --- std/* Module Gating, std/log & std/datetime Helpers ---
+
+/// Fails with a sandbox error when importing `mod_name` is not
+/// permitted by this evaluator's module policy (see
+/// [`is_module_permitted`]). Checked before anything is loaded.
+fn Evaluator.check_module_permitted(ev: Evaluator, mod_name: str) fails { VshError } {
+    let opts = RunOptions { allowed_modules: ev.allowed_modules.clone(), denied_modules: ev.denied_modules.clone() }
+    if !is_module_permitted(opts, mod_name.clone()) {
+        fail .RuntimeError { code: 1i64, message: "sandbox: module '${mod_name}' is not permitted", trace: [] }
+    }
+}
 
 fn Evaluator.require_std_mod(ev: Evaluator, mod_name: str, cmd: str) fails { VshError } {
     if !ev.imported_std.contains(mod_name) {
@@ -8165,7 +8374,7 @@ priv fn Evaluator.eval_progress_builtin(
 }
 
 priv fn Evaluator.require_std_format(ev: Evaluator, fmt: str, cmd: str) fails { VshError } {
-    if fmt == "json" || fmt == "yaml" || fmt == "toml" || fmt == "ini" {
+    if fmt == "json" || fmt == "yaml" || fmt == "toml" || fmt == "ini" || fmt == "dotenv" {
         ev.require_std_mod(fmt, cmd)?
     } else if fmt == "csv" || fmt == "tsv" {
         ev.require_std_mod("csv", cmd)?
