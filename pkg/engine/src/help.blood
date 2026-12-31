@@ -195,7 +195,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "cd", "pwd", "cwd", "pushd", "popd", "alias",
         "echo", "print", "println", "eprint", "eprintln",
         "read-file", "write-file",
-        "is-file", "is-dir", "is-empty", "is-not-empty", "is-null", "is-undefined", "is-elevated",
+        "is-file", "is-dir", "path-exists", "exists", "is-symlink", "is-executable", "is-readable", "is-writable", "is-empty", "is-not-empty", "is-null", "is-undefined", "is-elevated",
         "length", "contains", "index-of", "split", "join", "first", "where",
         "append", "prepend", "slice", "format-table",
         "add-cd-hook", "rm-cd-hook",
@@ -514,7 +514,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
             builtin_param_record("done", "bool", [], false, -1i64, true, "mark the bar complete"),
         ]
     }
-    if name == "is-file" || name == "is-dir" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" {
         return [builtin_param_record("path", "string", [], true, 0i64, false, "path to test (piped input binds here)")]
     }
     if name == "is-empty" || name == "is-not-empty" {
@@ -612,7 +612,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" {
         return "bool"
     }
     if name == "complete-line" || name == "list-functions" || name == "list-modules" {
@@ -863,6 +863,12 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "eprintln" { return .Some("eprintln [args...] — Write text to stderr with a trailing newline.") }
     if name == "is-file" { return .Some("is-file <path> — Return true if <path> exists and is a regular file.") }
     if name == "is-dir" { return .Some("is-dir <path> — Return true if <path> exists and is a directory.") }
+    if name == "path-exists" { return .Some("path-exists <path> — Return true if <path> exists (file, directory, or symlink, including a dangling symlink; like Bash -e). Alias: exists.") }
+    if name == "exists" { return .Some("exists <path> — Alias of path-exists: return true if <path> exists (file, directory, or symlink; like Bash -e).") }
+    if name == "is-symlink" { return .Some("is-symlink <path> — Return true if <path> is a symbolic link, without following it (like Bash -L).") }
+    if name == "is-executable" { return .Some("is-executable <path> — Return true if <path> exists and is executable (Unix execute bits; on Windows, an executable extension or PATHEXT entry; like Bash -x).") }
+    if name == "is-readable" { return .Some("is-readable <path> — Return true if <path> exists and is readable (like Bash -r).") }
+    if name == "is-writable" { return .Some("is-writable <path> — Return true if <path> exists and is writable, without modifying it (like Bash -w).") }
     if name == "is-elevated" { return .Some("is-elevated — Return true if running with elevated (root/admin) privileges.") }
     if name == "read-file" { return .Some("read-file <path> [--encoding <enc>] — Read file contents as text or binary.") }
     if name == "write-file" { return .Some("write-file <path> <content> [--encoding <enc>] — Write text or binary content to a file.") }

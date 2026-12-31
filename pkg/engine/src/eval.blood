@@ -3786,6 +3786,31 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         } else { "" }
         return Value.Bool(check_is_dir(ev.cwd, p))
     }
+    if name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" {
+        let p = if !args.is_empty() {
+            match args[0].clone() {
+                .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => Value.to_text(ev.eval_expr(value, .None)?),
+            }
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv.clone())
+        } else { "" }
+        if !p.is_empty() {
+            ev.sandbox_check_read(p.clone())?
+        }
+        let ok = if name == "path-exists" || name == "exists" {
+            check_path_exists(ev.cwd, p.clone())
+        } else if name == "is-symlink" {
+            check_is_symlink(ev.cwd, p.clone())
+        } else if name == "is-executable" {
+            check_is_executable(ev.cwd, p.clone())
+        } else if name == "is-readable" {
+            check_is_readable(ev.cwd, p.clone())
+        } else {
+            check_is_writable(ev.cwd, p.clone())
+        }
+        return Value.Bool(ok)
+    }
     if name == "is-elevated" {
         return Value.Bool(ev.check_is_elevated())
     }
@@ -5315,6 +5340,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "concat-bytes"
         || name == "is-file"
         || name == "is-dir"
+        || name == "path-exists"
+        || name == "exists"
+        || name == "is-symlink"
+        || name == "is-executable"
+        || name == "is-readable"
+        || name == "is-writable"
         || name == "is-elevated"
         || name == "is-empty"
         || name == "is-not-empty"
@@ -6434,6 +6465,30 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(Value.Bool(ok))
     }
 
+    if name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" {
+        let p = if !vals.is_empty() {
+            Value.to_text(vals[0].clone())
+        } else if piped_in is .Some(pv) {
+            Value.to_text(pv.clone())
+        } else { "" }
+        if !p.is_empty() {
+            ev.sandbox_check_read(p.clone())?
+        }
+        let ok = if name == "path-exists" || name == "exists" {
+            check_path_exists(ev.cwd, p.clone())
+        } else if name == "is-symlink" {
+            check_is_symlink(ev.cwd, p.clone())
+        } else if name == "is-executable" {
+            check_is_executable(ev.cwd, p.clone())
+        } else if name == "is-readable" {
+            check_is_readable(ev.cwd, p.clone())
+        } else {
+            check_is_writable(ev.cwd, p.clone())
+        }
+        ev.last_code = if ok { 0i64 } else { 1i64 }
+        return .Some(Value.Bool(ok))
+    }
+
     if name == "is-elevated" {
         let ok = ev.check_is_elevated()
         ev.set_last_code(if ok { 0i64 } else { 1i64 })
@@ -6760,6 +6815,159 @@ fn check_is_file(cwd: str, path: str) -> bool needs { std.sys.Fs } {
     let resolved = resolve_path(cwd, path)
     let ex = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
     ex && !check_is_dir(cwd, path)
+}
+
+/// Returns `true` when anything stands at `path` (file, directory, or symlink,
+/// including a dangling symlink), mirroring Bash `-e` / `-a`.
+fn check_path_exists(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let resolved = resolve_path(cwd, path)
+    std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns `true` when `path` itself is a symbolic link (Bash `-L`), without
+/// following the link, via `std.sys.Fs.lstat`.
+fn check_is_symlink(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let resolved = resolve_path(cwd, path)
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(resolved)?) } catch { std.sys.IoError { .. } => Option.None }
+    match st_opt {
+        .Some(st) => st.kind == std.sys.FileKind.Symlink,
+        .None => false,
+    }
+}
+
+/// Follows a trailing symlink chain (bounded) and returns the final resolved
+/// path plus its `lstat` metadata, or `None` when any hop is missing.
+priv fn predicate_follow(cwd: str, path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let resolved = resolve_path(cwd, path)
+    let hops = 0u64
+    while hops < 16u64 {
+        hops += 1u64
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(resolved.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        match st_opt {
+            .Some(st) => {
+                if st.kind != std.sys.FileKind.Symlink {
+                    return .Some((resolved.clone(), st))
+                }
+            },
+            .None => return .None,
+        }
+        let target_opt: Option<str> = try { Option.Some(std.sys.Fs.read_link(resolved.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        match target_opt {
+            .Some(t) => {
+                if t.starts_with("/") {
+                    resolved = std.path.normalize(t.clone())
+                } else {
+                    let parent = std.path.parent(resolved.clone()) catch { NotFound { .. } => "" }
+                    resolved = std.path.normalize(std.path.join(parent, t.clone()))
+                }
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Probes whether `resolved` can be opened as `how` asks, closing the
+/// descriptor again without writing or truncating anything.
+priv fn predicate_openable(resolved: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(resolved.clone(), how)?) } catch { std.sys.IoError { .. } => Option.None }
+    match fd_opt {
+        .Some(fd) => {
+            let _closed: Option<()> = try { std.sys.Fs.close(move fd)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Returns `true` when `path` ends in a known Windows executable extension
+/// or one listed in `PATHEXT` (compared case-insensitively).
+priv fn predicate_has_windows_executable_ext(path: str) -> bool needs { std.sys.Env } {
+    let lower = ascii_lower(path.clone())
+    let defaults: Vec<str> = [".exe", ".bat", ".cmd", ".com", ".ps1", ".vsh", ".vash"]
+    for ext in defaults.clone() {
+        if lower.ends_with(ext.clone()) {
+            return true
+        }
+    }
+    let pathext = std.sys.Env.var("PATHEXT") ?? ""
+    for entry in pathext.split(";") {
+        let e = ascii_lower(entry.trim())
+        if !e.is_empty() {
+            let norm = if e.starts_with(".") { e.clone() } else { ".${e}" }
+            if lower.ends_with(norm.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` exists and is executable (Bash `-x`): on
+/// Windows, an existing file with an executable extension / `PATHEXT` entry;
+/// elsewhere, any execute bit in the raw `st_mode` from `lstat`. Virtual
+/// layers that report no mode bits (`mode == 0`) answer `false` off Windows.
+fn check_is_executable(cwd: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() { return false }
+    match predicate_follow(cwd, path) {
+        .Some(followed) => {
+            let resolved = followed.0.clone()
+            let st = followed.1.clone()
+            if std.sys.host_is_windows() {
+                st.kind == std.sys.FileKind.File && predicate_has_windows_executable_ext(resolved.clone())
+            } else if st.mode != 0u16 {
+                (st.mode & 73u16) != 0u16
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Returns `true` when `path` exists and is readable (Bash `-r`): any read
+/// bit (`0o444`) in `st_mode` when the filesystem reports mode bits,
+/// otherwise an open-read probe that mutates nothing.
+fn check_is_readable(cwd: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() { return false }
+    match predicate_follow(cwd, path) {
+        .Some(followed) => {
+            let resolved = followed.0.clone()
+            let st = followed.1.clone()
+            if st.mode != 0u16 {
+                (st.mode & 292u16) != 0u16
+            } else {
+                predicate_openable(resolved.clone(), std.sys.OpenHow.Read)
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Returns `true` when `path` exists and is writable (Bash `-w`): any write
+/// bit (`0o222`, so a read-only file answers `false`) in `st_mode` when the
+/// filesystem reports mode bits, otherwise an open-write probe that mutates
+/// nothing (directories probe open-read: virtual layers refuse write-opens
+/// on directories and carry no permission model).
+fn check_is_writable(cwd: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() { return false }
+    match predicate_follow(cwd, path) {
+        .Some(followed) => {
+            let resolved = followed.0.clone()
+            let st = followed.1.clone()
+            if st.mode != 0u16 {
+                (st.mode & 146u16) != 0u16
+            } else if st.kind == std.sys.FileKind.Dir {
+                predicate_openable(resolved.clone(), std.sys.OpenHow.Read)
+            } else {
+                predicate_openable(resolved.clone(), std.sys.OpenHow.WriteOnly)
+            }
+        },
+        .None => false,
+    }
 }
 
 priv fn check_is_empty(v: Value) -> bool {

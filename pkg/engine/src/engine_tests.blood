@@ -2867,7 +2867,7 @@ test "inspect_source extracts declarations without executing side effects" {
 }
 
 test "builtin_introspect_record carries real param schemas" {
-    let names = ["cd", "read-file", "write-file", "protect", "unprotect", "list-functions", "get-function", "list-modules", "get-module", "register-completer", "complete-line", "test", "run-tests", "add-work", "queue-work", "progress-bar", "is-file", "is-dir", "is-empty", "is-not-empty", "help", "parse-json", "emit-json", "assert-ok"]
+    let names = ["cd", "read-file", "write-file", "protect", "unprotect", "list-functions", "get-function", "list-modules", "get-module", "register-completer", "complete-line", "test", "run-tests", "add-work", "queue-work", "progress-bar", "is-file", "is-dir", "path-exists", "exists", "is-symlink", "is-executable", "is-readable", "is-writable", "is-empty", "is-not-empty", "help", "parse-json", "emit-json", "assert-ok"]
     for n in names {
         match builtin_introspect_record(n.clone(), "") {
             .Record(m) => {
@@ -3044,6 +3044,98 @@ println "$(len($g1))|$(len($g2))|$(g3[0])|$(len($entries))|$(entries[0].name)|$(
 "#, test_opts())?
         assert out.code == 0i32
         assert out.stdout == "3|1|/work/sub/c.txt|3|a.txt|true|5|true|5|true|null|true|true|[deep]|true|false|false\n"
+    }
+}
+
+test "filesystem predicate builtins path-exists exists is-symlink is-executable is-readable is-writable" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.Fs.make_dir_all("/work/allowed")?
+        std.sys.write_text("/work/file.txt", "hi")?
+        std.sys.write_text("/work/allowed/ok.txt", "ok")?
+        let sym_file: Option<()> = try { std.sys.Fs.symlink("/work/file.txt", "/work/link.txt")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let sym_dangling: Option<()> = try { std.sys.Fs.symlink("/work/nope.txt", "/work/dangling.txt")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let sym_ok = sym_file.is_some() && sym_dangling.is_some()
+        assert global_builtin_functions().contains("path-exists")
+        assert global_builtin_functions().contains("exists")
+        assert global_builtin_functions().contains("is-symlink")
+        assert global_builtin_functions().contains("is-executable")
+        assert global_builtin_functions().contains("is-readable")
+        assert global_builtin_functions().contains("is-writable")
+        assert builtin_return_type("path-exists") == "bool"
+        assert builtin_return_type("is-writable") == "bool"
+        let out = eval_source(r#"
+import std/help
+let pe_file = path-exists("/work/file.txt")
+let ex_file = exists("/work/file.txt")
+let pe_dir = path-exists("/work/sub")
+let ex_dir = exists("/work/sub")
+let pe_no = path-exists("/work/nope")
+let ex_no = exists("/work/nope")
+let pe_rel = path-exists("file.txt")
+let pe_empty = path-exists("")
+let sl_file = is-symlink("/work/file.txt")
+let sl_dir = is-symlink("/work/sub")
+let sl_no = is-symlink("/work/nope")
+let rd_file = is-readable("/work/file.txt")
+let rd_dir = is-readable("/work/sub")
+let rd_no = is-readable("/work/nope")
+let wr_file = is-writable("/work/file.txt")
+let wr_dir = is-writable("/work/sub")
+let wr_no = is-writable("/work/nope")
+let xe_file = is-executable("/work/file.txt")
+let xe_dir = is-executable("/work/sub")
+let xe_no = is-executable("/work/nope")
+let c_pe = path-exists "/work/file.txt"
+let c_ex = exists "/work/nope"
+let c_sl = is-symlink "/work/file.txt"
+let c_rd = is-readable "/work/file.txt"
+let c_wr = is-writable "/work/file.txt"
+let c_xe = is-executable "/work/file.txt"
+let pd = "/work/file.txt" | is-readable
+let h_pe = help path-exists
+let h_rd = help("is-readable")
+let lf = list-functions
+let lf_joined = $lf | join ","
+let gf = get-function("is-executable")
+println "$pe_file|$ex_file|$pe_dir|$ex_dir|$pe_no|$ex_no|$pe_rel|$pe_empty|$sl_file|$sl_dir|$sl_no|$rd_file|$rd_dir|$rd_no|$wr_file|$wr_dir|$wr_no|$xe_file|$xe_dir|$xe_no|$c_pe|$c_ex|$c_sl|$c_rd|$c_wr|$c_xe|$pd|$(contains $h_pe 'Return true if <path> exists')|$(contains $h_rd 'exists and is readable')|$(contains $lf_joined 'path-exists')|$(contains $lf_joined 'is-symlink')|$(contains $lf_joined 'is-writable')|$gf.name|$gf.return_type"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "true|true|true|true|false|false|true|false|false|false|false|true|true|false|true|true|false|false|false|false|true|false|false|true|true|false|true|true|true|true|true|true|is-executable|bool\n"
+
+        if sym_ok {
+            let link_out = eval_source(r#"
+let l1 = is-symlink("/work/link.txt")
+let l2 = is-symlink "/work/link.txt"
+let l3 = path-exists("/work/dangling.txt")
+let d1 = is-symlink("/work/dangling.txt")
+let r1 = is-readable("/work/link.txt")
+let w1 = is-writable("/work/link.txt")
+let x1 = is-executable("/work/link.txt")
+println "$l1|$l2|$l3|$d1|$r1|$w1|$x1"
+"#, test_opts())?
+            assert link_out.stdout == "true|true|true|true|true|true|false\n"
+        }
+
+        let sb_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", allow_dirs: ["/work/allowed"] }
+        let sb_good = eval_source("println \"$(path-exists \"/work/allowed/ok.txt\")\"\n", sb_opts.clone())?
+        assert sb_good.stdout == "true\n"
+        let sb_blocked_call = try {
+            eval_source("println \"$(path-exists \"/work/file.txt\")\"\n", sb_opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("is outside allowed directories"),
+            _ => false,
+        }
+        assert sb_blocked_call
+        let sb_blocked_cmd = try {
+            eval_source("let v = is-readable \"/work/file.txt\"\nprintln \"$$v\"\n", sb_opts.clone())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("is outside allowed directories"),
+            _ => false,
+        }
+        assert sb_blocked_cmd
     }
 }
 
