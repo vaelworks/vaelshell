@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.28"
   BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
   ZIG_VERSION: "0.17.1"
   ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
@@ -45,7 +45,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang
           fi
           clang --version
-      - name: Install pinned Blood v0.0.26
+      - name: Install pinned Blood v0.0.28
         shell: bash
         run: |
           set -euo pipefail
@@ -163,7 +163,7 @@ jobs:
             "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
           fi
           echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
-      - name: Install pinned Blood v0.0.26
+      - name: Install pinned Blood v0.0.28
         shell: bash
         run: |
           set -euo pipefail

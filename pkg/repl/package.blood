@@ -4,18 +4,18 @@ Package {
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vaelshell.engine", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
-        Dep { name: "neotales.os", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/os/elevated" }, allow_ffi: true }
-        Dep { name: "neotales.os.keyring", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/os/keyring" }, allow_ffi: true }
-        Dep { name: "neotales.linux.libsecret", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/linux/libsecret" }, allow_ffi: true }
-        Dep { name: "neotales.linux.mounts", caps: [.Fs], source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/linux/mounts" } }
-        Dep { name: "neotales.win.reg", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/win/reg" }, allow_ffi: true }
-        Dep { name: "neotales.win.acl", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/win/acl" }, allow_ffi: true }
-        Dep { name: "neotales.win.scheduler", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/win/scheduler" } }
-        Dep { name: "neotales.win.accounts", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/win/accounts" }, allow_ffi: true }
-        Dep { name: "neotales.win.cred", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/win/cred" }, allow_ffi: true }
-        Dep { name: "neotales.darwin.keychain", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/darwin/keychain" }, allow_ffi: true }
-        Dep { name: "neotales.darwin.launchd", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/darwin/launchd" } }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "neotales.os", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/os/elevated" }, allow_ffi: true }
+        Dep { name: "neotales.os.keyring", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/os/keyring" }, allow_ffi: true }
+        Dep { name: "neotales.linux.libsecret", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/linux/libsecret" }, allow_ffi: true }
+        Dep { name: "neotales.linux.mounts", caps: [.Fs], source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/linux/mounts" } }
+        Dep { name: "neotales.win.reg", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/win/reg" }, allow_ffi: true }
+        Dep { name: "neotales.win.acl", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/win/acl" }, allow_ffi: true }
+        Dep { name: "neotales.win.scheduler", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/win/scheduler" } }
+        Dep { name: "neotales.win.accounts", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/win/accounts" }, allow_ffi: true }
+        Dep { name: "neotales.win.cred", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/win/cred" }, allow_ffi: true }
+        Dep { name: "neotales.darwin.keychain", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/darwin/keychain" }, allow_ffi: true }
+        Dep { name: "neotales.darwin.launchd", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/darwin/launchd" } }
     ]
     ffi: Ffi {}
 }

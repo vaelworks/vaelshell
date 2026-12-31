@@ -1,6 +1,6 @@
 namespace vaelshell.engine
 
-// Delegation note (neotales/blood@v0.0.5): the OS-module operations in
+// Delegation note (neotales/blood@v0.0.6): the OS-module operations in
 // this file delegate to Blood `std` and `neotales.*` packages wherever
 // they expose a matching operation — `neotales.linux.libsecret`
 // (SecretService FFI, replacing the former hand-written `vsh_*` shim),
@@ -24,7 +24,7 @@ namespace vaelshell.engine
 // `watchdog_usec` helper reaches `std.os.current_pid` machine access,
 // which this toolchain does not grant to external packages (verified
 // against `blood pkg add --dry-run` caps and workspace grants, and
-// re-verified unchanged at neotales/blood@v0.0.5 / Blood 0.0.26), so the
+// re-verified unchanged at neotales/blood@v0.0.6 / Blood 0.0.28), so the
 // previous systemctl/journalctl thin shim is kept for that module. The
 // pure text parsers whose neotales counterparts drop
 // columns this API exposes (`parse_schtasks_csv`, `parse_cmdkey_list`,

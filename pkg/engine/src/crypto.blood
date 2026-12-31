@@ -1,5 +1,16 @@
 namespace vaelshell.engine
 
+// Backend note (Blood 0.0.28): this module intentionally stays on pure-Blood
+// `std.crypto` rather than `crypto.Crypto` / `crypto.awslc`. The AWS-LC
+// backend implements only the 10 `crypto.Crypto` ops (HMAC-SHA256/384/512,
+// PBKDF2-SHA256, Argon2, Ed25519 public/sign/verify, AES-GCM seal/open) — it
+// has no SHA-256 digest or HKDF-SHA256 op, both of which this module needs —
+// and its `Ffi.archives` publish no `linux-*-musl` archive, so a musl build
+// fails closed ("package 'crypto.awslc' declares no prebuilt native archive
+// for target 'linux-x64-musl'"), which would break the static
+// `linux-amd64-musl` release target. Revisit only when a musl archive exists
+// and SHA-256/HKDF are covered (or via a hybrid that keeps `std.crypto` for
+// those two ops).
 /// Computes the raw 32-byte SHA-256 digest of `bytes` by delegating to
 /// `std.crypto.sha256`; used to fingerprint directory-scoped `.vshrc`
 /// files for the trust store and as the hash behind HMAC/PBKDF2/HKDF below.

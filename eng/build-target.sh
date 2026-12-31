@@ -16,7 +16,7 @@
 # are accepted as aliases.
 #
 # Native C FFI wiring: `blood build --emit ir` writes MANIFEST.txt with
-# (blood 0.0.26, verified against vaelshell.cli.main):
+# (blood 0.0.28, verified against vaelshell.cli.main):
 #   cflags: <flags for the .ll shards>
 #   native-cflags: <flags for the next native-src>   (repeated per source)
 #   native-src: native/pNNNN/c/<file>.c <size> <blake3>
