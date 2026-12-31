@@ -26,6 +26,9 @@
 # Windows, keeping each source's own native-cflags) and links the objects
 # alongside the IR shard objects. `native-inc:` / `native-lib:` /
 # `native-cflag:` lines are also honored if a future manifest emits them.
+# AWS-LC archives (crypto.awslc/tls.awslc) are not listed in the 0.0.28
+# manifest; they are resolved from the Blood package cache (see
+# ARCHIVE_LIBS below) and linked when present for the target.
 #
 # Usage:
 #   ./eng/build-target.sh <slug> <entry> <output-path>
@@ -106,6 +109,27 @@ case "$SLUG" in
     ;;
 esac
 
+# Crypto/TLS backend routing: `vaelshell.cli.main` provides AWS-LC
+# (`crypto.awslc` + `tls.awslc`), whose prebuilt archives cover only
+# linux-amd64-gnu, linux-arm64-gnu, darwin-amd64, darwin-arm64 and
+# windows-amd64. The three targets without an AWS-LC archive
+# (linux-amd64-musl, linux-arm64-musl, windows-arm64) automatically build
+# the Unaudited entrypoint (`crypto.Unaudited` + `tls.Unaudited`, pure
+# Blood) instead.
+case "$ENTRY" in
+  vaelshell.cli.main)
+    case "$SLUG" in
+      linux-amd64-musl|linux-arm64-musl|windows-arm64)
+        echo "==> [$SLUG] crypto/TLS backend: Unaudited (pure Blood; no AWS-LC prebuilt archive for this target) - building vaelshell.cli_unaudited.main instead of vaelshell.cli.main"
+        ENTRY="vaelshell.cli_unaudited.main"
+        ;;
+      *)
+        echo "==> [$SLUG] crypto/TLS backend: AWS-LC (crypto.awslc + tls.awslc) via $ENTRY"
+        ;;
+    esac
+    ;;
+esac
+
 if [ "$OS_KIND" = "windows" ]; then
   if [ -z "${XWIN_DIR:-}" ] || [ ! -d "$XWIN_DIR/crt/lib/$XWIN_ARCH" ]; then
     echo "ERROR: XWIN_DIR must point to a splatted xwin sysroot containing crt/lib/$XWIN_ARCH" >&2
@@ -171,8 +195,52 @@ for inc in "${NATIVE_INCS[@]:-}"; do
   [ -n "$inc" ] && INC_FLAGS+=("-I$inc")
 done
 
-# Compile every native-src C file for the target. Each source is preceded
-# in MANIFEST.txt by its own `native-cflags:` line.
+# AWS-LC static archives (`crypto.awslc` / `tls.awslc`): Blood 0.0.28's
+# emit-ir MANIFEST.txt does not list archive libs, but `blood build
+# --emit ir` extracts them into the package cache
+# ($BLOOD_PKG_CACHE/native/<archive-sha256>/lib/*.a|*.lib, keyed by the
+# sha256 in each package's Ffi.archives). Resolve the archive for this
+# target from the cached `crypto.awslc` package.blood (tls.awslc pins the
+# same archive file) and link its libs; empty for non-AWS-LC entries.
+ARCHIVE_LIBS=()
+case "$TRIPLE" in
+  x86_64-unknown-linux-*) ARCHIVE_TARGET="linux-x64" ;;
+  aarch64-unknown-linux-*) ARCHIVE_TARGET="linux-arm64" ;;
+  x86_64-apple-darwin) ARCHIVE_TARGET="macos-x64" ;;
+  aarch64-apple-darwin) ARCHIVE_TARGET="macos-arm64" ;;
+  x86_64-pc-windows-msvc) ARCHIVE_TARGET="windows-x64" ;;
+  *) ARCHIVE_TARGET="" ;;
+esac
+if [ -n "$ARCHIVE_TARGET" ] && [ "$ENTRY" = "vaelshell.cli.main" ]; then
+  BLOOD_PKG_CACHE_DIR="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}"
+  AW_SHIFT_BLOOD=""
+  for cand in "$BLOOD_PKG_CACHE_DIR"/*/package.blood; do
+    [ -f "$cand" ] || continue
+    if grep -q 'name: "crypto.awslc"' "$cand" 2>/dev/null; then
+      AW_SHIFT_BLOOD="$cand"
+      break
+    fi
+  done
+  if [ -n "$AW_SHIFT_BLOOD" ]; then
+    ARCHIVE_SHA="$(awk -v t="\"$ARCHIVE_TARGET\"" '
+      $0 ~ "target: " t { want=1 }
+      want && /sha256:/ { gsub(/["]/, "", $2); print $2; exit }
+    ' "$AW_SHIFT_BLOOD")"
+    if [ -n "$ARCHIVE_SHA" ] && [ -d "$BLOOD_PKG_CACHE_DIR/native/$ARCHIVE_SHA/lib" ]; then
+      for lib in "$BLOOD_PKG_CACHE_DIR/native/$ARCHIVE_SHA/lib"/*.a "$BLOOD_PKG_CACHE_DIR/native/$ARCHIVE_SHA/lib"/*.lib; do
+        [ -f "$lib" ] && ARCHIVE_LIBS+=("$lib")
+      done
+      if [ "${#ARCHIVE_LIBS[@]}" -gt 0 ]; then
+        echo "==> [$SLUG] AWS-LC archive libs (${ARCHIVE_TARGET}, sha256 ${ARCHIVE_SHA}): ${ARCHIVE_LIBS[*]}"
+      fi
+    fi
+  fi
+fi
+
+# Compile every native-src C file for the target. A `native-cflags:` line
+# applies to the group of `native-src:` lines that follow it (up to the next
+# `native-cflags:` line) — e.g. the AWS-LC crypto/tls shims share one line
+# carrying `-Inative/inc-0000` (relative to the IR dir).
 NATIVE_OBJS=()
 native_ext="o"
 [ "$OS_KIND" = "windows" ] && native_ext="obj"
@@ -194,6 +262,22 @@ while IFS= read -r line; do
       tag="${pdir}_$(basename "$src_rel" .c)"
       obj="$TMPDIR_WORK/obj/native${tag}.${native_ext}"
       read -r -a NATIVE_FLAGS <<< "$cur_native_flags"
+      # Absolutize relative -I paths (they are relative to the IR dir).
+      fixed_flags=()
+      for f in "${NATIVE_FLAGS[@]:-}"; do
+        case "$f" in
+          -I*)
+            rel_inc="${f#-I}"
+            if [ -n "$rel_inc" ] && [ "${rel_inc#/}" = "$rel_inc" ] && [ -d "$TMPDIR_WORK/ir/$rel_inc" ]; then
+              fixed_flags+=("-I$TMPDIR_WORK/ir/$rel_inc")
+            else
+              fixed_flags+=("$f")
+            fi
+            ;;
+          *) fixed_flags+=("$f") ;;
+        esac
+      done
+      NATIVE_FLAGS=("${fixed_flags[@]:-}")
       if [ "$OS_KIND" = "windows" ]; then
         # clang with the manifest's own --target/-fms-runtime-lib flags,
         # plus the xwin SDK/CRT include dirs the stub C sources include.
@@ -222,7 +306,7 @@ while IFS= read -r line; do
           -I"$(dirname "$src_path")" "$src_path" -o "$obj"
       fi
       NATIVE_OBJS+=("$obj")
-      cur_native_flags=""
+      # Flags stay sticky for the next source in the same MANIFEST group.
       ;;
   esac
 done < "$MANIFEST"
@@ -251,7 +335,7 @@ if [ "$OS_KIND" = "macos" ]; then
     esac
   done
   clang -c "${MACOS_CFLAGS[@]}" "$TMPDIR_WORK/merged.bc" -o "$TMPDIR_WORK/obj/merged.o"
-  zig cc -target "$ZIG_TARGET" "$TMPDIR_WORK/obj/merged.o" "${NATIVE_OBJS[@]}" \
+  zig cc -target "$ZIG_TARGET" "$TMPDIR_WORK/obj/merged.o" "${NATIVE_OBJS[@]}" "${ARCHIVE_LIBS[@]}" \
     -o "$OUT" "${DARWIN_LINK_FLAGS[@]}"
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
@@ -261,7 +345,7 @@ elif [ "$OS_KIND" = "linux" ]; then
   printf '%s\0' "$TMPDIR_WORK/ir"/*.ll | xargs -0 -I{} -P "$JOBS" \
     bash -c 'src="$1"; shift; base="$(basename "$src" .ll)"; clang -c -fPIC "$@" "$src" -o "$TMPDIR_WORK/obj/$base.o"' _ {} "${MANIFEST_CFLAGS[@]}"
   zig cc -target "$ZIG_TARGET" -fPIC -pie -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o \
-    "${NATIVE_LIBS[@]}" -o "$OUT" -lpthread -ldl -lm
+    "${NATIVE_LIBS[@]}" "${ARCHIVE_LIBS[@]}" -o "$OUT" -lpthread -ldl -lm
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
   # Verify glibc floor and absence of GLIBC_ABI_DT_RELR.
@@ -285,7 +369,7 @@ elif [ "$OS_KIND" = "linux-musl" ]; then
   printf '%s\0' "$TMPDIR_WORK/ir"/*.ll | xargs -0 -I{} -P "$JOBS" \
     bash -c 'src="$1"; shift; base="$(basename "$src" .ll)"; clang -c "$@" "$src" -o "$TMPDIR_WORK/obj/$base.o"' _ {} "${MANIFEST_CFLAGS[@]}"
   zig cc -target "$ZIG_TARGET" -static -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o \
-    "${NATIVE_LIBS[@]}" -o "$OUT"
+    "${NATIVE_LIBS[@]}" "${ARCHIVE_LIBS[@]}" -o "$OUT"
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
   grep -qi "statically linked" "$TMPDIR_WORK/file.txt"
@@ -315,7 +399,9 @@ elif [ "$OS_KIND" = "windows" ]; then
     "/LIBPATH:$XWIN_DIR/sdk/lib/ucrt/$XWIN_ARCH" \
     "@$TMPDIR_WORK/objects.rsp" \
     "${NATIVE_LIBS[@]}" \
+    "${ARCHIVE_LIBS[@]}" \
     kernel32.lib \
+    user32.lib \
     synchronization.lib \
     bcrypt.lib \
     ws2_32.lib \

@@ -2,11 +2,12 @@ Package {
     name: "vaelshell.cli"
     version: "0.1.0"
     entry: "vaelshell.cli.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "vaelshell.engine", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "vaelshell.repl", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "vaelshell.lsp", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "vaelshell.cli_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "neotales.os", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/os/elevated" }, allow_ffi: true }
         Dep { name: "neotales.os.env", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/os/env" }, caps: [.Env], allow_ffi: true }
         Dep { name: "neotales.os.keyring", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/os/keyring" }, allow_ffi: true }

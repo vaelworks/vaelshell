@@ -134,6 +134,9 @@ jobs:
       - name: Fetch Blood packages
         shell: bash
         run: blood pkg fetch
+      # eng/build-target.sh routes vaelshell.cli.main by slug: AWS-LC
+      # (crypto.awslc + tls.awslc) for linux-amd64-gnu, and the Unaudited
+      # entrypoint (crypto.Unaudited + tls.Unaudited) for linux-amd64-musl.
       - name: Cross-build vsh and vsh-e2e (${{ matrix.slug }})
         shell: bash
         run: |

@@ -965,9 +965,9 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "regex-find-all" { return .Some("regex-find-all <pattern> <text> — All non-overlapping matches (std/regex).") }
     if name == "regex-replace" { return .Some("regex-replace <pattern> <text> <replacement> [--all] — Replace first (or all) matches (std/regex).") }
     if name == "regex-split" { return .Some("regex-split <pattern> <text> — Split text on matches (std/regex).") }
-    if name == "http-get" { return .Some("http-get <url> [--headers <record>] — GET via curl; {status, body, ok} record (std/http).") }
-    if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST via curl; {status, body, ok} (std/http).") }
-    if name == "http-request" { return .Some("http-request <method> <url> [--body <body>] [--headers <record>] — Arbitrary HTTP method via curl; {status, body, ok} (std/http).") }
+    if name == "http-get" { return .Some("http-get <url> [--headers <record>] — GET over native Blood http (https via tls.Tls); {status, body, ok} record (std/http).") }
+    if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
+    if name == "http-request" { return .Some("http-request <method> <url> [--body <body>] [--headers <record>] — Arbitrary HTTP method over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
     if name == "map" { return .Some("map <list> { |x| ... } — Apply a closure to each element (global collection builtin).") }
     if name == "reduce" { return .Some("reduce <list> <init> { |acc, x| ... } — Fold a list with a closure (global collection builtin).") }
     if name == "sort-by" { return .Some("sort-by <list> [field|{ |x| key }] [--desc] — Sort records by field/key, or values directly (global).") }
