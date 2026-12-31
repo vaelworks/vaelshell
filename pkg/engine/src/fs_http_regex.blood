@@ -1363,6 +1363,8 @@ priv fn http_headers_from_value(v: Value) -> Vec<(str, str)> {
 
 /// Evaluates a `std/http` function natively via `http.Client` (over
 /// `tls.Tls` for https), honoring `--no-exec`/`--dry-run`/`--timeout`.
+/// `http-get --out <dest>` (or `-o`) delegates to the native download
+/// implementation and returns its `{status, bytes, path, resumed, ok}`.
 /// Single-hop like the previous curl form (no redirect following); status
 /// is returned as-is. `--dry-run` logs `[dry-run] http <METHOD> <URL>` and
 /// returns `{status: 0, body: "", ok: true}` without any network call;
@@ -1370,6 +1372,36 @@ priv fn http_headers_from_value(v: Value) -> Vec<(str, str)> {
 pub fn Evaluator.eval_http_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     if name == "http-download" {
         return ev.eval_http_download_op(vals, piped_in.clone(), opts.clone())?
+    }
+    if name == "http-get" {
+        // `http-get <url> --out <dest>` (or `-o <dest>`) delegates straight
+        // to the native download implementation, forwarding --progress /
+        // --no-progress, --resume, --checksum, --algo, --headers, --timeout,
+        // and --max-redirects, and returns its {status, bytes, path,
+        // resumed, ok} record.
+        let out_dest: Option<str> = .None
+        let dl_opts: Vec<(str, Value)> = []
+        for o in opts.clone() {
+            if o.0 == "out" || o.0 == "o" {
+                out_dest = .Some(Value.to_text(o.1.clone()))
+            } else {
+                dl_opts.push(o.clone())
+            }
+        }
+        match out_dest {
+            .Some(dest) => {
+                let url_val = if !vals.is_empty() {
+                    vals[0u64].clone()
+                } else if piped_in is .Some(pv) {
+                    pv.clone()
+                } else {
+                    Value.Str("".clone())
+                }
+                let dl_vals: Vec<Value> = [url_val, Value.Str(dest.clone())]
+                return ev.eval_http_download_op(dl_vals, .None, dl_opts)?
+            },
+            .None => (),
+        }
     }
     let method = if name == "http-get" {
         "GET".clone()

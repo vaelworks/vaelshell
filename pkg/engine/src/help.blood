@@ -84,7 +84,7 @@ pub fn all_std_modules() -> Vec<str> {
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
-        "fs", "regex", "http", "env", "checksum", "archive",
+        "fs", "regex", "http", "env", "checksum", "archive", "process", "net",
     ]
 }
 
@@ -195,6 +195,12 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "env" {
         return ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend"]
     }
+    if mod_name == "process" {
+        return ["process-list", "process-start", "process-kill", "process-exists"]
+    }
+    if mod_name == "net" {
+        return ["ping"]
+    }
     []
 }
 
@@ -217,6 +223,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "map", "reduce", "sort-by", "unique", "keys", "values",
         "reverse", "flatten", "take", "skip",
         "on-exit",
+        "start", "open",
     ]
 }
 
@@ -674,6 +681,66 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
             builtin_param_record("max-redirects", "long", [], false, -1i64, true, "maximum redirects to follow (default 5; HTTPS->HTTP downgrades refused)"),
         ]
     }
+    if name == "http-get" {
+        return [
+            builtin_param_record("url", "string", [], true, 0i64, false, "http:// or https:// URL to fetch (piped input binds here)"),
+            builtin_param_record("out", "string", ["o"], false, -1i64, true, "destination file: download to this path via the native download implementation instead of returning the body"),
+            builtin_param_record("progress", "bool", [], false, -1i64, true, "show a progress line on stderr when downloading to --out"),
+            builtin_param_record("no-progress", "bool", [], false, -1i64, true, "suppress the progress line when downloading to --out"),
+            builtin_param_record("resume", "bool", [], false, -1i64, true, "--out only: resume from <dest>.part via HTTP Range when present"),
+            builtin_param_record("checksum", "string", [], false, -1i64, true, "--out only: expected hex digest verified before the file is moved into place"),
+            builtin_param_record("algo", "string", [], false, -1i64, true, "--out only: checksum algorithm (default sha256)"),
+            builtin_param_record("headers", "record", [], false, -1i64, true, "extra request headers"),
+            builtin_param_record("timeout", "duration", [], false, -1i64, true, "request timeout"),
+            builtin_param_record("max-redirects", "long", [], false, -1i64, true, "--out only: maximum redirects to follow (default 5; HTTPS->HTTP downgrades refused)"),
+        ]
+    }
+    if name == "process-list" {
+        return [
+            builtin_param_record("filter", "string", [], false, -1i64, true, "case-insensitive substring or glob filter matched against name and cmd"),
+        ]
+    }
+    if name == "process-start" {
+        return [
+            builtin_param_record("cmd", "string", [], false, 0i64, false, "command to spawn"),
+            builtin_param_record("args", "string", [], true, 1i64, true, "arguments for the command (rest positionals)"),
+            builtin_param_record("detached", "bool", [], false, -1i64, true, "start detached so the process survives shell exit (own session)"),
+            builtin_param_record("nohup", "bool", [], false, -1i64, true, "alias of --detached (survives shell exit)"),
+            builtin_param_record("wait", "bool", [], false, -1i64, true, "wait for the process and include its exit code"),
+            builtin_param_record("cwd", "string", [], false, -1i64, true, "working directory for the child"),
+            builtin_param_record("env", "record", [], false, -1i64, true, "extra environment variables for the child"),
+            builtin_param_record("stdout", "string", [], false, -1i64, true, "redirect the child's stdout to this file"),
+            builtin_param_record("stderr", "string", [], false, -1i64, true, "redirect the child's stderr to this file"),
+        ]
+    }
+    if name == "process-kill" {
+        return [
+            builtin_param_record("pid", "long", [], true, 0i64, false, "process id to signal (piped input binds here)"),
+            builtin_param_record("signal", "string", [], false, -1i64, true, "TERM (default), KILL, INT, or HUP"),
+            builtin_param_record("force", "bool", [], false, -1i64, true, "implies KILL (SIGKILL on Unix, taskkill /F on Windows)"),
+        ]
+    }
+    if name == "process-exists" {
+        return [
+            builtin_param_record("pid", "long", [], true, 0i64, false, "process id to test (piped input binds here)"),
+        ]
+    }
+    if name == "ping" {
+        return [
+            builtin_param_record("host", "string", [], true, 0i64, false, "hostname or IP to ping (piped input binds here; no whitespace, NUL, or leading '-')"),
+            builtin_param_record("count", "long", ["c"], false, -1i64, true, "number of echo requests (default 4)"),
+            builtin_param_record("timeout", "duration", [], false, -1i64, true, "per-reply timeout (default 2s)"),
+        ]
+    }
+    if name == "start" || name == "open" {
+        return [
+            builtin_param_record("target", "string", [], true, 0i64, false, "file, directory, URL (http/https/mailto/file), or command/app to start (piped input binds here)"),
+            builtin_param_record("args", "string", [], false, 1i64, true, "trailing arguments for an executable target"),
+            builtin_param_record("edit", "bool", ["e"], false, -1i64, true, "open the target in an editor ($$VISUAL, then $$EDITOR, then the OS default)"),
+            builtin_param_record("wait", "bool", ["w"], false, -1i64, true, "wait for the launched process/editor to exit"),
+            builtin_param_record("cwd", "string", [], false, -1i64, true, "working directory for an executable target"),
+        ]
+    }
     if name == "env-get" {
         return [
             builtin_param_record("name", "string", [], false, 0i64, false, "variable name ([A-Za-z_][A-Za-z0-9_]*)"),
@@ -714,7 +781,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" {
         return "bool"
     }
     if name == "checksum-verify" {
@@ -723,8 +790,11 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "checksum-file" || name == "checksum-create" {
         return "string"
     }
-    if name == "checksum-verify-file" || name == "archive-extract" || name == "archive-create" || name == "http-download" {
+    if name == "checksum-verify-file" || name == "archive-extract" || name == "archive-create" || name == "http-download" || name == "process-start" || name == "ping" || name == "start" || name == "open" {
         return "record"
+    }
+    if name == "process-list" {
+        return "list"
     }
     if name == "archive-list" {
         return "list"
@@ -963,7 +1033,7 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
-    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive")
+    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net")
     lines.push("OS Modules (top-level imports):")
     lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
@@ -1091,7 +1161,14 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "regex-find-all" { return .Some("regex-find-all <pattern> <text> — All non-overlapping matches (std/regex).") }
     if name == "regex-replace" { return .Some("regex-replace <pattern> <text> <replacement> [--all] — Replace first (or all) matches (std/regex).") }
     if name == "regex-split" { return .Some("regex-split <pattern> <text> — Split text on matches (std/regex).") }
-    if name == "http-get" { return .Some("http-get <url> [--headers <record>] — GET over native Blood http (https via tls.Tls); {status, body, ok} record (std/http).") }
+    if name == "http-get" { return .Some("http-get <url> [--headers <record>] [--out <dest>|-o <dest>] [--progress|--no-progress] [--resume] [--checksum <hex>] [--algo <a>] [--timeout <dur>] [--max-redirects <n>] — GET over native Blood http (https via tls.Tls); {status, body, ok} record, or with --out/-o the native download record {status, bytes, path, resumed, ok} (std/http).") }
+    if name == "process-list" { return .Some("process-list [--filter <glob>] — List host processes as [{pid, ppid, name, cmd, user}]; reads /proc directly on Linux (zero subprocesses, ps fallback), ps on macOS, tasklist on Windows (std/process).") }
+    if name == "process-start" { return .Some("process-start <cmd> [args...] [--detached|--nohup] [--wait] [--cwd <dir>] [--env <record>] [--stdout <file>] [--stderr <file>] — Spawn a process; {pid, detached} record (plus code with --wait) (std/process).") }
+    if name == "process-kill" { return .Some("process-kill <pid> [--signal TERM|KILL|INT|HUP] [--force] — Signal a process (SIGKILL/taskkill /F with --force); returns bool (std/process).") }
+    if name == "process-exists" { return .Some("process-exists <pid> — True when the pid is a live process (/proc check on Linux, kill -0 on macOS, tasklist on Windows) (std/process).") }
+    if name == "ping" { return .Some("ping <host> [--count <n>] [--timeout <dur>] — Structured OS ping {host, transmitted, received, loss_percent, min_ms, avg_ms, max_ms, ok, rtts} (std/net).") }
+    if name == "start" { return .Some("start <target> [args...] [-e|--edit] [-w|--wait] [--cwd <dir>] — Open a URL/file/directory with the OS opener (xdg-open/open/cmd start), spawn a command/app detached, or with -e edit the target in $$VISUAL/$$EDITOR (global; alias: open).") }
+    if name == "open" { return .Some("open <target> [args...] [-e|--edit] [-w|--wait] [--cwd <dir>] — Alias of start: OS-open a URL/file/directory, spawn a command/app, or edit with -e (global).") }
     if name == "http-post" { return .Some("http-post <url> <body> [--headers <record>] [--content-type <ct>] — POST over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
     if name == "http-request" { return .Some("http-request <method> <url> [--body <body>] [--headers <record>] — Arbitrary HTTP method over native Blood http (https via tls.Tls); {status, body, ok} (std/http).") }
     if name == "http-download" { return .Some("http-download <url> <dest> [--progress|--no-progress] [--resume] [--checksum <hex>] [--algo <a>] [--headers <record>] [--timeout <dur>] [--max-redirects <n>] — Download a file with native Blood http.Client (never curl): redirects followed (HTTPS->HTTP downgrade refused), Range resume from <dest>.part, optional checksum verified before moving into place; {status, bytes, path, resumed, ok} (std/http).") }

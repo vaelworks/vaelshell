@@ -1,0 +1,1637 @@
+namespace vaelshell.engine
+
+// `std/process`, `std/net` (`ping`), and the global `start`/`open` builtins.
+//
+// `std/process` reads `/proc` directly on Linux (zero subprocesses, so it
+// works in minimal Alpine/musl containers) and falls back to `ps` there;
+// macOS uses `ps -eo pid=,ppid=,user=,comm=,args=`; Windows uses
+// `tasklist /FO CSV /NH` (with a PowerShell `Get-CimInstance Win32_Process`
+// fallback). Spawning uses `std.sys.spawn_io` (optionally `detached`, so
+// the child survives shell exit in its own session) and only falls back to
+// the capturing `neotales.exec` runner when the active `std.sys.Process`
+// layer cannot spawn natively (e.g. `std.sys.Process.Test` in unit tests,
+// which answers every command with an empty success). `ping` shells out to
+// the OS `ping` and parses its output into a structured record; the host
+// argument is strictly validated first (no whitespace/NUL/leading `-`) so
+// it can never be read as an option. `start`/`open` resolve their argv via
+// the pure `resolve_start_command` helper (unit-testable on every OS
+// without launching anything) and then spawn it the same way.
+
+/// Returns `true` for the `std/process` functions.
+pub fn is_process_builtin(name: str) -> bool {
+    name == "process-list" || name == "process-start" || name == "process-kill" || name == "process-exists"
+}
+
+/// Returns `true` for the `std/net` functions.
+pub fn is_net_builtin(name: str) -> bool {
+    name == "ping"
+}
+
+/// Returns `true` for the global `start` builtin and its `open` alias.
+pub fn is_start_builtin(name: str) -> bool {
+    name == "start" || name == "open"
+}
+
+// --- shared helpers ----------------------------------------------------------
+
+priv fn pn_fail(prefix: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "${prefix}: ${message}", trace: [] }
+}
+
+priv fn pn_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn pn_upper(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn pn_trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 0u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 0u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+/// Finds the byte offset of `needle` in `s` starting at `from`, if present.
+priv fn pn_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() || from > s.len() {
+        return .None
+    }
+    let last = s.len() - needle.len()
+    let i = from
+    while i <= last {
+        let matched = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pn_find(s: str, needle: str) -> Option<u64> {
+    pn_find_from(s.clone(), needle.clone(), 0u64)
+}
+
+/// Finds the last byte offset of `needle` in `s`, if present.
+priv fn pn_last_find(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() {
+        return .None
+    }
+    let last = s.len() - needle.len()
+    let mut_i = last + 1u64
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let matched = true
+        for j in 0..needle.len() {
+            if s.byte(mut_i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(mut_i)
+        }
+    }
+    .None
+}
+
+/// Reports whether `s` contains a NUL byte.
+priv fn pn_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a leading signed integer at `start`, skipping leading
+/// spaces/tabs (0 when there are no digits).
+priv fn pn_i64_at(s: str, start: u64) -> i64 {
+    let skip = start
+    while skip < s.len() && (s.byte(skip) == 32u8 || s.byte(skip) == 9u8) {
+        skip += 1u64
+    }
+    let neg = skip < s.len() && s.byte(skip) == 45u8
+    let mut_i = skip
+    if neg {
+        mut_i += 1u64
+    }
+    let val = 0i64
+    let any = false
+    while mut_i < s.len() {
+        let b = s.byte(mut_i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+        any = true
+        mut_i += 1u64
+    }
+    if !any {
+        return 0i64
+    }
+    if neg { -val } else { val }
+}
+
+/// Parses a leading decimal (digits with at most one `.`) at `start`,
+/// skipping leading spaces/tabs.
+priv fn pn_f64_at(s: str, start: u64) -> f64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i += 1u64
+    }
+    let start = i
+    let seen_dot = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            i += 1u64
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i <= start {
+        return 0.0
+    }
+    std.num.parse_f64(s[start..i].clone()) catch { std.Malformed { .. } => 0.0 }
+}
+
+/// Parses the number ending just before offset `end` (digits and `.`).
+priv fn pn_f64_before(s: str, end: u64) -> f64 {
+    let mut_i = end
+    while mut_i > 0u64 {
+        let b = s.byte(mut_i - 1u64)
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            mut_i -= 1u64
+        } else if b == 45u8 && mut_i - 1u64 > 0u64 {
+            // sign only counts at the very start of the number
+            break
+        } else {
+            break
+        }
+    }
+    pn_f64_at(s.clone(), mut_i)
+}
+
+/// Parses a whole string as a leading signed integer (0 when absent).
+priv fn pn_parse_long(s: str) -> i64 {
+    pn_i64_at(pn_trim(s.clone()), 0u64)
+}
+
+/// Splits `line` on runs of spaces/tabs, dropping empty fields.
+pub fn pn_split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_cur = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if has_cur {
+                out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+                cur.clear()
+                has_cur = false
+            }
+        } else {
+            cur.push_byte(b)
+            has_cur = true
+        }
+    }
+    if has_cur {
+        out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    }
+    out
+}
+
+priv fn pn_basename(path: str) -> str {
+    let p = pn_trim(path.clone())
+    let idx = 0i64
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            idx = i.to_i64() + 1i64
+        }
+    }
+    if idx <= 0i64 {
+        p.clone()
+    } else {
+        p[idx.to_u64()..p.len()].clone()
+    }
+}
+
+priv fn pn_opt_value(opts: Vec<(str, Value)>, key: str) -> Option<Value> {
+    for o in opts.clone() {
+        if o.0 == key {
+            return .Some(o.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn pn_opt_present(opts: Vec<(str, Value)>, key: str) -> bool {
+    pn_opt_value(opts.clone(), key.clone()).is_some()
+}
+
+/// True when `--key` is present and truthy; a bare `--key` flag arrives as
+/// `Bool(true)`, and strings like `"false"`/`"0"` read as false.
+priv fn pn_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
+    match pn_opt_value(opts.clone(), key.clone()) {
+        .Some(.Bool(b)) => b,
+        .Some(v) => {
+            let t = pn_lower(pn_trim(Value.to_text(v.clone())))
+            !(t == "false" || t == "0" || t == "no" || t == "off" || t.is_empty())
+        },
+        .None => false,
+    }
+}
+
+priv fn pn_opt_str(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    match pn_opt_value(opts.clone(), key.clone()) {
+        .Some(.Bool(_)) => .Some(""),
+        .Some(v) => .Some(Value.to_text(v)),
+        .None => .None,
+    }
+}
+
+priv fn pn_value_to_i64(v: Value) -> i64 {
+    match v.clone() {
+        .Long(n) => n,
+        .Double(f) => f.to_i64(),
+        .Duration(n) => n,
+        .Bool(b) => if b { 1i64 } else { 0i64 },
+        other => pn_parse_long(Value.to_text(other)),
+    }
+}
+
+/// Coerces a scalar `Value` to `f64` (0.0 when unparseable).
+pub fn pn_value_to_f64(v: Value) -> f64 {
+    match v.clone() {
+        .Double(f) => f,
+        .Long(n) => n.to_f64(),
+        .Duration(n) => n.to_f64(),
+        other => pn_f64_at(pn_trim(Value.to_text(other)), 0u64),
+    }
+}
+
+/// Reads a `long` field from a process/ping-style record value (0 when absent).
+pub fn pn_rec_long(rec: Value, key: str) -> i64 {
+    match rec {
+        .Record(m) => match m.lookup(key) {
+            .Some(.Long(n)) => n,
+            .Some(other) => pn_value_to_i64(other),
+            .None => 0i64,
+        },
+        _ => 0i64,
+    }
+}
+
+/// Reads a `string` field from a record value (`""` when absent).
+pub fn pn_rec_str(rec: Value, key: str) -> str {
+    match rec {
+        .Record(m) => match m.lookup(key) {
+            .Some(.Str(s)) => s.clone(),
+            .Some(other) => Value.to_text(other),
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+/// Reads a `double` field from a record value (0.0 when absent).
+pub fn pn_rec_double(rec: Value, key: str) -> f64 {
+    match rec {
+        .Record(m) => match m.lookup(key) {
+            .Some(v) => pn_value_to_f64(v),
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Reads a `bool` field from a record value (false when absent).
+pub fn pn_rec_bool(rec: Value, key: str) -> bool {
+    match rec {
+        .Record(m) => match m.lookup(key) {
+            .Some(.Bool(b)) => b,
+            .Some(v) => Value.is_truthy(v.clone()),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Reads a `list` field from a record value (empty when absent).
+pub fn pn_rec_list(rec: Value, key: str) -> Vec<Value> {
+    match rec {
+        .Record(m) => match m.lookup(key) {
+            .Some(.List(xs)) => xs.clone(),
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+/// Builds one `{ pid, ppid, name, cmd, user }` process record.
+pub fn pn_process_record(pid: i64, ppid: i64, name: str, cmd: str, user: str) -> Value {
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("pid", Value.Long(pid))
+    rec.insert("ppid", Value.Long(ppid))
+    rec.insert("name", Value.Str(name.clone()))
+    rec.insert("cmd", Value.Str(cmd.clone()))
+    rec.insert("user", Value.Str(user.clone()))
+    Value.Record(rec)
+}
+
+/// Sorts process records ascending by `pid`.
+priv fn pn_sort_by_pid(records: Vec<Value>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for r in records.clone() {
+        out.push(r.clone())
+    }
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let key_pid = pn_rec_long(key.clone(), "pid")
+        let mut_j = i
+        while mut_j > 0u64 && pn_rec_long(out[mut_j - 1u64].clone(), "pid") > key_pid {
+            out[mut_j] = out[mut_j - 1u64].clone()
+            mut_j -= 1u64
+        }
+        out[mut_j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Reports whether `rec` matches the `process-list --filter` pattern:
+/// a glob (`*`/`?`) match against `name` or `cmd` when the pattern
+/// contains glob characters, otherwise a case-insensitive substring test.
+pub fn pn_process_matches(rec: Value, filter: str) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    let name = pn_rec_str(rec.clone(), "name")
+    let cmd = pn_rec_str(rec.clone(), "cmd")
+    let pat = pn_lower(filter.clone())
+    if pat.contains("*") || pat.contains("?") {
+        return glob_match(pat.clone(), pn_lower(name.clone())) || glob_match(pat.clone(), pn_lower(cmd.clone()))
+    }
+    pn_lower(name.clone()).contains(pat.clone()) || pn_lower(cmd.clone()).contains(pat.clone())
+}
+
+priv fn pn_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Option<str> = try { Option.Some(std.sys.Fs.read_text(path.clone())?) } catch {
+        _ => Option.None,
+    }
+    got
+}
+
+priv fn pn_read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch {
+        _ => Option.None,
+    }
+    got
+}
+
+/// Runs `argv` capturing stdout+stderr text (non-zero exit is data, not a
+/// failure). Returns `.None` only when the command cannot be spawned.
+priv fn pn_run_capture(argv: Vec<str>, env_map: Map<str, str>, cwd: str, timeout_ms: i64) -> Option<(i64, str)> needs { std.sys.Process } {
+    if argv.is_empty() {
+        return .None
+    }
+    let cmd = neotales.exec.Command.new(argv[0u64].clone()).args(pn_tail(argv.clone())).env_clear()
+    for k in env_map.keys_view() {
+        match env_map.lookup(k.clone()) {
+            .Some(v) => {
+                cmd = cmd.env(k.clone(), v.clone())
+            },
+            .None => (),
+        }
+    }
+    if !cwd.is_empty() {
+        cmd = cmd.cwd(cwd.clone())
+    }
+    if timeout_ms > 0i64 {
+        cmd = cmd.timeout_ms(timeout_ms.to_u64())
+    }
+    let got: Option<neotales.exec.Output> = try { Option.Some(cmd.output()?) } catch {
+        _ => Option.None,
+    }
+    match got {
+        .Some(out) => {
+            let text = out.text()
+            let err_text = out.error_text()
+            .Some((out.code.to_i64(), "${text}${err_text}"))
+        },
+        .None => .None,
+    }
+}
+
+priv fn pn_tail(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..argv.len() {
+        out.push(argv[i].clone())
+    }
+    out
+}
+
+/// Spawns `prog` with `args`, honoring `cwd`, an exact environment
+/// (`env_map` overlaid with `extra_env`), optional stdout/stderr files,
+/// detached (own session) spawning, and waiting. Returns
+/// `(pid, exit_code_if_waited)`. When the active process layer cannot
+/// spawn natively (deterministic test layers), falls back to the
+/// capturing runner, which those layers answer with an empty success.
+priv fn pn_spawn(
+    prog: str,
+    args: Vec<str>,
+    cwd: str,
+    env_map: Map<str, str>,
+    extra_env: Vec<(str, str)>,
+    stdout_path: str,
+    stderr_path: str,
+    detached: bool,
+    wait: bool,
+    inherit_stdio: bool,
+    timeout_ms: i64,
+) -> (i64, Option<i64>) needs { std.sys.Process } fails { VshError } {
+    let env_entries: Vec<str> = []
+    for k in env_map.keys_view() {
+        match env_map.lookup(k.clone()) {
+            .Some(v) => {
+                if !k.is_empty() && !k.contains("=") && !pn_has_nul(v) {
+                    env_entries.push("${k}=${v}")
+                }
+            },
+            .None => (),
+        }
+    }
+    for pair in extra_env.clone() {
+        if !pair.0.is_empty() && !pair.0.contains("=") && !pn_has_nul(pair.1.clone()) {
+            env_entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    if std.sys.allows_native_spawn() {
+        let sc = std.sys.command(prog.clone())
+        for a in args.clone() {
+            std.sys.arg(mut sc, a.clone())
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut sc, cwd.clone())
+        }
+        sc.env = .Some(env_entries.clone())
+        if timeout_ms > 0i64 {
+            sc.timeout_ns = timeout_ms.to_u64() * 1000000u64
+        }
+        let sopts = std.sys.SpawnOptions.piped()
+        sopts.stdin = if inherit_stdio { std.sys.StdinMode.Inherit } else { std.sys.StdinMode.Null }
+        if !stdout_path.is_empty() {
+            sopts.stdout = std.sys.Stream.File { path: stdout_path.clone(), append: false }
+        } else if inherit_stdio {
+            sopts.stdout = std.sys.Stream.Inherit
+        } else if wait {
+            sopts.stdout = std.sys.Stream.Capture
+        } else {
+            sopts.stdout = std.sys.Stream.Null
+        }
+        if !stderr_path.is_empty() {
+            sopts.stderr = std.sys.Stream.File { path: stderr_path.clone(), append: false }
+        } else if inherit_stdio {
+            sopts.stderr = std.sys.Stream.Inherit
+        } else if wait {
+            sopts.stderr = std.sys.Stream.Capture
+        } else {
+            sopts.stderr = std.sys.Stream.Null
+        }
+        if detached {
+            sopts.detached = true
+        }
+        let spawned: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(sc.clone(), sopts.clone())?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound {
+                    fail .RuntimeError { code: 127i64, message: "command not found: '${prog}'", trace: [] }
+                }
+                fail .RuntimeError { code: 1i64, message: "failed to start '${prog}'", trace: [] }
+            },
+        }
+        let child = match spawned {
+            .Some(c) => c,
+            .None => fail .RuntimeError { code: 1i64, message: "failed to start '${prog}'", trace: [] },
+        }
+        let pid_before = child.pid().to_i64()
+        if wait {
+            let exit_opt: Option<std.sys.Exit> = try { Option.Some(child.wait()?) } catch {
+                std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "'${prog}' failed while waiting", trace: [] },
+            }
+            let code = match exit_opt {
+                .Some(std.sys.Exit.Code { code: c }) => c.to_i64(),
+                .Some(std.sys.Exit.Signal { number: n }) => 128i64 + n.to_i64(),
+                _ => -1i64,
+            }
+            return (pid_before, .Some(code))
+        }
+        let detach_result = child.detach()
+        return match detach_result {
+            .Ok(p) => {
+                let pid = p.to_i64()
+                (if pid != 0i64 { pid } else { pid_before }, Option.None)
+            },
+            .Err(de) => {
+                let std.sys.IoDetachError { child: err_child, error: _detach_err } = move de
+                err_child.abort()
+                fail .RuntimeError { code: 1i64, message: "failed to detach '${prog}'", trace: [] }
+            },
+        }
+    }
+    // Fallback for process layers that cannot spawn natively (test layers):
+    // the capturing runner answers with a deterministic empty success.
+    let cmd = neotales.exec.Command.new(prog.clone()).args(args.clone()).env_clear()
+    for entry in env_entries.clone() {
+        match pn_find(entry.clone(), "=") {
+            .Some(eq) => {
+                cmd = cmd.env(entry[0u64..eq].clone(), entry[(eq + 1u64)..entry.len()].clone())
+            },
+            .None => (),
+        }
+    }
+    if !cwd.is_empty() {
+        cmd = cmd.cwd(cwd.clone())
+    }
+    if timeout_ms > 0i64 {
+        cmd = cmd.timeout_ms(timeout_ms.to_u64())
+    }
+    let got: Option<neotales.exec.Output> = try { Option.Some(cmd.output()?) } catch {
+        _ => Option.None,
+    }
+    match got {
+        .Some(out) => {
+            let pid_fb = std.sys.Process.pid().to_i64()
+            if wait {
+                (pid_fb, .Some(out.code.to_i64()))
+            } else {
+                (pid_fb, .None)
+            }
+        },
+        .None => fail .RuntimeError { code: 127i64, message: "command not found: '${prog}'", trace: [] },
+    }
+}
+
+priv fn pn_join_argv(argv: Vec<str>) -> str {
+    std.text.join(argv.clone(), " ")
+}
+
+priv fn pn_fail_no_exec(op: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled (${op})", trace: [] }
+}
+
+// --- process-list parsers ----------------------------------------------------
+
+/// Parses `ps -eo pid=,ppid=,user=,comm=,args=` output into process
+/// records `{ pid, ppid, name, cmd, user }` (sorted by pid).
+pub fn parse_ps_output(text: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.is_empty() {
+            continue
+        }
+        let toks = pn_split_ws(ln.clone())
+        if toks.len() < 4u64 {
+            continue
+        }
+        let pid = pn_parse_long(toks[0u64].clone())
+        if pid <= 0i64 {
+            continue
+        }
+        let ppid = pn_parse_long(toks[1u64].clone())
+        let user = toks[2u64].clone()
+        let comm = toks[3u64].clone()
+        let name = pn_basename(comm.clone())
+        let cmd = if toks.len() > 4u64 {
+            let rest: Vec<str> = []
+            for i in 4..toks.len() {
+                rest.push(toks[i].clone())
+            }
+            std.text.join(rest, " ")
+        } else {
+            comm.clone()
+        }
+        out.push(pn_process_record(pid, ppid, name.clone(), cmd.clone(), user.clone()))
+    }
+    pn_sort_by_pid(out)
+}
+
+/// Splits one CSV line respecting double quotes (`""` is an escaped quote).
+priv fn pn_split_csv_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_quotes {
+            if b == 34u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 34u8 {
+                    cur.push_byte(34u8)
+                    i += 2u64
+                } else {
+                    in_quotes = false
+                    i += 1u64
+                }
+            } else {
+                cur.push_byte(b)
+                i += 1u64
+            }
+        } else if b == 34u8 {
+            in_quotes = true
+            i += 1u64
+        } else if b == 44u8 {
+            out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+            cur.clear()
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    out
+}
+
+/// Parses Windows `tasklist /FO CSV /NH` output into process records
+/// (`ppid` is 0 and `user` is `""`: tasklist exposes neither; `cmd` is the
+/// image name, matching `name`).
+pub fn parse_tasklist_csv(text: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.is_empty() {
+            continue
+        }
+        let fields = pn_split_csv_line(ln.clone())
+        if fields.len() < 2u64 {
+            continue
+        }
+        let pid = pn_parse_long(fields[1u64].clone())
+        if pid <= 0i64 {
+            continue
+        }
+        let name = pn_trim(fields[0u64].clone())
+        out.push(pn_process_record(pid, 0i64, name.clone(), name.clone(), ""))
+    }
+    pn_sort_by_pid(out)
+}
+
+/// Parses `pid|ppid|name|commandline` lines (the PowerShell
+/// `Get-CimInstance Win32_Process` fallback shape) into process records.
+pub fn parse_ps_pipe_output(text: str) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for raw_ln in text.lines() {
+        let ln = raw_ln.clone()
+        if pn_trim(ln.clone()).is_empty() {
+            continue
+        }
+        let parts = ln.split("|")
+        if parts.len() < 4u64 {
+            continue
+        }
+        let pid = pn_parse_long(parts[0u64].clone())
+        if pid <= 0i64 {
+            continue
+        }
+        let ppid = pn_parse_long(parts[1u64].clone())
+        let name = pn_trim(parts[2u64].clone())
+        let cmd_parts: Vec<str> = []
+        for i in 3..parts.len() {
+            cmd_parts.push(parts[i].clone())
+        }
+        let cmd = pn_trim(std.text.join(cmd_parts, "|"))
+        out.push(pn_process_record(pid, ppid, name.clone(), if cmd.is_empty() { name } else { cmd }, ""))
+    }
+    pn_sort_by_pid(out)
+}
+
+/// Maps uid strings to login names from `/etc/passwd` content.
+priv fn pn_passwd_users(text: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for raw_ln in text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.is_empty() || ln.starts_with("#") {
+            continue
+        }
+        let fields = ln.split(":")
+        if fields.len() >= 3u64 {
+            let uid = pn_trim(fields[2u64].clone())
+            let name = pn_trim(fields[0u64].clone())
+            if !uid.is_empty() && !name.is_empty() {
+                m.insert(uid.clone(), name.clone())
+            }
+        }
+    }
+    m
+}
+
+/// Parses one `/proc/<pid>` entry from its `stat`, `cmdline`, and `status`
+/// contents. `user` is the already-resolved login name (or uid string).
+/// Returns `.None` for malformed `stat` content.
+pub fn parse_proc_pid_files(pid: i64, stat_text: str, cmdline_text: str, status_text: str, user: str) -> Option<Value> {
+    let open = match pn_find(stat_text.clone(), "(") {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    // `comm` may itself contain parentheses/spaces; the ppid is the second
+    // field after the LAST `)` (everything after it is ` state ppid ...`).
+    let last_close = match pn_last_find(stat_text.clone(), ")") {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if last_close <= open {
+        return .None
+    }
+    let comm = stat_text[(open + 1u64)..last_close].clone()
+    let tail_toks = pn_split_ws(stat_text[(last_close + 1u64)..stat_text.len()].clone())
+    let ppid = if tail_toks.len() >= 2u64 { pn_parse_long(tail_toks[1u64].clone()) } else { 0i64 }
+    let status_name = ""
+    for raw_ln in status_text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.starts_with("Name:") {
+            status_name = pn_trim(ln[5u64..ln.len()].clone())
+            break
+        }
+    }
+    let name = if !status_name.is_empty() { status_name.clone() } else { comm.clone() }
+    let cmd_trimmed = pn_trim(cmdline_text.clone())
+    let cmd = if !cmd_trimmed.is_empty() { cmd_trimmed } else { name.clone() }
+    .Some(pn_process_record(pid, ppid, name.clone(), cmd.clone(), user.clone()))
+}
+
+/// Reads a Linux `/proc` process table (zero subprocesses). Returns
+/// `.None` when `/proc` is unavailable so the caller can fall back to `ps`.
+priv fn pn_list_from_proc() -> Option<Vec<Value>> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list("/proc")?) } catch {
+        _ => Option.None,
+    }
+    let list = match entries {
+        .Some(es) => es,
+        .None => return .None,
+    }
+    let passwd_text = pn_read_text_opt("/etc/passwd".clone()) ?? ""
+    let users = pn_passwd_users(passwd_text.clone())
+    let out: Vec<Value> = []
+    for e in list.clone() {
+        let pid = pn_parse_long(e.name.clone())
+        if pid <= 0i64 || e.name != "${pid}" {
+            continue
+        }
+        let stat_text = match pn_read_text_opt("/proc/${pid}/stat") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let cmdline_bytes = pn_read_bytes_opt("/proc/${pid}/cmdline") ?? []
+        let cmd_bytes: Vec<u8> = []
+        for b in cmdline_bytes.clone() {
+            cmd_bytes.push(if b == 0u8 { 32u8 } else { b })
+        }
+        let cmdline_text = std.text.from_utf8_lossy(cmd_bytes.clone())
+        let status_text = pn_read_text_opt("/proc/${pid}/status") ?? ""
+        let uid = pn_proc_status_uid(status_text.clone())
+        let user = match users.lookup(uid.clone()) {
+            .Some(u) => u.clone(),
+            .None => uid.clone(),
+        }
+        match parse_proc_pid_files(pid, stat_text.clone(), cmdline_text.clone(), status_text.clone(), user.clone()) {
+            .Some(rec) => out.push(rec),
+            .None => (),
+        }
+    }
+    .Some(pn_sort_by_pid(out))
+}
+
+priv fn pn_proc_status_uid(status_text: str) -> str {
+    for raw_ln in status_text.lines() {
+        let ln = pn_trim(raw_ln.clone())
+        if ln.starts_with("Uid:") {
+            let toks = pn_split_ws(ln.clone())
+            if toks.len() >= 2u64 {
+                return toks[1u64].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Lists host processes for the current OS (Linux `/proc` first, then the
+/// platform tool). Honors `--no-exec` by only using the zero-subprocess
+/// Linux path. Returns `.None` only when no listing could be produced.
+priv fn pn_list_processes(env_map: Map<str, str>, timeout_ms: i64, allow_subprocess: bool) -> Option<Vec<Value>> needs { std.sys.Fs, std.sys.Process } {
+    let os_name = os_host_name()
+    if os_name == "linux" {
+        match pn_list_from_proc() {
+            .Some(recs) => return .Some(recs),
+            .None => (),
+        }
+        if !allow_subprocess {
+            return .None
+        }
+        let got = pn_run_capture(["ps".clone(), "-eo".clone(), "pid=,ppid=,user=,comm=,args=".clone()], env_map.clone(), "".clone(), timeout_ms)
+        return match got {
+            .Some(pair) => .Some(parse_ps_output(pair.1.clone())),
+            .None => .None,
+        }
+    }
+    if !allow_subprocess {
+        return .None
+    }
+    if os_name == "macos" {
+        let got = pn_run_capture(["ps".clone(), "-eo".clone(), "pid=,ppid=,user=,comm=,args=".clone()], env_map.clone(), "".clone(), timeout_ms)
+        return match got {
+            .Some(pair) => .Some(parse_ps_output(pair.1.clone())),
+            .None => .None,
+        }
+    }
+    if os_name == "windows" {
+        let got = pn_run_capture(["tasklist".clone(), "/FO".clone(), "CSV".clone(), "/NH".clone()], env_map.clone(), "".clone(), timeout_ms)
+        match got {
+            .Some(pair) => {
+                if pair.0 == 0i64 && !pn_trim(pair.1.clone()).is_empty() {
+                    return .Some(parse_tasklist_csv(pair.1.clone()))
+                }
+            },
+            .None => (),
+        }
+        let ps_argv: Vec<str> = [
+            "powershell".clone(),
+            "-NoProfile".clone(),
+            "-Command".clone(),
+            r#"Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)|$($_.CommandLine)" }"#.clone(),
+        ]
+        let got2 = pn_run_capture(ps_argv, env_map.clone(), "".clone(), timeout_ms)
+        return match got2 {
+            .Some(pair2) => .Some(parse_ps_pipe_output(pair2.1.clone())),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+/// Reports whether a `/proc/<pid>/stat` line describes a zombie (state
+/// field `Z` after the closing paren of `comm`, which may contain spaces).
+pub fn pn_proc_stat_is_zombie(stat_text: str) -> bool {
+    match pn_last_find(stat_text.clone(), ")") {
+        .Some(close) => {
+            let toks = pn_split_ws(stat_text[(close + 1u64)..stat_text.len()].clone())
+            !toks.is_empty() && toks[0u64].clone() == "Z"
+        },
+        .None => false,
+    }
+}
+
+/// `kill(pid, 0)` existence probe through the process service
+/// (`EPERM` still means the process exists).
+priv fn pn_kill0_exists(pid: i64) -> bool needs { std.sys.Process } {
+    let ok: Option<()> = try { std.sys.Process.kill(pid.to_u64(), 0i32)?; Option.Some(()) } catch {
+        std.os.Errno { code } => if code == 1i32 { Option.Some(()) } else { Option.None },
+    }
+    ok.is_some()
+}
+
+/// Reports whether `pid` is a live process on this host.
+priv fn pn_pid_exists(env_map: Map<str, str>, timeout_ms: i64, pid: i64, allow_subprocess: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 0i64 {
+        return false
+    }
+    let os_name = os_host_name()
+    if os_name == "linux" {
+        let proc_ex = std.sys.Fs.exists("/proc".clone()) catch { std.sys.IoError { .. } => false }
+        if proc_ex {
+            let pid_ex = std.sys.Fs.exists("/proc/${pid}") catch { std.sys.IoError { .. } => false }
+            if !pid_ex {
+                return false
+            }
+            // A zombie still has a `/proc/<pid>` entry but is not alive.
+            match pn_read_text_opt("/proc/${pid}/stat") {
+                .Some(stat_text) => {
+                    return !pn_proc_stat_is_zombie(stat_text.clone())
+                },
+                .None => return true,
+            }
+        }
+        return pn_kill0_exists(pid)
+    }
+    if os_name == "macos" {
+        return pn_kill0_exists(pid)
+    }
+    if os_name == "windows" {
+        if !allow_subprocess {
+            return false
+        }
+        let got = pn_run_capture(
+            ["tasklist".clone(), "/FI".clone(), "PID eq ${pid}".clone(), "/NH".clone(), "/FO".clone(), "CSV".clone()],
+            env_map.clone(),
+            "".clone(),
+            timeout_ms,
+        )
+        return match got {
+            .Some(pair) => {
+                let mut_found = false
+                for raw_ln in pair.1.lines() {
+                    let fields = pn_split_csv_line(pn_trim(raw_ln.clone()))
+                    if fields.len() >= 2u64 && pn_parse_long(fields[1u64].clone()) == pid {
+                        mut_found = true
+                    }
+                }
+                mut_found
+            },
+            .None => false,
+        }
+    }
+    pn_kill0_exists(pid)
+}
+
+/// Maps a signal name (`TERM`/`KILL`/`INT`/`HUP`, optional `SIG` prefix)
+/// to its Unix signal number.
+pub fn pn_signal_number(sig: str) -> Option<i64> {
+    let up = pn_upper(pn_trim(sig.clone()))
+    let name = if up.starts_with("SIG") { up[3u64..up.len()].clone() } else { up.clone() }
+    if name == "HUP" {
+        return .Some(1i64)
+    }
+    if name == "INT" {
+        return .Some(2i64)
+    }
+    if name == "KILL" {
+        return .Some(9i64)
+    }
+    if name == "TERM" {
+        return .Some(15i64)
+    }
+    .None
+}
+
+priv fn pn_pid_arg(vals: Vec<Value>, piped_in: Option<Value>) -> i64 {
+    if !vals.is_empty() {
+        match vals[0u64].clone() {
+            .Record(m) => match m.lookup("pid") {
+                .Some(v) => return pn_value_to_i64(v),
+                .None => (),
+            },
+            v => return pn_value_to_i64(v),
+        }
+    }
+    match piped_in {
+        .Some(.Record(m)) => match m.lookup("pid") {
+            .Some(v) => pn_value_to_i64(v),
+            .None => 0i64,
+        },
+        .Some(v) => pn_value_to_i64(v),
+        .None => 0i64,
+    }
+}
+
+// --- std/process dispatch -----------------------------------------------------
+
+/// Evaluates a `std/process` function (`process-list`, `process-start`,
+/// `process-kill`, `process-exists`) in call or command/pipeline form,
+/// honoring `--no-exec` and `--dry-run`.
+pub fn Evaluator.eval_process_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    if name == "process-list" {
+        let filter = pn_opt_str(opts.clone(), "filter") ?? ""
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] process-list\n")
+        }
+        // Reading the process table has no side effects; a subprocess is
+        // only needed off the Linux `/proc` path, so `--no-exec` (and
+        // `--dry-run`) restrict the listing to that path there.
+        let allow_sub = !ev.no_exec && !ev.dry_run
+        let listed = pn_list_processes(ev.env_vars.clone(), ev.timeout_ms, allow_sub)
+        let all = match listed {
+            .Some(recs) => recs,
+            .None => {
+                if ev.no_exec && os_host_name() != "linux" {
+                    fail pn_fail_no_exec(name.clone())
+                }
+                []
+            },
+        }
+        let out: Vec<Value> = []
+        for rec in all.clone() {
+            if pn_process_matches(rec.clone(), filter.clone()) {
+                out.push(rec.clone())
+            }
+        }
+        return Value.List(out)
+    }
+    if name == "process-exists" {
+        let pid = pn_pid_arg(vals.clone(), piped_in.clone())
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] process-exists ${pid}\n")
+        }
+        if pid <= 0i64 {
+            return Value.Bool(false)
+        }
+        let allow_sub = !ev.no_exec && !ev.dry_run
+        return Value.Bool(pn_pid_exists(ev.env_vars.clone(), ev.timeout_ms, pid, allow_sub))
+    }
+    if name == "process-kill" {
+        let pid = pn_pid_arg(vals.clone(), piped_in.clone())
+        if pid <= 0i64 {
+            fail pn_fail("std/process-kill", "pid must be a positive process id")
+        }
+        let force = pn_opt_truthy(opts.clone(), "force")
+        let sig_text = pn_opt_str(opts.clone(), "signal") ?? "TERM".clone()
+        let sig_name = if force {
+            "KILL".clone()
+        } else {
+            let up = pn_upper(pn_trim(sig_text.clone()))
+            if up.is_empty() { "TERM".clone() } else { up }
+        }
+        let signo = match pn_signal_number(sig_name.clone()) {
+            .Some(n) => n,
+            .None => fail pn_fail("std/process-kill", "unsupported signal '${sig_name}' (use TERM, KILL, INT, or HUP)"),
+        }
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] process-kill ${pid} (${sig_name})\n")
+            return Value.Bool(true)
+        }
+        if ev.no_exec {
+            fail pn_fail_no_exec(name.clone())
+        }
+        if os_host_name() == "windows" {
+            let argv: Vec<str> = ["taskkill".clone(), "/PID".clone(), "${pid}".clone()]
+            if force || sig_name == "KILL" {
+                argv.push("/F".clone())
+            }
+            let got = pn_run_capture(argv, ev.env_vars.clone(), "".clone(), ev.timeout_ms)
+            return Value.Bool(match got {
+                .Some(pair) => pair.0 == 0i64,
+                .None => false,
+            })
+        }
+        let ok: Option<()> = try { std.sys.Process.kill(pid.to_u64(), signo.to_i32())?; Option.Some(()) } catch {
+            std.os.Errno { .. } => Option.None,
+        }
+        return Value.Bool(ok.is_some())
+    }
+    // process-start
+    let cmd_text = if !vals.is_empty() {
+        Value.to_text(vals[0u64].clone())
+    } else if piped_in is .Some(pv) {
+        Value.to_text(pv.clone())
+    } else {
+        ""
+    }
+    if cmd_text.is_empty() {
+        fail pn_fail("std/process-start", "process-start requires a command")
+    }
+    let start_args: Vec<str> = []
+    for i in 1..vals.len() {
+        start_args.push(Value.to_text(vals[i].clone()))
+    }
+    let detached = pn_opt_truthy(opts.clone(), "detached") || pn_opt_truthy(opts.clone(), "nohup")
+    let wait = pn_opt_truthy(opts.clone(), "wait")
+    let cwd_opt = pn_opt_str(opts.clone(), "cwd") ?? ""
+    let stdout_opt = pn_opt_str(opts.clone(), "stdout") ?? ""
+    let stderr_opt = pn_opt_str(opts.clone(), "stderr") ?? ""
+    let extra_env: Vec<(str, str)> = []
+    match pn_opt_value(opts.clone(), "env") {
+        .Some(.Record(m)) => {
+            for k in m.keys_view() {
+                let v = m.lookup(k.clone()) ?? Value.Null
+                extra_env.push((k.clone(), Value.to_text(v.clone())))
+            }
+        },
+        .Some(.List(xs)) => {
+            for x in xs.clone() {
+                let t = Value.to_text(x.clone())
+                match pn_find(t.clone(), "=") {
+                    .Some(eq) => extra_env.push((t[0u64..eq].clone(), t[(eq + 1u64)..t.len()].clone())),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    let display_args = if start_args.is_empty() {
+        cmd_text.clone()
+    } else {
+        "${cmd_text} ${std.text.join(start_args.clone(), " ")}"
+    }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] process-start ${display_args}\n")
+        let dm: Map<str, Value> = Map.new()
+        dm.insert("pid", Value.Long(0i64))
+        dm.insert("detached", Value.Bool(detached && !wait))
+        if wait {
+            dm.insert("code", Value.Long(0i64))
+        }
+        return Value.Record(dm)
+    }
+    if ev.no_exec {
+        fail pn_fail_no_exec(name.clone())
+    }
+    let cwd_resolved = if cwd_opt.is_empty() { "".clone() } else { ev.resolve_user_path(cwd_opt.clone()) }
+    let stdout_resolved = if stdout_opt.is_empty() { "".clone() } else { ev.resolve_user_path(stdout_opt.clone()) }
+    let stderr_resolved = if stderr_opt.is_empty() { "".clone() } else { ev.resolve_user_path(stderr_opt.clone()) }
+    let spawn = pn_spawn(
+        cmd_text.clone(),
+        start_args.clone(),
+        cwd_resolved.clone(),
+        ev.env_vars.clone(),
+        extra_env.clone(),
+        stdout_resolved.clone(),
+        stderr_resolved.clone(),
+        detached && !wait,
+        wait,
+        false,
+        ev.timeout_ms,
+    )?
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("pid", Value.Long(spawn.0))
+    rec.insert("detached", Value.Bool(detached && !wait))
+    match spawn.1 {
+        .Some(code) => rec.insert("code", Value.Long(code)),
+        .None => (),
+    }
+    Value.Record(rec)
+}
+
+// --- std/net: ping ------------------------------------------------------------
+
+/// Reports whether `host` is safe to pass to the OS `ping` command:
+/// non-empty, no whitespace or NUL, and no leading `-` (which would be
+/// read as an option — option injection).
+pub fn ping_host_valid(host: str) -> bool {
+    if host.is_empty() || host.starts_with("-") {
+        return false
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == 0u8 || b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds the OS `ping` argv for `count` probes with a per-reply timeout
+/// of `timeout_ms` milliseconds: Linux `ping -c <n> -W <sec> -- <host>`,
+/// macOS `ping -c <n> -t <sec> <host>`, Windows `ping -n <n> -w <ms> <host>`.
+pub fn ping_command_argv(os_name: str, host: str, count: i64, timeout_ms: i64) -> Vec<str> {
+    let n = if count < 1i64 { 1i64 } else { count }
+    let sec = (timeout_ms + 999i64) / 1000i64
+    let sec = if sec < 1i64 { 1i64 } else { sec }
+    let ms = if timeout_ms < 1i64 { 1000i64 } else { timeout_ms }
+    if os_name == "windows" {
+        return ["ping".clone(), "-n".clone(), "${n}".clone(), "-w".clone(), "${ms}".clone(), host.clone()]
+    }
+    if os_name == "macos" {
+        return ["ping".clone(), "-c".clone(), "${n}".clone(), "-t".clone(), "${sec}".clone(), host.clone()]
+    }
+    ["ping".clone(), "-c".clone(), "${n}".clone(), "-W".clone(), "${sec}".clone(), "--".clone(), host.clone()]
+}
+
+/// Extracts the integer immediately before the marker ` needle` (e.g.
+/// `", 4 received"`), or 0 when absent.
+priv fn pn_int_before_word(line: str, needle: str) -> i64 {
+    match pn_find(line.clone(), needle.clone()) {
+        .Some(pos) => {
+            let f = pn_f64_before(line.clone(), pos)
+            f.to_i64()
+        },
+        .None => 0i64,
+    }
+}
+
+/// Extracts the number right before a `%` on `line`, or `.None`.
+priv fn pn_loss_before_percent(line: str) -> Option<f64> {
+    match pn_find(line.clone(), "%") {
+        .Some(pos) => .Some(pn_f64_before(line.clone(), pos)),
+        .None => .None,
+    }
+}
+
+/// Parses OS `ping` output (Linux iputils, macOS/BSD, or Windows) into
+/// `{ host, transmitted, received, loss_percent, min_ms, avg_ms, max_ms,
+/// ok, rtts }`. RTT statistics prefer the printed summary line and fall
+/// back to the per-reply `time=` values.
+pub fn parse_ping_output(host: str, text: str) -> Value {
+    let transmitted = 0i64
+    let received = 0i64
+    let loss_opt: Option<f64> = .None
+    let rtts: Vec<Value> = []
+    let sum_min: Option<f64> = .None
+    let sum_avg: Option<f64> = .None
+    let sum_max: Option<f64> = .None
+    for raw_ln in text.lines() {
+        let ln = raw_ln.clone()
+        // Per-reply RTTs: `time=12.345 ms` (Linux/macOS), `time=12ms` or
+        // `time<1ms` (Windows).
+        let time_pos: Option<u64> = match pn_find(ln.clone(), "time=") {
+            .Some(p) => Option.Some(p + 5u64),
+            .None => match pn_find(ln.clone(), "time<") {
+                .Some(p) => Option.Some(p + 5u64),
+                .None => Option.None,
+            },
+        }
+        match time_pos {
+            .Some(tp) => {
+                if ln.contains("bytes from") || ln.contains("Reply from") || ln.contains("bytes=") {
+                    rtts.push(Value.Double(pn_f64_at(ln.clone(), tp)))
+                }
+            },
+            .None => (),
+        }
+        // Packet counts.
+        if ln.contains("packets transmitted") {
+            let toks = pn_split_ws(ln.clone())
+            if !toks.is_empty() {
+                transmitted = pn_parse_long(toks[0u64].clone())
+            }
+            // The received count leads the segment after the first comma:
+            // "N packets transmitted, M [packets] received, ..." (both the
+            // Linux and macOS shapes).
+            match pn_find(ln.clone(), ",") {
+                .Some(comma) => received = pn_parse_long(ln[(comma + 1u64)..ln.len()].clone()),
+                .None => received = pn_int_before_word(ln.clone(), " received".clone()),
+            }
+            match pn_loss_before_percent(ln.clone()) {
+                .Some(l) => loss_opt = .Some(l),
+                .None => (),
+            }
+        } else if ln.contains("Sent =") {
+            match pn_find(ln.clone(), "Sent =") {
+                .Some(p) => transmitted = pn_i64_at(ln.clone(), p + 6u64),
+                .None => (),
+            }
+            match pn_find(ln.clone(), "Received =") {
+                .Some(p) => received = pn_i64_at(ln.clone(), p + 10u64),
+                .None => (),
+            }
+            match pn_loss_before_percent(ln.clone()) {
+                .Some(l) => loss_opt = .Some(l),
+                .None => (),
+            }
+        }
+        // RTT summaries.
+        if ln.contains("min/avg/max") {
+            match pn_find(ln.clone(), "=") {
+                .Some(eq) => {
+                    let tail = pn_trim(ln[(eq + 1u64)..ln.len()].clone())
+                    let parts = tail.split("/")
+                    if parts.len() >= 3u64 {
+                        sum_min = .Some(pn_f64_at(pn_trim(parts[0u64].clone()), 0u64))
+                        sum_avg = .Some(pn_f64_at(pn_trim(parts[1u64].clone()), 0u64))
+                        sum_max = .Some(pn_f64_at(pn_trim(parts[2u64].clone()), 0u64))
+                    }
+                },
+                .None => (),
+            }
+        } else if ln.contains("Minimum =") {
+            match pn_find(ln.clone(), "Minimum =") {
+                .Some(p) => sum_min = .Some(pn_f64_at(ln.clone(), p + 9u64)),
+                .None => (),
+            }
+            match pn_find(ln.clone(), "Maximum =") {
+                .Some(p) => sum_max = .Some(pn_f64_at(ln.clone(), p + 9u64)),
+                .None => (),
+            }
+            match pn_find(ln.clone(), "Average =") {
+                .Some(p) => sum_avg = .Some(pn_f64_at(ln.clone(), p + 9u64)),
+                .None => (),
+            }
+        }
+    }
+    let loss_percent = match loss_opt {
+        .Some(l) => l,
+        .None => {
+            if transmitted > 0i64 {
+                100.0 * (transmitted - received).to_f64() / transmitted.to_f64()
+            } else {
+                0.0
+            }
+        },
+    }
+    let mut_min: f64 = 0.0
+    let mut_avg: f64 = 0.0
+    let mut_max: f64 = 0.0
+    match sum_min {
+        .Some(v) => mut_min = v,
+        .None => {
+            if !rtts.is_empty() {
+                let cur: f64 = -1.0
+                for r in rtts.clone() {
+                    let f = pn_value_to_f64(r.clone())
+                    if cur < 0.0 || f < cur {
+                        cur = f
+                    }
+                }
+                mut_min = cur
+            }
+        },
+    }
+    match sum_max {
+        .Some(v) => mut_max = v,
+        .None => {
+            if !rtts.is_empty() {
+                let cur: f64 = 0.0
+                for r in rtts.clone() {
+                    let f = pn_value_to_f64(r.clone())
+                    if f > cur {
+                        cur = f
+                    }
+                }
+                mut_max = cur
+            }
+        },
+    }
+    match sum_avg {
+        .Some(v) => mut_avg = v,
+        .None => {
+            if !rtts.is_empty() {
+                let total: f64 = 0.0
+                for r in rtts.clone() {
+                    total += pn_value_to_f64(r.clone())
+                }
+                mut_avg = total / rtts.len().to_f64()
+            }
+        },
+    }
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("host", Value.Str(host.clone()))
+    rec.insert("transmitted", Value.Long(transmitted))
+    rec.insert("received", Value.Long(received))
+    rec.insert("loss_percent", Value.Double(loss_percent))
+    rec.insert("min_ms", Value.Double(mut_min))
+    rec.insert("avg_ms", Value.Double(mut_avg))
+    rec.insert("max_ms", Value.Double(mut_max))
+    rec.insert("ok", Value.Bool(received > 0i64))
+    rec.insert("rtts", Value.List(rtts.clone()))
+    Value.Record(rec)
+}
+
+/// Evaluates `std/net`'s `ping` in call or command/pipeline form,
+/// honoring `--no-exec` and `--dry-run`.
+pub fn Evaluator.eval_net_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    let host = if !vals.is_empty() {
+        Value.to_text(vals[0u64].clone())
+    } else if piped_in is .Some(pv) {
+        Value.to_text(pv.clone())
+    } else {
+        ""
+    }
+    if !ping_host_valid(host.clone()) {
+        fail pn_fail("std/ping", "invalid host (must be non-empty, contain no whitespace or NUL, and not start with '-')")
+    }
+    let count = match pn_opt_value(opts.clone(), "count") {
+        .Some(v) => pn_value_to_i64(v),
+        .None => match pn_opt_value(opts.clone(), "c") {
+            .Some(v) => pn_value_to_i64(v),
+            .None => 4i64,
+        },
+    }
+    let count = if count < 1i64 { 1i64 } else { count }
+    let timeout_ms = match pn_opt_value(opts.clone(), "timeout") {
+        .Some(.Duration(n)) => n,
+        .Some(.Long(n)) => n,
+        .Some(v) => parse_duration_ms_str(Value.to_text(v.clone())),
+        .None => 2000i64,
+    }
+    let timeout_ms = if timeout_ms < 1i64 { 2000i64 } else { timeout_ms }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ping ${host} (count=${count})\n")
+        let rec: Map<str, Value> = Map.new()
+        rec.insert("host", Value.Str(host.clone()))
+        rec.insert("transmitted", Value.Long(0i64))
+        rec.insert("received", Value.Long(0i64))
+        rec.insert("loss_percent", Value.Double(0.0))
+        rec.insert("min_ms", Value.Double(0.0))
+        rec.insert("avg_ms", Value.Double(0.0))
+        rec.insert("max_ms", Value.Double(0.0))
+        rec.insert("ok", Value.Bool(true))
+        rec.insert("rtts", Value.List([]))
+        return Value.Record(rec)
+    }
+    if ev.no_exec {
+        fail pn_fail_no_exec(name.clone())
+    }
+    let argv = ping_command_argv(os_host_name(), host.clone(), count, timeout_ms)
+    let got = pn_run_capture(argv.clone(), ev.env_vars.clone(), "".clone(), ev.timeout_ms)
+    match got {
+        .Some(pair) => parse_ping_output(host.clone(), pair.1.clone()),
+        .None => fail pn_fail("std/ping", "failed to run the OS 'ping' command"),
+    }
+}
+
+// --- global start/open ----------------------------------------------------------
+
+/// Reports whether `target` is a URL (`http://`, `https://`, `mailto:`,
+/// or `file://`) that the OS opener (not an executable spawn) handles.
+pub fn start_target_is_url(target: str) -> bool {
+    let lower = pn_lower(target.clone())
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") || lower.starts_with("file://")
+}
+
+/// Resolves the argv for the global `start`/`open` builtin without
+/// launching anything (pure; unit-testable on every OS):
+/// - `edit`: `$VISUAL`, then `$EDITOR`, then the OS default editor
+///   (`notepad` on Windows, `open -t` on macOS, `nano` on Linux), with
+///   any trailing `args` inserted before `target`.
+/// - URL or existing file/directory (`target_exists`): `xdg-open` on
+///   Linux, `open` (`-W` when `wait`) on macOS, `cmd /c start ""`
+///   (`/wait` when `wait`) on Windows.
+/// - Otherwise: `[target, ...args]` (an executable/app to spawn detached,
+///   or waited on when `wait`).
+pub fn resolve_start_command(os_name: str, target: str, args: Vec<str>, edit: bool, wait: bool, visual: str, editor: str, target_exists: bool) -> Vec<str> {
+    if edit {
+        let editor_cmd = pn_trim(visual.clone())
+        let editor_cmd = if editor_cmd.is_empty() { pn_trim(editor.clone()) } else { editor_cmd }
+        if !editor_cmd.is_empty() {
+            let argv: Vec<str> = []
+            for tok in pn_split_ws(editor_cmd.clone()) {
+                argv.push(tok.clone())
+            }
+            for a in args.clone() {
+                argv.push(a.clone())
+            }
+            argv.push(target.clone())
+            return argv
+        }
+        if os_name == "windows" {
+            let argv: Vec<str> = ["notepad".clone()]
+            for a in args.clone() {
+                argv.push(a.clone())
+            }
+            argv.push(target.clone())
+            return argv
+        }
+        if os_name == "macos" {
+            let argv: Vec<str> = ["open".clone(), "-t".clone()]
+            for a in args.clone() {
+                argv.push(a.clone())
+            }
+            argv.push(target.clone())
+            return argv
+        }
+        let argv: Vec<str> = ["nano".clone()]
+        for a in args.clone() {
+            argv.push(a.clone())
+        }
+        argv.push(target.clone())
+        return argv
+    }
+    if start_target_is_url(target.clone()) || target_exists {
+        if os_name == "windows" {
+            let argv: Vec<str> = ["cmd".clone(), "/c".clone(), "start".clone(), "".clone()]
+            if wait {
+                argv.push("/wait".clone())
+            }
+            argv.push(target.clone())
+            for a in args.clone() {
+                argv.push(a.clone())
+            }
+            return argv
+        }
+        if os_name == "macos" {
+            let argv: Vec<str> = ["open".clone()]
+            if wait {
+                argv.push("-W".clone())
+            }
+            argv.push(target.clone())
+            for a in args.clone() {
+                argv.push(a.clone())
+            }
+            return argv
+        }
+        let argv: Vec<str> = ["xdg-open".clone(), target.clone()]
+        for a in args.clone() {
+            argv.push(a.clone())
+        }
+        return argv
+    }
+    let argv: Vec<str> = [target.clone()]
+    for a in args.clone() {
+        argv.push(a.clone())
+    }
+    argv
+}
+
+/// Evaluates the global `start`/`open` builtin in call or
+/// command/pipeline form, honoring `--no-exec` and `--dry-run`. Editing
+/// waits for the editor to exit; URL/file launches and executable spawns
+/// are detached unless `--wait` is given.
+pub fn Evaluator.eval_start_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+    let target = if !vals.is_empty() {
+        Value.to_text(vals[0u64].clone())
+    } else if piped_in is .Some(pv) {
+        Value.to_text(pv.clone())
+    } else {
+        ""
+    }
+    if target.is_empty() {
+        fail pn_fail(name.clone(), "${name} requires a target (file, directory, URL, or command)")
+    }
+    let rest_args: Vec<str> = []
+    for i in 1..vals.len() {
+        rest_args.push(Value.to_text(vals[i].clone()))
+    }
+    let edit = pn_opt_truthy(opts.clone(), "edit") || pn_opt_truthy(opts.clone(), "e")
+    let wait_opt = pn_opt_truthy(opts.clone(), "wait") || pn_opt_truthy(opts.clone(), "w")
+    let cwd_opt = pn_opt_str(opts.clone(), "cwd") ?? ""
+    let visual = ev.env_vars.lookup("VISUAL") ?? ""
+    let editor = ev.env_vars.lookup("EDITOR") ?? ""
+    let exists = check_path_exists(ev.cwd.clone(), target.clone())
+    let argv = resolve_start_command(os_host_name(), target.clone(), rest_args.clone(), edit, wait_opt, visual.clone(), editor.clone(), exists)
+    let effective_wait = wait_opt || edit
+    let detached = !effective_wait
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] start ${pn_join_argv(argv.clone())}\n")
+        let dm: Map<str, Value> = Map.new()
+        dm.insert("pid", Value.Long(0i64))
+        dm.insert("detached", Value.Bool(detached))
+        dm.insert("command", Value.Str(pn_join_argv(argv.clone())))
+        if effective_wait {
+            dm.insert("code", Value.Long(0i64))
+        }
+        return Value.Record(dm)
+    }
+    if ev.no_exec {
+        fail pn_fail_no_exec(name.clone())
+    }
+    let cwd_resolved = if cwd_opt.is_empty() { "".clone() } else { ev.resolve_user_path(cwd_opt.clone()) }
+    let prog = argv[0u64].clone()
+    let prog_args = pn_tail(argv.clone())
+    let inherit_stdio = edit || (wait_opt && !start_target_is_url(target.clone()) && !exists)
+    let spawn = pn_spawn(
+        prog.clone(),
+        prog_args.clone(),
+        cwd_resolved.clone(),
+        ev.env_vars.clone(),
+        [],
+        "".clone(),
+        "".clone(),
+        detached,
+        effective_wait,
+        inherit_stdio,
+        ev.timeout_ms,
+    )?
+    ev.last_code = match spawn.1 {
+        .Some(c) => c,
+        .None => 0i64,
+    }
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("pid", Value.Long(spawn.0))
+    rec.insert("detached", Value.Bool(detached))
+    rec.insert("command", Value.Str(pn_join_argv(argv.clone())))
+    match spawn.1 {
+        .Some(code) => rec.insert("code", Value.Long(code)),
+        .None => (),
+    }
+    Value.Record(rec)
+}

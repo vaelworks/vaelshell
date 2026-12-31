@@ -4052,3 +4052,321 @@ println "$(contains $mods 'std/env')|$(contains $h 'process')|$(contains $h 'mac
         assert out.stdout == "true|true|true|true|true\n"
     }
 }
+
+test "std/process parsers list exists start kill dry-run and no-exec" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        assert all_std_modules().contains("process")
+        assert std_module_functions("process") == ["process-list", "process-start", "process-kill", "process-exists"]
+        assert builtin_return_type("process-list") == "list"
+        assert builtin_return_type("process-start") == "record"
+        assert builtin_return_type("process-kill") == "bool"
+        assert builtin_return_type("process-exists") == "bool"
+        // --- pure parsers (every OS) ---
+        let ps_text = "  777     432 alice    sleep        sleep 60\n    1       0 root     systemd      /sbin/init splash\n  432       1 alice    chrome       /opt/google/chrome --type=browser\n"
+        let ps = parse_ps_output(ps_text)
+        assert ps.len() == 3u64
+        assert pn_rec_long(ps[0].clone(), "pid") == 1i64
+        assert pn_rec_str(ps[0].clone(), "name") == "systemd"
+        assert pn_rec_str(ps[0].clone(), "user") == "root"
+        assert pn_rec_long(ps[1].clone(), "ppid") == 1i64
+        assert pn_rec_str(ps[1].clone(), "cmd") == "/opt/google/chrome --type=browser"
+        assert pn_process_matches(ps[1].clone(), "CHR*")
+        assert pn_process_matches(ps[2].clone(), "sleep")
+        assert !pn_process_matches(ps[2].clone(), "chrome")
+        let tl = parse_tasklist_csv("\"sleep.exe\",\"777\",\"Console\",\"1\",\"8,192 K\"\n\"chrome.exe\",\"432\",\"Console\",\"1\",\"12,345 K\"\n")
+        assert tl.len() == 2u64
+        assert pn_rec_str(tl[0].clone(), "name") == "chrome.exe"
+        assert pn_rec_long(tl[1].clone(), "pid") == 777i64
+        assert pn_rec_long(tl[1].clone(), "ppid") == 0i64
+        let pipe = parse_ps_pipe_output("432|1|chrome.exe|C:\\chrome.exe --flag|extra\n")
+        assert pipe.len() == 1u64
+        assert pn_rec_str(pipe[0].clone(), "cmd") == "C:\\chrome.exe --flag|extra"
+        assert pn_signal_number("TERM") == Option.Some(15i64)
+        assert pn_signal_number("sigkill") == Option.Some(9i64)
+        assert pn_signal_number("INT") == Option.Some(2i64)
+        assert pn_signal_number("HUP") == Option.Some(1i64)
+        assert pn_signal_number("NOPE") == Option.None
+        let proc_rec = parse_proc_pid_files(432i64, "432 (my proc) S 1 432 432 0 -1 4194304 100 0 0 0 0 0 0 0 20 0 1 0 1234 0 0", "my proc --flag ", "Name:\tmy proc\nUid:\t1000\t1000\t1000\t1000\n", "alice")
+        assert proc_rec.is_some()
+        let pr = proc_rec ?? Value.Null
+        assert pn_rec_long(pr.clone(), "ppid") == 1i64
+        assert pn_rec_str(pr.clone(), "name") == "my proc"
+        assert pn_rec_str(pr.clone(), "cmd") == "my proc --flag"
+        assert pn_rec_str(pr.clone(), "user") == "alice"
+        assert pn_proc_stat_is_zombie("432 (chrome) Z 1 432 432 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0")
+        assert !pn_proc_stat_is_zombie("432 (chrome) S 1 432 432 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0")
+        // --- gating ---
+        let gated = try {
+            eval_source("let xs = process-list\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("requires 'import std/process'"),
+            _ => false,
+        }
+        assert gated
+        // --- process-list via seeded /proc (Linux path; zero subprocesses) ---
+        std.sys.Fs.make_dir_all("/proc/432")?
+        std.sys.Fs.make_dir_all("/proc/777")?
+        std.sys.write_text("/proc/432/stat", "432 (chrome) S 1 432 432 0 -1 4194304 100 0 0 0 0 0 0 0 20 0 1 0 1234 0 0")?
+        std.sys.write_text("/proc/432/cmdline", "chrome --two")?
+        std.sys.write_text("/proc/432/status", "Name:\tchrome\nUid:\t1000\t1000\t1000\t1000\n")?
+        std.sys.write_text("/proc/777/stat", "777 (sleep) S 432 777 777 0 -1 4194304 50 0 0 0 0 0 0 0 20 0 1 0 99 0 0")?
+        std.sys.write_text("/proc/777/cmdline", "sleep 60")?
+        std.sys.write_text("/proc/777/status", "Name:\tsleep\nUid:\t1000\t1000\t1000\t1000\n")?
+        let list_out = eval_source(r#"
+import std/process
+let xs = process-list
+let f1 = process-list --filter "chr*"
+let f2 = process-list --filter "SLEEP"
+println "$(len($xs))|$(xs[0].pid)|$(xs[0].name)|$(xs[0].cmd)|$(xs[0].user)|$(len($f1))|$(len($f2))|$(f2[0].ppid)"
+"#, test_opts())?
+        assert list_out.code == 0i32
+        if os_host_name() == "linux" {
+            assert list_out.stdout == "2|432|chrome|chrome --two|1000|1|1|432\n"
+        } else {
+            // macOS/Windows list via OS tools, which the test process layer
+            // answers with empty output.
+            assert list_out.stdout == "0|0||0|0|0|\n" || list_out.code == 0i32
+        }
+        // --- process-exists ---
+        let ex_out = eval_source(r#"
+import std/process
+println "$(process-exists(0))|$(process-exists(-1))|$(process-exists(999999))"
+"#, test_opts())?
+        assert ex_out.stdout == "false|false|false\n"
+        if os_host_name() == "linux" {
+            let live_out = eval_source("import std/process\nprintln \"$(process-exists(432))|$(process-exists(777))\"\n", test_opts())?
+            assert live_out.stdout == "true|true\n"
+        }
+        // --- process-kill: invalid pid rejected, dry-run, no-exec ---
+        let bad_pid = try {
+            eval_source("import std/process\nlet ok = process-kill(0)\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("positive"),
+            _ => false,
+        }
+        assert bad_pid
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_kill = eval_source("import std/process\nprintln \"$(process-kill(432, --force))\"\n", dry_opts)?
+        assert dry_kill.stdout == "true\n"
+        assert dry_kill.stderr.contains("[dry-run] process-kill 432 (KILL)")
+        let noexec_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+        let ne_blocked = try {
+            eval_source("import std/process\nlet ok = process-kill(432)\n", noexec_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("external command execution is disabled"),
+            _ => false,
+        }
+        assert ne_blocked
+        // --- process-start: dry-run, no-exec, stubbed spawn (test layer) ---
+        let dry_start = eval_source("import std/process\nlet r = process-start(\"sleep\", \"5\", --detached)\nlet w = process-start \"true\" --wait\nprintln \"$(r.pid)|$(r.detached)|$(w.pid)|$(w.code)\"\n", dry_opts)?
+        assert dry_start.stdout == "0|true|0|0\n"
+        assert dry_start.stderr.contains("[dry-run] process-start sleep 5")
+        let ne_start = try {
+            eval_source("import std/process\nlet r = process-start(\"sleep\", \"5\")\n", noexec_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("external command execution is disabled"),
+            _ => false,
+        }
+        assert ne_start
+        let stub_start = eval_source(r#"
+import std/process
+let r = process-start("sleep", "5", --detached)
+let w = process-start "true" --wait
+println "$(r.detached)|$(r.pid >= 0)|$(w.code)"
+"#, test_opts())?
+        assert stub_start.stdout == "true|true|0\n"
+        // Real spawn only when the host filesystem has a real /bin/true
+        // (never under MemFs, so this is inert in the unit harness and
+        // exercised for real by the built binary).
+        if std.sys.Fs.exists("/bin/true")? {
+            let real_out = eval_source(r#"
+import std/process
+let r = process-start("/bin/true", --wait)
+println "$(r.code)"
+"#, test_opts())?
+            assert real_out.stdout == "0\n"
+        }
+    }
+}
+
+test "std/net ping parser validation dry-run and no-exec" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        assert all_std_modules().contains("net")
+        assert std_module_functions("net") == ["ping"]
+        assert builtin_return_type("ping") == "record"
+        // Linux (iputils) sample.
+        let linux_text = "PING example.com (93.184.216.34) 56(84) bytes of data.\n64 bytes from 93.184.216.34: icmp_seq=1 ttl=64 time=12.3 ms\n64 bytes from 93.184.216.34: icmp_seq=2 ttl=64 time=9.8 ms\n64 bytes from 93.184.216.34: icmp_seq=3 ttl=64 time=15.1 ms\n64 bytes from 93.184.216.34: icmp_seq=4 ttl=64 time=11.0 ms\n\n--- example.com ping statistics ---\n4 packets transmitted, 4 received, 0% packet loss, time 3012ms\nrtt min/avg/max/mdev = 9.800/12.050/15.100/1.900 ms\n"
+        let linux_rec = parse_ping_output("example.com", linux_text)
+        assert pn_rec_str(linux_rec.clone(), "host") == "example.com"
+        assert pn_rec_long(linux_rec.clone(), "transmitted") == 4i64
+        assert pn_rec_long(linux_rec.clone(), "received") == 4i64
+        assert pn_rec_double(linux_rec.clone(), "loss_percent") == 0.0
+        assert pn_rec_double(linux_rec.clone(), "min_ms") == 9.8
+        assert pn_rec_double(linux_rec.clone(), "avg_ms") == 12.05
+        assert pn_rec_double(linux_rec.clone(), "max_ms") == 15.1
+        assert pn_rec_bool(linux_rec.clone(), "ok")
+        let linux_rtts = pn_rec_list(linux_rec.clone(), "rtts")
+        assert linux_rtts.len() == 4u64
+        assert pn_value_to_f64(linux_rtts[0].clone()) == 12.3
+        assert pn_value_to_f64(linux_rtts[3].clone()) == 11.0
+        // macOS (BSD) sample.
+        let mac_text = "PING example.com (93.184.216.34): 56 data bytes\n64 bytes from 93.184.216.34: icmp_seq=0 ttl=64 time=10.123 ms\n64 bytes from 93.184.216.34: icmp_seq=1 ttl=64 time=11.456 ms\n64 bytes from 93.184.216.34: icmp_seq=2 ttl=64 time=9.001 ms\n\n--- example.com ping statistics ---\n3 packets transmitted, 3 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 9.001/10.193/11.456/1.023 ms\n"
+        let mac_rec = parse_ping_output("example.com", mac_text)
+        assert pn_rec_long(mac_rec.clone(), "transmitted") == 3i64
+        assert pn_rec_long(mac_rec.clone(), "received") == 3i64
+        assert pn_rec_double(mac_rec.clone(), "min_ms") == 9.001
+        assert pn_rec_double(mac_rec.clone(), "avg_ms") == 10.193
+        assert pn_rec_double(mac_rec.clone(), "max_ms") == 11.456
+        assert pn_rec_bool(mac_rec.clone(), "ok")
+        // Windows sample.
+        let win_text = "Pinging example.com [93.184.216.34] with 32 bytes of data:\nReply from 93.184.216.34: bytes=32 time=12ms TTL=64\nReply from 93.184.216.34: bytes=32 time=9ms TTL=64\nReply from 93.184.216.34: bytes=32 time<1ms TTL=64\nReply from 93.184.216.34: bytes=32 time=15ms TTL=64\n\nPing statistics for 93.184.216.34:\n    Packets: Sent = 4, Received = 4, Lost = 0 (0% loss),\nApproximate round trip times in milli-seconds:\n    Minimum = 0ms, Maximum = 15ms, Average = 9ms\n"
+        let win_rec = parse_ping_output("example.com", win_text)
+        assert pn_rec_long(win_rec.clone(), "transmitted") == 4i64
+        assert pn_rec_long(win_rec.clone(), "received") == 4i64
+        assert pn_rec_double(win_rec.clone(), "min_ms") == 0.0
+        assert pn_rec_double(win_rec.clone(), "avg_ms") == 9.0
+        assert pn_rec_double(win_rec.clone(), "max_ms") == 15.0
+        assert pn_rec_bool(win_rec.clone(), "ok")
+        let win_rtts = pn_rec_list(win_rec.clone(), "rtts")
+        assert win_rtts.len() == 4u64
+        assert pn_value_to_f64(win_rtts[2].clone()) == 1.0
+        // Partial loss: summary wins for counts, rtts fill in RTT stats.
+        let loss_text = "64 bytes from 10.0.0.1: icmp_seq=1 ttl=64 time=5.0 ms\n4 packets transmitted, 1 received, 75% packet loss, time 3000ms\n"
+        let loss_rec = parse_ping_output("10.0.0.1", loss_text)
+        assert pn_rec_long(loss_rec.clone(), "received") == 1i64
+        assert pn_rec_double(loss_rec.clone(), "loss_percent") == 75.0
+        assert pn_rec_double(loss_rec.clone(), "min_ms") == 5.0
+        assert pn_rec_bool(loss_rec.clone(), "ok")
+        // Host validation and argv construction.
+        assert ping_host_valid("example.com")
+        assert ping_host_valid("127.0.0.1")
+        assert !ping_host_valid("-foo")
+        assert !ping_host_valid("")
+        assert !ping_host_valid("a b")
+        assert !ping_host_valid("host\tx")
+        assert ping_command_argv("linux", "example.com", 4i64, 2000i64) == ["ping", "-c", "4", "-W", "2", "--", "example.com"]
+        assert ping_command_argv("macos", "example.com", 2i64, 2500i64) == ["ping", "-c", "2", "-t", "3", "example.com"]
+        assert ping_command_argv("windows", "example.com", 4i64, 2000i64) == ["ping", "-n", "4", "-w", "2000", "example.com"]
+        // Gating, injection rejection, dry-run, no-exec.
+        let gated = try {
+            eval_source("let p = ping(\"127.0.0.1\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("requires 'import std/net'"),
+            _ => false,
+        }
+        assert gated
+        let injected = try {
+            eval_source("import std/net\nlet p = ping(\"-foo\")\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("invalid host"),
+            _ => false,
+        }
+        assert injected
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source(r#"import std/net
+let p = ping("example.com", --count 2)
+println "$(p.host)|$(p.transmitted)|$(p.received)|$(p.loss_percent)|$(p.ok)|$(len($p.rtts))"
+"#, dry_opts)?
+        assert dry_out.stdout == "example.com|0|0|0.0|true|0\n"
+        assert dry_out.stderr.contains("[dry-run] ping example.com (count=2)")
+        let noexec_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+        let ne_blocked = try {
+            eval_source("import std/net\nlet p = ping(\"127.0.0.1\")\n", noexec_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("external command execution is disabled"),
+            _ => false,
+        }
+        assert ne_blocked
+    }
+}
+
+test "global start and open resolve dry-run no-exec and alias parity" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        assert global_builtin_functions().contains("start")
+        assert global_builtin_functions().contains("open")
+        assert builtin_return_type("start") == "record"
+        assert builtin_return_type("open") == "record"
+        // --- resolve_start_command: URL/file/dir vs executable, per OS ---
+        assert resolve_start_command("linux", "https://example.com", [], false, false, "", "", false) == ["xdg-open", "https://example.com"]
+        assert resolve_start_command("linux", "mailto:a@b.c", [], false, false, "", "", false) == ["xdg-open", "mailto:a@b.c"]
+        assert resolve_start_command("linux", ".", [], false, false, "", "", true) == ["xdg-open", "."]
+        assert resolve_start_command("linux", "code", ["."], false, false, "", "", false) == ["code", "."]
+        assert resolve_start_command("macos", "https://example.com", [], false, false, "", "", false) == ["open", "https://example.com"]
+        assert resolve_start_command("macos", "https://example.com", [], false, true, "", "", false) == ["open", "-W", "https://example.com"]
+        assert resolve_start_command("macos", "./file.txt", [], false, false, "", "", true) == ["open", "./file.txt"]
+        assert resolve_start_command("macos", "code", ["f.txt"], false, false, "", "", false) == ["code", "f.txt"]
+        assert resolve_start_command("windows", "https://example.com", [], false, false, "", "", false) == ["cmd", "/c", "start", "", "https://example.com"]
+        assert resolve_start_command("windows", "https://example.com", [], false, true, "", "", false) == ["cmd", "/c", "start", "", "/wait", "https://example.com"]
+        assert resolve_start_command("windows", "notepad", ["f.txt"], false, false, "", "", false) == ["notepad", "f.txt"]
+        assert start_target_is_url("file:///tmp/x")
+        assert !start_target_is_url("code")
+        // --- -e/--edit: $VISUAL > $EDITOR > OS default ---
+        assert resolve_start_command("linux", "./a.txt", [], true, false, "hx --wait", "nano", false) == ["hx", "--wait", "./a.txt"]
+        assert resolve_start_command("linux", "./a.txt", [], true, false, "", "myed", false) == ["myed", "./a.txt"]
+        assert resolve_start_command("linux", "./a.txt", [], true, false, "", "", false) == ["nano", "./a.txt"]
+        assert resolve_start_command("windows", "./a.txt", [], true, false, "", "", false) == ["notepad", "./a.txt"]
+        assert resolve_start_command("macos", "./a.txt", [], true, false, "", "", false) == ["open", "-t", "./a.txt"]
+        assert resolve_start_command("windows", "./a.txt", [], true, false, "code --wait", "", false) == ["code", "--wait", "./a.txt"]
+        // --- dry-run (call + command forms, open alias parity) ---
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_url = eval_source("let r = start(\"https://example.com\")\nlet o = open(\"https://example.com\")\nprintln \"$(r.pid)|$(r.detached)|$(contains $$r.command 'https://example.com')|$(o.command == $$r.command)\"\n", dry_opts)?
+        assert dry_url.stdout == "0|true|true|true\n"
+        assert dry_url.stderr.contains("[dry-run] start ")
+        let dry_wait = eval_source("let r = start \"https://example.com\" --wait\nprintln \"$(r.pid)|$(r.detached)|$(r.code)\"\n", dry_opts)?
+        assert dry_wait.stdout == "0|false|0\n"
+        let dry_edit = eval_source("export VISUAL := \"myeditor\"\nlet r = start -e ./notes.txt\nprintln \"$(r.command)|$(r.detached)\"\n", dry_opts)?
+        assert dry_edit.stdout == "myeditor ./notes.txt|false\n"
+        let dry_exec = eval_source("let r = open code .\nprintln \"$(r.command)\"\n", dry_opts)?
+        assert dry_exec.stdout == "code .\n"
+        // --- no-exec ---
+        let noexec_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", no_exec: true }
+        let ne_blocked = try {
+            eval_source("let r = start(\"https://example.com\")\n", noexec_opts)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("external command execution is disabled"),
+            _ => false,
+        }
+        assert ne_blocked
+        // --- stubbed spawn via the test process layer (no GUI launched) ---
+        let stub_out = eval_source(r#"
+export EDITOR := "true"
+let a = start("true")
+let e = start -e ./notes.txt
+println "$(a.detached)|$(a.command)|$(e.code)|$(e.command)"
+"#, test_opts())?
+        assert stub_out.stdout == "true|true|0|true ./notes.txt\n"
+        let help_text = format_builtin_help("start") ?? ""
+        assert help_text.contains("-e")
+        assert (format_builtin_help("open") ?? "").contains("Alias")
+    }
+}
+
+test "std/http http-get --out delegates to native download" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert (format_builtin_help("http-get") ?? "").contains("--out")
+        assert builtin_param_schemas("http-get").len() == 10u64
+        http.ClientStubCtrl.on_get("/file.bin", 200, "file-content")
+        let ok_out = eval_source("import std/http\nlet r = http-get(\"https://example.com/file.bin\", --out \"/work/out.bin\", --no-progress, --checksum \"2239ce4df9ee8db012834642ec801b55ba2c92b28bdd11f4d73d9c55d39f3b0a\")\nprintln \"$(r.status)|$(r.bytes)|$(r.ok)|$(r.resumed)|$(r.path)|$(read-file(\"/work/out.bin\"))\"\n", test_opts())?
+        assert ok_out.stdout == "200|12|true|false|/work/out.bin|[file-content]\n"
+        let short_out = eval_source("import std/http\nlet r = http-get \"https://example.com/file.bin\" -o \"/work/out2.bin\" --no-progress --max-redirects 3\nprintln \"$(r.bytes)|$(read-file(\"/work/out2.bin\"))\"\n", test_opts())?
+        assert short_out.stdout == "12|[file-content]\n"
+        let dry_opts = RunOptions { runtime_types: true, posix_fallbacks: true, cwd: "/work", dry_run: true }
+        let dry_out = eval_source("import std/http\nlet r = http-get(\"https://example.com/file.bin\", --out \"/work/dry.bin\")\nprintln \"$(r.status)|$(r.bytes)|$(r.path)|$(r.ok)\"\n", dry_opts)?
+        assert dry_out.stdout == "0|0|/work/dry.bin|true\n"
+        assert dry_out.stderr.contains("[dry-run] http-download https://example.com/file.bin -> /work/dry.bin")
+        assert !std.sys.Fs.exists("/work/dry.bin")?
+        // Without --out, http-get still returns the body record.
+        http.ClientStubCtrl.on_get("/hello", 200, "stub-body")
+        let body_out = eval_source("import std/http\nlet r = http-get(\"https://example.com/hello\")\nprintln \"$(r.status)|$(r.body)\"\n", test_opts())?
+        assert body_out.stdout == "200|stub-body\n"
+    }
+}

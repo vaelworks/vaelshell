@@ -199,6 +199,8 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "env"
         || mod_name == "checksum"
         || mod_name == "archive"
+        || mod_name == "process"
+        || mod_name == "net"
 }
 
 priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
@@ -4060,14 +4062,16 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         return Value.Str(joined)
     }
 
-    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, and on-exit (call + piped forms)
-    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || name == "on-exit" {
+    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, global start/open, and on-exit (call + piped forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || is_process_builtin(name) || is_net_builtin(name) || is_start_builtin(name) || name == "on-exit" {
         if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
         if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
         if is_http_builtin(name) { ev.require_std_mod("http", name)? }
         if is_env_builtin(name) { ev.require_std_mod("env", name)? }
         if is_checksum_builtin(name) { ev.require_std_mod("checksum", name)? }
         if is_archive_builtin(name) { ev.require_std_mod("archive", name)? }
+        if is_process_builtin(name) { ev.require_std_mod("process", name)? }
+        if is_net_builtin(name) { ev.require_std_mod("net", name)? }
         let pos_vals: Vec<Value> = []
         let named_opts: Vec<(str, Value)> = []
         for a in args {
@@ -4104,6 +4108,15 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         if is_archive_builtin(name) {
             return ev.eval_archive_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_process_builtin(name) {
+            return ev.eval_process_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_net_builtin(name) {
+            return ev.eval_net_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
+        }
+        if is_start_builtin(name) {
+            return ev.eval_start_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
         }
         return ev.eval_http_op(name.clone(), pos_vals, piped_in.clone(), named_opts)?
     }
@@ -5339,6 +5352,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || is_env_builtin(name)
         || is_checksum_builtin(name)
         || is_archive_builtin(name)
+        || is_process_builtin(name)
+        || is_net_builtin(name)
+        || is_start_builtin(name)
         || name == "on-exit"
         || name == "index-of"
         || name == "split"
@@ -5559,14 +5575,71 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(eval_os_module_op(name.clone(), os_vals, os_opts)?)
     }
 
-    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, and on-exit (command/pipeline forms)
-    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || name == "on-exit" {
+    // Global start/open (command/pipeline forms) get bespoke flag parsing:
+    // -e/-w are boolean switches and must NOT swallow the target that
+    // follows them (unlike the generic --opt value consumption below).
+    if is_start_builtin(name) {
+        let s_vals: Vec<Value> = []
+        let s_opts: Vec<(str, Value)> = []
+        let s_ai = 0u64
+        while s_ai < args.len() {
+            match args[s_ai].clone() {
+                .Positional(e) => s_vals.push(ev.eval_expr(e, .None)?),
+                .LongOpt { name: oname, value } => {
+                    if oname == "edit" || oname == "e" {
+                        let v = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                        s_opts.push(("edit".clone(), Value.Bool(v)))
+                    } else if oname == "wait" || oname == "w" {
+                        let v = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                        s_opts.push(("wait".clone(), Value.Bool(v)))
+                    } else if oname == "cwd" {
+                        let ov = if value is .Some(ve) {
+                            ev.eval_expr(ve, .None)?
+                        } else if s_ai + 1u64 < args.len() {
+                            if args[s_ai + 1u64].clone() is .Positional(ne) {
+                                s_ai += 1u64
+                                ev.eval_expr(ne, .None)?
+                            } else { Value.Bool(true) }
+                        } else { Value.Bool(true) }
+                        s_opts.push(("cwd".clone(), ov))
+                    } else if oname.is_empty() {
+                        // `--` separator: remaining positionals stay positional.
+                        ()
+                    } else {
+                        let ov = if value is .Some(ve) { ev.eval_expr(ve, .None)? } else { Value.Bool(true) }
+                        s_opts.push((oname.clone(), ov))
+                    }
+                },
+                .ShortFlag { flag, value } => {
+                    if flag == "e" {
+                        let v = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                        s_opts.push(("edit".clone(), Value.Bool(v)))
+                    } else if flag == "w" {
+                        let v = if value is .Some(ve) { Value.is_truthy(ev.eval_expr(ve, .None)?) } else { true }
+                        s_opts.push(("wait".clone(), Value.Bool(v)))
+                    } else {
+                        s_vals.push(Value.Str("-${flag}"))
+                        if value is .Some(ve) {
+                            s_vals.push(ev.eval_expr(ve, .None)?)
+                        }
+                    }
+                },
+            }
+            s_ai += 1u64
+        }
+        return .Some(ev.eval_start_op(name.clone(), s_vals, piped_in.clone(), s_opts)?)
+    }
+
+    // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, and on-exit (command/pipeline forms)
+    if is_collection_builtin(name) || is_fs_builtin(name) || is_regex_builtin(name) || is_http_builtin(name) || is_env_builtin(name) || is_checksum_builtin(name) || is_archive_builtin(name) || is_process_builtin(name) || is_net_builtin(name) || name == "on-exit" {
         if is_fs_builtin(name) { ev.require_std_mod("fs", name)? }
         if is_regex_builtin(name) { ev.require_std_mod("regex", name)? }
         if is_http_builtin(name) { ev.require_std_mod("http", name)? }
         if is_env_builtin(name) { ev.require_std_mod("env", name)? }
         if is_checksum_builtin(name) { ev.require_std_mod("checksum", name)? }
         if is_archive_builtin(name) { ev.require_std_mod("archive", name)? }
+        if is_process_builtin(name) { ev.require_std_mod("process", name)? }
+        if is_net_builtin(name) { ev.require_std_mod("net", name)? }
         let p2_vals: Vec<Value> = []
         let p2_opts: Vec<(str, Value)> = []
         let p2_ai = 0u64
@@ -5626,6 +5699,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
         if is_archive_builtin(name) {
             return .Some(ev.eval_archive_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_process_builtin(name) {
+            return .Some(ev.eval_process_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
+        }
+        if is_net_builtin(name) {
+            return .Some(ev.eval_net_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
         }
         return .Some(ev.eval_http_op(name.clone(), p2_vals, piped_in.clone(), p2_opts)?)
     }
