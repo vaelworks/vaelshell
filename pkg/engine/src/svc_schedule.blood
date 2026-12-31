@@ -1,0 +1,2036 @@
+namespace vaelshell.engine
+
+// `win/svc` (Windows Service Control Manager, via
+// `neotales.win.service`) and `std/schedule` (unified cross-platform
+// cron scheduler).
+//
+// `win/svc` delegates every operation to the `ServiceManager` service
+// (`neotales.win.service.ServiceManager.Live` at the authorized roots,
+// `.Memory` in tests): install/remove/start/stop/query/list. The
+// neotales status surface carries only `{ name, display_name, state,
+// pid }`, so `start_type` and `bin_path` are enriched best-effort from
+// the SCM registry key `HKLM\SYSTEM\CurrentControlSet\Services\<name>`
+// (`Start` DWORD and `ImagePath` value) via `neotales.win.reg` —
+// empty when unreadable. When no ServiceManager layer is supported
+// (the Linux/macOS Live stub), operations fail with the standard
+// "only supported on Windows" platform error; `--dry-run` logs and
+// succeeds without touching the SCM, and mutating operations refuse
+// to run under `--no-exec`.
+//
+// `std/schedule` accepts standard 5-field cron expressions (plus
+// `@hourly`, `@daily`, `@weekly`, `@monthly`, `@reboot` shorthands)
+// and translates them to each OS's native scheduler: systemd
+// `.timer`/`.service` units (or a `crontab` entry with
+// `--backend cron`, or automatically when no `systemctl` binary is
+// present) on Linux, a launchd plist with `StartCalendarInterval`
+// on macOS, and a Task Scheduler task (via
+// `neotales.win.scheduler`, with a `schtasks.exe` fallback for
+// monthly triggers the neotales Trigger model cannot express) on
+// Windows. All translators are pure functions (`parse_cron`,
+// `cron_on_calendar`, `format_systemd_service`,
+// `format_systemd_timer`, `format_crontab_line`,
+// `crontab_upsert`/`crontab_remove`, `format_launchd_plist`,
+// `sched_win_kind`) so they are unit-testable on every OS.
+
+// --- `win/svc` --------------------------------------------------------------
+
+/// Returns `true` for the `win/svc` functions.
+pub fn is_svc_builtin(name: str) -> bool {
+    name == "win-svc-list" || name == "win-svc-status" || name == "win-svc-install"
+        || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop"
+        || name == "win-svc-restart"
+}
+
+priv fn svc_fail(op: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "win/svc: ${op}: ${message}", trace: [] }
+}
+
+/// Maps a `neotales.win.service.ServiceState` onto its lowercase
+/// VaelShell text form (`"running"`, `"stopped"`, ...).
+pub fn svc_state_text(s: neotales.win.service.ServiceState) -> str {
+    match s {
+        .Stopped => "stopped",
+        .StartPending => "start_pending",
+        .StopPending => "stop_pending",
+        .Running => "running",
+        .ContinuePending => "continue_pending",
+        .PausePending => "pause_pending",
+        .Paused => "paused",
+        .Unknown => "unknown",
+    }
+}
+
+/// Maps a `neotales.win.service.StartType` onto its lowercase
+/// VaelShell text form (`"auto"`, `"manual"`, `"disabled"`, ...).
+pub fn svc_start_type_text(t: neotales.win.service.StartType) -> str {
+    match t {
+        .Auto => "auto",
+        .Manual => "manual",
+        .Disabled => "disabled",
+        .Boot => "boot",
+        .System => "system",
+    }
+}
+
+/// Maps an SCM registry `Start` DWORD onto its text form
+/// (`2` = auto, `3` = manual/demand, `4` = disabled, `0` = boot,
+/// `1` = system); unknown codes yield `""`.
+pub fn svc_start_type_name(code: i64) -> str {
+    match code {
+        0i64 => "boot",
+        1i64 => "system",
+        2i64 => "auto",
+        3i64 => "manual",
+        4i64 => "disabled",
+        _ => "",
+    }
+}
+
+/// Builds the `{ name, display_name, state, start_type, bin_path, pid }`
+/// record returned by `win-svc-list` and `win-svc-status`.
+pub fn svc_status_record(st: neotales.win.service.ServiceStatus, start_type: str, bin_path: str) -> Value {
+    let rec: Map<str, Value> = Map.new()
+    rec.insert("name", Value.Str(st.name.clone()))
+    rec.insert("display_name", Value.Str(st.display_name.clone()))
+    rec.insert("state", Value.Str(svc_state_text(st.state)))
+    rec.insert("start_type", Value.Str(start_type.clone()))
+    rec.insert("bin_path", Value.Str(bin_path.clone()))
+    rec.insert("pid", Value.Long(st.pid.to_i64()))
+    Value.Record(rec)
+}
+
+priv fn svc_opt_text(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(_) => return .Some(""),
+                v => return .Some(Value.to_text(v)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn svc_arg_text(vals: Vec<Value>, piped_in: Option<Value>, idx: u64) -> str {
+    if idx < vals.len() {
+        return Value.to_text(vals[idx].clone())
+    }
+    match piped_in.clone() {
+        .Some(pv) => Value.to_text(pv),
+        .None => "",
+    }
+}
+
+priv fn svc_require_name(op: str, vals: Vec<Value>, piped_in: Option<Value>, idx: u64) -> str fails { VshError } {
+    let v = svc_arg_text(vals.clone(), piped_in.clone(), idx)
+    if v.is_empty() {
+        fail svc_fail(op, "${op} requires a service name")
+    }
+    if v.starts_with("-") {
+        fail svc_fail(op, "${op}: unsafe service name '${v}' (must not start with '-')")
+    }
+    v
+}
+
+/// Parses a `--start` value (`auto`, `manual`/`demand`, `disabled`,
+/// `boot`, `system`; case-insensitive) into a `StartType`, or `.None`.
+pub fn svc_parse_start_type(raw: str) -> Option<neotales.win.service.StartType> {
+    let t = raw.trim()
+    let lower = sched_lower(t.clone())
+    if lower == "auto" {
+        .Some(.Auto)
+    } else if lower == "manual" || lower == "demand" {
+        .Some(.Manual)
+    } else if lower == "disabled" {
+        .Some(.Disabled)
+    } else if lower == "boot" {
+        .Some(.Boot)
+    } else if lower == "system" {
+        .Some(.System)
+    } else {
+        .None
+    }
+}
+
+priv fn svc_require_supported(op: str) -> () needs { neotales.win.service.ServiceManager } fails { VshError } {
+    if !neotales.win.service.ServiceManager.is_supported() {
+        fail .RuntimeError { code: 1i64, message: "win/svc: ${op} is only supported on Windows", trace: [] }
+    }
+}
+
+priv fn svc_svc_error(op: str, e: neotales.win.service.ServiceError) -> VshError {
+    svc_fail(op, neotales.win.service.ServiceError.describe(e))
+}
+
+/// Best-effort `(start_type, bin_path)` for one service from its SCM
+/// registry key; both are `""` when the registry key or values are
+/// unreadable (the neotales status surface does not carry them).
+priv fn svc_registry_enrich(name: str) -> (str, str) needs { neotales.win.reg.RegStore } {
+    let key = "SYSTEM\\CurrentControlSet\\Services\\${name}"
+    let start_got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+        .Ok(neotales.win.reg.RegStore.get_value(.Hklm, key.clone(), "Start")?)
+    } catch {
+        e => .Err(e),
+    }
+    let start_type = match start_got {
+        .Ok(.Dword(n)) => svc_start_type_name(n.to_i64()),
+        .Ok(.Sz(s)) => svc_start_type_name(sched_parse_i64(s.trim()) ?? -1i64),
+        .Ok(.ExpandSz(s)) => svc_start_type_name(sched_parse_i64(s.trim()) ?? -1i64),
+        _ => "",
+    }
+    let path_got: Result<neotales.win.reg.RegValue, neotales.win.reg.RegError> = try {
+        .Ok(neotales.win.reg.RegStore.get_value(.Hklm, key.clone(), "ImagePath")?)
+    } catch {
+        e => .Err(e),
+    }
+    let bin_path = match path_got {
+        .Ok(.Sz(s)) => s.clone(),
+        .Ok(.ExpandSz(s)) => s.clone(),
+        _ => "",
+    }
+    (start_type, bin_path)
+}
+
+priv fn svc_checked(op: str, desc: str, mut ev: Evaluator) -> bool fails { VshError } {
+    if ev.no_exec {
+        fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+    }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ${desc}\n")
+        return true
+    }
+    false
+}
+
+/// Evaluates a `win/svc` function (`win-svc-list`, `win-svc-status`,
+/// `win-svc-install`, `win-svc-remove`, `win-svc-start`, `win-svc-stop`,
+/// `win-svc-restart`) in call or command/pipeline form, delegating to
+/// `neotales.win.service.ServiceManager`. Mutating operations honor
+/// `--dry-run` (log and skip) and `--no-exec` (refused); on a platform
+/// whose ServiceManager layer is unsupported they fail with a clean
+/// "only supported on Windows" platform error.
+pub fn Evaluator.eval_svc_op(mut ev: Evaluator, op: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { neotales.win.service.ServiceManager, neotales.win.reg.RegStore } fails { VshError } {
+    if op == "win-svc-list" {
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] win-svc-list\n")
+            let out: Vec<Value> = []
+            return Value.List(out)
+        }
+        svc_require_supported(op.clone())?
+        let listed: Result<Vec<neotales.win.service.ServiceStatus>, neotales.win.service.ServiceError> = try {
+            .Ok(neotales.win.service.ServiceManager.list()?)
+        } catch {
+            e => .Err(e),
+        }
+        match listed {
+            .Err(e) => fail svc_svc_error(op.clone(), e),
+            .Ok(items) => {
+                let out: Vec<Value> = []
+                for st in items {
+                    let enr = svc_registry_enrich(st.name.clone())
+                    out.push(svc_status_record(st.clone(), enr.0.clone(), enr.1.clone()))
+                }
+                return Value.List(out)
+            },
+        }
+    }
+    if op == "win-svc-status" {
+        let name = svc_require_name(op.clone(), vals.clone(), piped_in.clone(), 0u64)?
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] win-svc-status ${name}\n")
+            return Value.Null
+        }
+        svc_require_supported(op.clone())?
+        let got: Result<neotales.win.service.ServiceStatus, neotales.win.service.ServiceError> = try {
+            .Ok(neotales.win.service.ServiceManager.query_status(name.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Err(.NotFound) => return Value.Null,
+            .Err(e) => fail svc_svc_error(op.clone(), e),
+            .Ok(st) => {
+                let enr = svc_registry_enrich(st.name.clone())
+                return svc_status_record(st.clone(), enr.0.clone(), enr.1.clone())
+            },
+        }
+    }
+    if op == "win-svc-install" {
+        let name = svc_require_name(op.clone(), vals.clone(), piped_in.clone(), 0u64)?
+        let bin = svc_arg_text(vals.clone(), .None, 1u64)
+        if bin.is_empty() {
+            fail svc_fail(op.clone(), "win-svc-install requires a binary path")
+        }
+        let display = svc_opt_text(opts.clone(), "display") ?? name.clone()
+        let description = svc_opt_text(opts.clone(), "description") ?? ""
+        let start_raw = svc_opt_text(opts.clone(), "start") ?? "manual"
+        let start_type = match svc_parse_start_type(start_raw.clone()) {
+            .Some(t) => t,
+            .None => fail svc_fail(op.clone(), "invalid --start '${start_raw}' (expected auto, manual, or disabled)"),
+        }
+        let desc = "win-svc-install ${name} (bin=${bin}, start=${svc_start_type_text(start_type)})"
+        if svc_checked(op.clone(), desc, mut ev)? {
+            return Value.Bool(true)
+        }
+        svc_require_supported(op.clone())?
+        let cfg = neotales.win.service.ServiceConfig {
+            name: name.clone(),
+            display_name: display.clone(),
+            binary_path: bin.clone(),
+            description: description.clone(),
+            start_type: start_type,
+            account: "",
+        }
+        let done: Result<(), neotales.win.service.ServiceError> = try {
+            neotales.win.service.ServiceManager.install(cfg)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match done {
+            .Err(e) => fail svc_svc_error(op.clone(), e),
+            .Ok(()) => return Value.Bool(true),
+        }
+    }
+    // win-svc-remove / win-svc-start / win-svc-stop / win-svc-restart
+    let name = svc_require_name(op.clone(), vals.clone(), piped_in.clone(), 0u64)?
+    if svc_checked(op.clone(), "${op} ${name}", mut ev)? {
+        return Value.Bool(true)
+    }
+    svc_require_supported(op.clone())?
+    if op == "win-svc-restart" {
+        let stopped: Result<(), neotales.win.service.ServiceError> = try {
+            neotales.win.service.ServiceManager.stop(name.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match stopped {
+            .Ok(()) => (),
+            .Err(.InvalidState) => (),
+            .Err(e) => fail svc_svc_error(op.clone(), e),
+        }
+        let started: Result<(), neotales.win.service.ServiceError> = try {
+            neotales.win.service.ServiceManager.start(name.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match started {
+            .Err(e) => fail svc_svc_error(op.clone(), e),
+            .Ok(()) => return Value.Bool(true),
+        }
+    }
+    let done2: Result<(), neotales.win.service.ServiceError> = try {
+        if op == "win-svc-remove" {
+            neotales.win.service.ServiceManager.remove(name.clone())?
+        } else if op == "win-svc-start" {
+            neotales.win.service.ServiceManager.start(name.clone())?
+        } else {
+            neotales.win.service.ServiceManager.stop(name.clone())?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match done2 {
+        .Err(e) => fail svc_svc_error(op.clone(), e),
+        .Ok(()) => Value.Bool(true),
+    }
+}
+
+// --- `std/schedule`: shared helpers ------------------------------------------
+
+/// Returns `true` for the `std/schedule` functions.
+pub fn is_schedule_builtin(name: str) -> bool {
+    name == "schedule-backend" || name == "schedule-list" || name == "schedule-create"
+        || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable"
+        || name == "schedule-run"
+}
+
+priv fn sched_fail(op: str, message: str) -> VshError {
+    .RuntimeError { code: 1i64, message: "std/schedule: ${op}: ${message}", trace: [] }
+}
+
+priv fn sched_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Parses a trimmed string of ASCII digits into an `i64`, or `.None`
+/// when empty, non-numeric, negative, or implausibly long.
+pub fn sched_parse_i64(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 9u64 {
+        return .None
+    }
+    let mut_val = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        mut_val = mut_val * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(mut_val)
+}
+
+priv fn sched_pad2(n: i64) -> str {
+    if n >= 0i64 && n < 10i64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+priv fn sched_join_i64s(values: Vec<i64>, pad: bool) -> str {
+    let out = ""
+    for v in values.clone() {
+        if !out.is_empty() {
+            out = "${out},"
+        }
+        out = if pad { "${out}${sched_pad2(v)}" } else { "${out}${v}" }
+    }
+    out
+}
+
+/// Splits `s` on runs of spaces/tabs, dropping empty fields.
+pub fn sched_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_cur = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if has_cur {
+                out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+                cur.clear()
+                has_cur = false
+            }
+        } else {
+            cur.push_byte(b)
+            has_cur = true
+        }
+    }
+    if has_cur {
+        out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    }
+    out
+}
+
+priv fn sched_split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == sep {
+            out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    out
+}
+
+priv fn sched_find_sub(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() {
+        return .None
+    }
+    let last = s.len() - needle.len()
+    for i in 0..(last + 1u64) {
+        let matched = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `name` is a safe scheduled-task name:
+/// `[A-Za-z0-9_.-]+`, no leading dot, no `..` traversal segment, and
+/// no path separators or whitespace.
+pub fn is_valid_schedule_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 {
+        return false
+    }
+    if name.starts_with(".") || name.contains("..") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sched_check_name(op: str, name: str) -> str fails { VshError } {
+    if !is_valid_schedule_name(name.clone()) {
+        fail sched_fail(op, "invalid task name '${name}' (must match [A-Za-z0-9_.-]+ with no path traversal, separators, or whitespace)")
+    }
+    name.clone()
+}
+
+priv fn sched_contains_bad_line(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sched_sanitize_line(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push(32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Shell-quotes `s` for POSIX `sh`: unchanged when it is a bare safe
+/// token, single-quoted otherwise (with `'\''` escapes).
+pub fn sched_shell_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let safe = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 61u8 || b == 44u8 || b == 43u8 || b == 64u8
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe {
+        return s.clone()
+    }
+    let inner = s.replace("'", "'\\''")
+    "'${inner}'"
+}
+
+/// Builds the shell command line for a scheduled task: `cmd` verbatim
+/// (it may itself be a compound command) followed by each argument
+/// shell-quoted when needed.
+pub fn sched_shell_line(cmd: str, args: Vec<str>) -> str {
+    let out = cmd.clone()
+    for a in args.clone() {
+        out = "${out} ${sched_shell_quote(a.clone())}"
+    }
+    out
+}
+
+priv fn sched_xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn sched_read_text(path: str) -> str needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        return ""
+    }
+    std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn sched_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path.clone()) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _mk: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let ok: Option<()> = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    ok.is_some()
+}
+
+priv fn sched_write_or_fail(op: str, path: str, text: str) -> () needs { std.sys.Fs } fails { VshError } {
+    if !sched_write_text(path.clone(), text.clone()) {
+        fail sched_fail(op, "cannot write '${path}'")
+    }
+}
+
+/// Runs `prog` with `args` (and optional stdin bytes), returning
+/// `(exit_code, stdout_text)`. A non-zero exit is data, not a failure;
+/// a missing program fails cleanly.
+priv fn sched_run_text(op: str, prog: str, args: Vec<str>, stdin_bytes: Option<Vec<u8>>) -> (i64, str) needs { std.sys.Process } fails { VshError } {
+    let cmd = neotales.exec.Command.new(prog.clone()).args(args.clone())
+    let cmd2 = match stdin_bytes.clone() {
+        .Some(sb) => cmd.stdin_bytes(sb),
+        .None => cmd,
+    }
+    let got: Result<neotales.exec.Output, neotales.exec.ExecError> = try {
+        .Ok(cmd2.output()?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(out) => (out.code.to_i64(), out.text()),
+        .Err(.NotFound { .. }) => fail sched_fail(op.clone(), "'${prog}' command not found"),
+        .Err(.NonZeroExit { code, stdout, .. }) => (code.to_i64(), std.text.from_utf8_lossy(stdout.clone())),
+        .Err(.SpawnFailed { message, .. }) => fail sched_fail(op.clone(), "'${prog}': ${message}"),
+        .Err(_) => fail sched_fail(op.clone(), "'${prog}' failed to run"),
+    }
+}
+
+priv fn sched_run_checked(op: str, prog: str, args: Vec<str>, stdin_bytes: Option<Vec<u8>>) -> str needs { std.sys.Process } fails { VshError } {
+    let r = sched_run_text(op.clone(), prog.clone(), args.clone(), stdin_bytes.clone())?
+    if r.0 != 0i64 {
+        fail sched_fail(op.clone(), "'${prog}' failed (exit ${r.0})")
+    }
+    r.1.clone()
+}
+
+priv fn sched_opt_text(opts: Vec<(str, Value)>, key: str) -> Option<str> {
+    for o in opts.clone() {
+        if o.0 == key {
+            match o.1.clone() {
+                .Bool(_) => return .Some(""),
+                v => return .Some(Value.to_text(v)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn sched_opt_args(opts: Vec<(str, Value)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in opts.clone() {
+        if o.0 == "args" || o.0 == "arg" {
+            match o.1.clone() {
+                .List(xs) => {
+                    for x in xs.clone() {
+                        out.push(Value.to_text(x.clone()))
+                    }
+                },
+                .Bool(_) => (),
+                v => out.push(Value.to_text(v)),
+            }
+        }
+    }
+    out
+}
+
+priv fn sched_opt_truthy(opts: Vec<(str, Value)>, key: str) -> bool {
+    for o in opts.clone() {
+        if o.0 == key {
+            return Value.is_truthy(o.1.clone())
+        }
+    }
+    false
+}
+
+/// Sandbox gate for `std/schedule` mutations: `--no-exec` refuses,
+/// `--dry-run` logs `[dry-run] <desc>` and skips (returns `true`),
+/// `--readonly-fs` refuses. Callers then apply `sandbox_check_write`
+/// for the concrete file targets (which enforces `--allow-dir`).
+priv fn sched_gate(mut ev: Evaluator, desc: str) -> bool fails { VshError } {
+    if ev.no_exec {
+        fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
+    }
+    if ev.dry_run {
+        ev.stderr_buf.push_str("[dry-run] ${desc}\n")
+        return true
+    }
+    if ev.readonly_fs {
+        fail .RuntimeError { code: 1i64, message: "sandbox: filesystem is read-only", trace: [] }
+    }
+    false
+}
+
+// --- Cron parser --------------------------------------------------------------
+
+/// One parsed cron field: the raw text, the expanded sorted values
+/// (day-of-week `7` normalized to `0` = Sunday), and whether the
+/// field was a bare `*`.
+pub struct CronField {
+    pub raw: str = "",
+    pub values: Vec<i64> = [],
+    pub star: bool = false,
+}
+
+/// A parsed 5-field cron expression (or `@reboot`). `error` is empty
+/// on success; `normalized` is the canonical 5-field text
+/// (`"@reboot"` for the reboot shorthand).
+pub struct CronSpec {
+    pub text: str = "",
+    pub normalized: str = "",
+    pub reboot: bool = false,
+    pub error: str = "",
+    pub minute: CronField = CronField { raw: "", values: [], star: false },
+    pub hour: CronField = CronField { raw: "", values: [], star: false },
+    pub dom: CronField = CronField { raw: "", values: [], star: false },
+    pub mon: CronField = CronField { raw: "", values: [], star: false },
+    pub dow: CronField = CronField { raw: "", values: [], star: false },
+}
+
+priv fn sched_empty_field() -> CronField {
+    CronField { raw: "", values: [], star: false }
+}
+
+priv fn sched_parse_field(raw: str, lo_min: i64, hi_max: i64, fname: str, is_dow: bool) -> (CronField, str) {
+    if raw.is_empty() {
+        return (sched_empty_field(), "empty ${fname} field")
+    }
+    let values: Vec<i64> = []
+    let parts = sched_split_byte(raw.clone(), 44u8)
+    for part in parts.clone() {
+        if part.is_empty() {
+            return (sched_empty_field(), "${fname} field '${raw}' has an empty list item")
+        }
+        let segs = sched_split_byte(part.clone(), 47u8)
+        if segs.len() > 2u64 {
+            return (sched_empty_field(), "${fname} field '${raw}': too many '/' separators in '${part}'")
+        }
+        let step: i64 = if segs.len() == 2u64 {
+            match sched_parse_i64(segs[1].clone().trim()) {
+                .Some(n) => {
+                    if n < 1i64 {
+                        return (sched_empty_field(), "${fname} field '${raw}': step in '${part}' must be a positive integer")
+                    }
+                    n
+                },
+                .None => return (sched_empty_field(), "${fname} field '${raw}': step in '${part}' must be a positive integer"),
+            }
+        } else {
+            1i64
+        }
+        let base = segs[0].clone()
+        let lo = 0i64
+        let hi = 0i64
+        if base == "*" {
+            lo = lo_min
+            hi = hi_max
+        } else if base.contains("-") {
+            let bounds = sched_split_byte(base.clone(), 45u8)
+            if bounds.len() != 2u64 {
+                return (sched_empty_field(), "${fname} field '${raw}': malformed range '${base}' (expected lo-hi)")
+            }
+            let a = sched_parse_i64(bounds[0].clone().trim())
+            let b = sched_parse_i64(bounds[1].clone().trim())
+            match a {
+                .Some(av) => match b {
+                    .Some(bv) => {
+                        if av < lo_min || av > hi_max || bv < lo_min || bv > hi_max {
+                            return (sched_empty_field(), "${fname} field '${raw}': range '${base}' is outside ${lo_min}-${hi_max}")
+                        }
+                        if av > bv {
+                            return (sched_empty_field(), "${fname} field '${raw}': range '${base}' has lo greater than hi")
+                        }
+                        lo = av
+                        hi = bv
+                    },
+                    .None => return (sched_empty_field(), "${fname} field '${raw}': malformed range '${base}' (expected lo-hi)"),
+                },
+                .None => return (sched_empty_field(), "${fname} field '${raw}': malformed range '${base}' (expected lo-hi)"),
+            }
+        } else {
+            match sched_parse_i64(base.clone().trim()) {
+                .Some(av) => {
+                    if av < lo_min || av > hi_max {
+                        return (sched_empty_field(), "${fname} field '${raw}': value ${av} is outside ${lo_min}-${hi_max}")
+                    }
+                    lo = av
+                    hi = if segs.len() == 2u64 { hi_max } else { av }
+                },
+                .None => return (sched_empty_field(), "${fname} field '${raw}': malformed value '${base}' (names are not supported; use numbers, '*', lists, ranges, or steps like */15)"),
+            }
+        }
+        let v = lo
+        while v <= hi {
+            let norm = if is_dow && v == 7i64 { 0i64 } else { v }
+            if !values.contains(norm) {
+                values.push(norm)
+            }
+            v += step
+        }
+    }
+    values.sort()
+    (CronField { raw: raw.clone(), values: values.clone(), star: raw == "*" }, "")
+}
+
+priv fn sched_cron_error_spec(expr: str, message: str) -> CronSpec {
+    CronSpec {
+        text: expr.clone(),
+        normalized: "",
+        reboot: false,
+        error: message.clone(),
+        minute: sched_empty_field(),
+        hour: sched_empty_field(),
+        dom: sched_empty_field(),
+        mon: sched_empty_field(),
+        dow: sched_empty_field(),
+    }
+}
+
+priv fn sched_cron_from_fields(expr: str, fields: Vec<str>) -> CronSpec {
+    let mins = sched_parse_field(fields[0u64].clone(), 0i64, 59i64, "minute", false)
+    if !mins.1.is_empty() {
+        return sched_cron_error_spec(expr.clone(), mins.1.clone())
+    }
+    let hrs = sched_parse_field(fields[1u64].clone(), 0i64, 23i64, "hour", false)
+    if !hrs.1.is_empty() {
+        return sched_cron_error_spec(expr.clone(), hrs.1.clone())
+    }
+    let doms = sched_parse_field(fields[2u64].clone(), 1i64, 31i64, "day-of-month", false)
+    if !doms.1.is_empty() {
+        return sched_cron_error_spec(expr.clone(), doms.1.clone())
+    }
+    let mons = sched_parse_field(fields[3u64].clone(), 1i64, 12i64, "month", false)
+    if !mons.1.is_empty() {
+        return sched_cron_error_spec(expr.clone(), mons.1.clone())
+    }
+    let dows = sched_parse_field(fields[4u64].clone(), 0i64, 7i64, "day-of-week", true)
+    if !dows.1.is_empty() {
+        return sched_cron_error_spec(expr.clone(), dows.1.clone())
+    }
+    CronSpec {
+        text: expr.clone(),
+        normalized: std.text.join(fields.clone(), " "),
+        reboot: false,
+        error: "",
+        minute: mins.0.clone(),
+        hour: hrs.0.clone(),
+        dom: doms.0.clone(),
+        mon: mons.0.clone(),
+        dow: dows.0.clone(),
+    }
+}
+
+/// Parses a standard 5-field cron expression (`min hour dom mon dow`)
+/// plus the `@hourly`/`@daily`/`@weekly`/`@monthly`/`@reboot`
+/// shorthands (and the `@midnight`/`@yearly`/`@annually` aliases).
+/// Fields support `*`, `*/n`, single values, comma lists, ranges, and
+/// stepped ranges (`1-10/2`). Malformed input yields a `CronSpec`
+/// with a non-empty `error` naming the offending field.
+pub fn parse_cron(expr_in: str) -> CronSpec {
+    let expr = expr_in.trim()
+    if expr.is_empty() {
+        return sched_cron_error_spec(expr.clone(), "empty cron expression (expected 5 fields: min hour dom mon dow, or @hourly/@daily/@weekly/@monthly/@reboot)")
+    }
+    if expr.starts_with("@") {
+        let lower = sched_lower(expr.clone())
+        if lower == "@reboot" {
+            return CronSpec {
+                text: expr.clone(),
+                normalized: "@reboot".clone(),
+                reboot: true,
+                error: "",
+                minute: sched_empty_field(),
+                hour: sched_empty_field(),
+                dom: sched_empty_field(),
+                mon: sched_empty_field(),
+                dow: sched_empty_field(),
+            }
+        }
+        if lower == "@hourly" {
+            return sched_cron_from_fields(expr.clone(), ["0", "*", "*", "*", "*"])
+        }
+        if lower == "@daily" || lower == "@midnight" {
+            return sched_cron_from_fields(expr.clone(), ["0", "0", "*", "*", "*"])
+        }
+        if lower == "@weekly" {
+            return sched_cron_from_fields(expr.clone(), ["0", "0", "*", "*", "0"])
+        }
+        if lower == "@monthly" {
+            return sched_cron_from_fields(expr.clone(), ["0", "0", "1", "*", "*"])
+        }
+        if lower == "@yearly" || lower == "@annually" {
+            return sched_cron_from_fields(expr.clone(), ["0", "0", "1", "1", "*"])
+        }
+        return sched_cron_error_spec(expr.clone(), "unknown cron shorthand '${expr}' (supported: @hourly, @daily, @weekly, @monthly, @reboot)")
+    }
+    let fields = sched_split_ws(expr.clone())
+    if fields.len() != 5u64 {
+        return sched_cron_error_spec(expr.clone(), "expected 5 fields (min hour dom mon dow), got ${fields.len()} in '${expr}'")
+    }
+    sched_cron_from_fields(expr.clone(), fields.clone())
+}
+
+/// Returns `true` when `expr` is a valid cron expression accepted by
+/// `parse_cron`.
+pub fn is_valid_cron(expr: str) -> bool {
+    parse_cron(expr.clone()).error.is_empty()
+}
+
+// --- systemd translation -------------------------------------------------------
+
+priv fn sched_field_text(f: CronField, pad: bool) -> str {
+    if f.star {
+        return "*"
+    }
+    sched_join_i64s(f.values.clone(), pad)
+}
+
+priv fn sched_dow_name(d: i64) -> str {
+    match d {
+        0i64 => "Sun",
+        1i64 => "Mon",
+        2i64 => "Tue",
+        3i64 => "Wed",
+        4i64 => "Thu",
+        5i64 => "Fri",
+        6i64 => "Sat",
+        _ => "*",
+    }
+}
+
+/// Translates a parsed cron spec to a systemd `OnCalendar=` value
+/// (`"Mon,Tue *-*-* 09:00:00"`; empty for `@reboot`, which uses
+/// `OnBootSec=0` instead). Note systemd ANDs the weekday and date
+/// parts where cron ORs restricted dom/dow pairs.
+pub fn cron_on_calendar(spec: CronSpec) -> str {
+    if spec.reboot || !spec.error.is_empty() {
+        return ""
+    }
+    let dow_txt = if spec.dow.star {
+        ""
+    } else {
+        let parts: Vec<str> = []
+        for d in spec.dow.values.clone() {
+            parts.push(sched_dow_name(d).clone())
+        }
+        std.text.join(parts.clone(), ",")
+    }
+    let date = "*-${sched_field_text(spec.mon.clone(), true)}-${sched_field_text(spec.dom.clone(), true)}"
+    let time = "${sched_field_text(spec.hour.clone(), true)}:${sched_field_text(spec.minute.clone(), true)}:00"
+    if dow_txt.is_empty() {
+        "${date} ${time}"
+    } else {
+        "${dow_txt} ${date} ${time}"
+    }
+}
+
+/// Renders the systemd `.service` unit text for a scheduled task.
+/// The `# name:`/`# cron:`/`# command:` header comments carry the
+/// metadata `schedule-list` reads back.
+pub fn format_systemd_service(name: str, spec: CronSpec, cmdline: str, cwd: str, description: str) -> str {
+    let desc = if description.is_empty() {
+        "VaelShell scheduled task ${name}"
+    } else {
+        sched_sanitize_line(description.clone())
+    }
+    let wd_line = if cwd.is_empty() {
+        ""
+    } else {
+        "WorkingDirectory=${sched_sanitize_line(cwd.clone())}\n"
+    }
+    "# vaelworks vaelshell-task\n# name: ${name}\n# cron: ${spec.normalized}\n# command: ${cmdline}\n[Unit]\nDescription=${desc}\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c ${sched_shell_quote(cmdline.clone())}\n${wd_line}[Install]\nWantedBy=default.target\n"
+}
+
+/// Renders the systemd `.timer` unit text for a scheduled task:
+/// `OnCalendar=` from the cron spec, or `OnBootSec=0` for `@reboot`.
+pub fn format_systemd_timer(name: str, spec: CronSpec, description: str) -> str {
+    let desc = if description.is_empty() {
+        "VaelShell scheduled task ${name}"
+    } else {
+        sched_sanitize_line(description.clone())
+    }
+    let cal_line = if spec.reboot {
+        ""
+    } else {
+        "OnCalendar=${cron_on_calendar(spec.clone())}\n"
+    }
+    let boot_line = if spec.reboot { "OnBootSec=0\n" } else { "" }
+    let persist_line = if spec.reboot { "" } else { "Persistent=true\n" }
+    "[Unit]\nDescription=${desc}\n\n[Timer]\n${cal_line}${boot_line}${persist_line}Unit=vaelshell-task-${name}.service\n\n[Install]\nWantedBy=timers.target\n"
+}
+
+// --- crontab translation ---------------------------------------------------------
+
+/// One parsed `vaelshell-task:<name>` crontab entry.
+pub struct CronEntry {
+    pub name: str = "",
+    pub schedule: str = "",
+    pub command: str = "",
+    pub enabled: bool = false,
+}
+
+/// Renders one crontab line: `<cron> <cmd> # vaelshell-task:<name>`
+/// (with the user field inserted for `/etc/crontab`-style machine
+/// entries when `user` is non-empty; `@reboot` uses the `@reboot`
+/// form cron understands natively).
+pub fn format_crontab_line(spec: CronSpec, name: str, cmdline: str, user: str) -> str {
+    let sched = spec.normalized.clone()
+    if user.is_empty() {
+        "${sched} ${cmdline} # vaelshell-task:${name}"
+    } else {
+        "${sched} ${user} ${cmdline} # vaelshell-task:${name}"
+    }
+}
+
+priv fn sched_cron_marker_index(line: str, name: str) -> bool {
+    match sched_find_sub(line.clone(), "# vaelshell-task:${name}") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Returns `text` with the `vaelshell-task:<name>` entry replaced by
+/// `line` (or appended when absent), preserving every other line
+/// verbatim.
+pub fn crontab_upsert(text: str, line: str, name: str) -> str {
+    let name_tok = "# vaelshell-task:${name}"
+    let out: Vec<str> = []
+    let replaced = false
+    for ln in text.split("\n").clone() {
+        if sched_cron_marker_index(ln.clone(), name.clone()) {
+            if !replaced {
+                out.push(line.clone())
+                replaced = true
+            }
+        } else {
+            out.push(ln.clone())
+        }
+    }
+    let _ = name_tok
+    if replaced {
+        let joined = std.text.join(out.clone(), "\n")
+        if joined.ends_with("\n") || joined.is_empty() {
+            joined.clone()
+        } else {
+            "${joined}\n"
+        }
+    } else if text.is_empty() {
+        "${line}\n"
+    } else if text.ends_with("\n") {
+        "${text}${line}\n"
+    } else {
+        "${text}\n${line}\n"
+    }
+}
+
+/// Returns `text` with the `vaelshell-task:<name>` entry removed,
+/// plus whether any entry was present.
+pub fn crontab_remove(text: str, name: str) -> (str, bool) {
+    let out: Vec<str> = []
+    let removed = false
+    for ln in text.split("\n").clone() {
+        if sched_cron_marker_index(ln.clone(), name.clone()) {
+            removed = true
+        } else {
+            out.push(ln.clone())
+        }
+    }
+    (std.text.join(out.clone(), "\n"), removed)
+}
+
+/// Enables (uncomments) or disables (comments out with `# `) the
+/// `vaelshell-task:<name>` entry in `text`, reporting whether the
+/// entry was present.
+pub fn crontab_set_enabled(text: str, name: str, enabled: bool) -> (str, bool) {
+    let out: Vec<str> = []
+    let found = false
+    for ln in text.split("\n").clone() {
+        let t = ln.trim()
+        let is_entry = sched_cron_marker_index(ln.clone(), name.clone())
+        if is_entry {
+            found = true
+            if enabled {
+                let stripped = if t.starts_with("#") {
+                    t[1u64..t.len()].clone().trim()
+                } else {
+                    t.clone()
+                }
+                out.push(stripped.clone())
+            } else {
+                let bare = if t.starts_with("#") {
+                    t[1u64..t.len()].clone().trim()
+                } else {
+                    t.clone()
+                }
+                out.push("# ${bare}")
+            }
+        } else {
+            out.push(ln.clone())
+        }
+    }
+    (std.text.join(out.clone(), "\n"), found)
+}
+
+/// Parses every `vaelshell-task:<name>` entry out of crontab `text`
+/// (commented-out entries parse as disabled). With `with_user`, the
+/// `/etc/crontab` user field is skipped when splitting schedule from
+/// command.
+pub fn parse_crontab_entries(text: str, with_user: bool) -> Vec<CronEntry> {
+    let out: Vec<CronEntry> = []
+    for raw_ln in text.lines().clone() {
+        let ln = raw_ln.clone()
+        match sched_find_sub(ln.clone(), "# vaelshell-task:") {
+            .Some(mi) => {
+                let after = ln[(mi + 17u64)..ln.len()].clone()
+                let name_toks = sched_split_ws(after.clone())
+                let ename = if name_toks.is_empty() { "" } else { name_toks[0u64].clone() }
+                if ename.is_empty() {
+                    continue
+                }
+                let rest = ln[0u64..mi].clone().trim()
+                let enabled = true
+                if rest.starts_with("#") {
+                    enabled = false
+                    rest = rest[1u64..rest.len()].clone().trim()
+                }
+                let toks = sched_split_ws(rest.clone())
+                let schedule = ""
+                let command = ""
+                if !toks.is_empty() && toks[0u64].starts_with("@") {
+                    schedule = toks[0u64].clone()
+                    let cparts: Vec<str> = []
+                    let start = if with_user { 2u64 } else { 1u64 }
+                    let ti = start
+                    while ti < toks.len() {
+                        cparts.push(toks[ti].clone())
+                        ti += 1u64
+                    }
+                    command = std.text.join(cparts.clone(), " ")
+                } else if toks.len() >= 6u64 {
+                    let sparts: Vec<str> = []
+                    for i in 0..5u64 {
+                        sparts.push(toks[i].clone())
+                    }
+                    schedule = std.text.join(sparts.clone(), " ")
+                    let cparts2: Vec<str> = []
+                    let base = if with_user { 6u64 } else { 5u64 }
+                    let tj = base
+                    while tj < toks.len() {
+                        cparts2.push(toks[tj].clone())
+                        tj += 1u64
+                    }
+                    command = std.text.join(cparts2.clone(), " ")
+                }
+                out.push(CronEntry { name: ename.clone(), schedule: schedule.clone(), command: command.clone(), enabled: enabled })
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+// --- launchd translation -----------------------------------------------------------
+
+priv fn sched_launchd_expansions(spec: CronSpec) -> Vec<Vec<(str, i64)>> {
+    let dicts: Vec<Vec<(str, i64)>> = [[]]
+    let fields: Vec<(str, CronField)> = [
+        ("Month", spec.mon.clone()),
+        ("Day", spec.dom.clone()),
+        ("Weekday", spec.dow.clone()),
+        ("Hour", spec.hour.clone()),
+        ("Minute", spec.minute.clone()),
+    ]
+    for f in fields.clone() {
+        if f.1.star {
+            continue
+        }
+        let next: Vec<Vec<(str, i64)>> = []
+        for d in dicts.clone() {
+            for v in f.1.values.clone() {
+                if next.len() < 1024u64 {
+                    let nd = d.clone()
+                    nd.push((f.0.clone(), v))
+                    next.push(nd.clone())
+                }
+            }
+        }
+        dicts = next.clone()
+    }
+    dicts.clone()
+}
+
+/// Returns how many `StartCalendarInterval` dictionaries the launchd
+/// translation of `spec` expands to (product of the restricted field
+/// sizes; 1 when everything is `*`).
+pub fn sched_launchd_dict_count(spec: CronSpec) -> u64 {
+    if spec.reboot {
+        return 0u64
+    }
+    let fields: Vec<CronField> = [spec.mon.clone(), spec.dom.clone(), spec.dow.clone(), spec.hour.clone(), spec.minute.clone()]
+    let count = 1u64
+    let overflow = false
+    for f in fields.clone() {
+        if !f.star {
+            count *= f.values.len()
+            if count > 1024u64 {
+                overflow = true
+            }
+        }
+    }
+    if overflow { 1025u64 } else { count.clone() }
+}
+
+/// Renders the launchd plist for a scheduled task: label
+/// `com.vaelworks.vaelshell.task.<name>`, `/bin/sh -c` program, and
+/// `StartCalendarInterval` dictionaries expanded from the cron fields
+/// (launchd Weekday uses the tm_wday convention: cron `0` = Sunday
+/// straight through `6` = Saturday). `@reboot` becomes `RunAtLoad`.
+pub fn format_launchd_plist(name: str, spec: CronSpec, cmdline: str, cwd: str) -> str {
+    let label = "com.vaelworks.vaelshell.task.${name}"
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    text.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    text.push("<plist version=\"1.0\">\n<dict>\n")
+    text.push("<key>Label</key>\n<string>${sched_xml_escape(label.clone())}</string>\n")
+    text.push("<key>ProgramArguments</key>\n<array>\n<string>/bin/sh</string>\n<string>-c</string>\n<string>${sched_xml_escape(cmdline.clone())}</string>\n</array>\n")
+    if !cwd.is_empty() {
+        text.push("<key>WorkingDirectory</key>\n<string>${sched_xml_escape(cwd.clone())}</string>\n")
+    }
+    if spec.reboot {
+        text.push("<key>RunAtLoad</key>\n<true/>\n")
+    } else {
+        text.push("<key>StartCalendarInterval</key>\n<array>\n")
+        for d in sched_launchd_expansions(spec.clone()).clone() {
+            text.push("<dict>\n")
+            for pair in d.clone() {
+                text.push("<key>${pair.0}</key>\n<integer>${pair.1}</integer>\n")
+            }
+            text.push("</dict>\n")
+        }
+        text.push("</array>\n")
+    }
+    text.push("</dict>\n</plist>\n")
+    text
+}
+
+// --- Windows Task Scheduler translation ---------------------------------------------
+
+priv fn sched_field_is_step(f: CronField) -> bool {
+    f.raw.contains("/")
+}
+
+/// Classifies how a cron spec maps onto Windows Task Scheduler:
+/// `"onboot"`, `"interval"`, `"daily"`, `"weekly"`, `"monthly"`, or
+/// `"unsupported"` (hour lists/ranges, combined dom+mon dates, and
+/// other shapes neither the neotales Trigger model nor `schtasks`
+/// express faithfully).
+pub fn sched_win_kind(spec: CronSpec) -> str {
+    if spec.reboot {
+        return "onboot"
+    }
+    if !spec.error.is_empty() {
+        return "unsupported"
+    }
+    let others_star = spec.dom.star && spec.mon.star && spec.dow.star
+    if spec.hour.star && others_star && sched_field_is_step(spec.minute.clone()) {
+        return "interval"
+    }
+    if spec.hour.star && spec.minute.values.len() == 1u64 && others_star {
+        return "interval"
+    }
+    if spec.hour.values.len() == 1u64 && spec.minute.values.len() == 1u64 {
+        if spec.dom.star && spec.mon.star && spec.dow.star {
+            return "daily"
+        }
+        if spec.dom.star && spec.mon.star && !spec.dow.star {
+            return "weekly"
+        }
+        if !spec.dom.star && spec.dom.values.len() == 1u64 && spec.mon.star && spec.dow.star {
+            return "monthly"
+        }
+    }
+    "unsupported"
+}
+
+/// Returns the repetition interval in minutes for an `"interval"`
+/// Windows mapping (`*/15` -> 15; bare hourly -> 60; else 0).
+pub fn sched_win_interval_minutes(spec: CronSpec) -> i64 {
+    if sched_field_is_step(spec.minute.clone()) {
+        let parts = sched_split_byte(spec.minute.raw.clone(), 47u8)
+        if parts.len() == 2u64 {
+            match sched_parse_i64(parts[1].clone().trim()) {
+                .Some(n) => return n,
+                .None => (),
+            }
+        }
+        if spec.minute.values.len() >= 2u64 {
+            return spec.minute.values[1] - spec.minute.values[0]
+        }
+        return 60i64
+    }
+    if spec.hour.star {
+        return 60i64
+    }
+    0i64
+}
+
+/// Returns the `HH:MM` start time (first hour/minute values) for the
+/// Windows daily/weekly/monthly/interval mappings.
+pub fn sched_win_start_hhmm(spec: CronSpec) -> str {
+    let h = if spec.hour.values.is_empty() { 0i64 } else { spec.hour.values[0] }
+    let m = if spec.minute.values.is_empty() { 0i64 } else { spec.minute.values[0] }
+    "${sched_pad2(h)}:${sched_pad2(m)}"
+}
+
+priv fn sched_win_weekday(d: i64) -> neotales.win.scheduler.Weekday {
+    match d {
+        0i64 => .Sunday,
+        1i64 => .Monday,
+        2i64 => .Tuesday,
+        3i64 => .Wednesday,
+        4i64 => .Thursday,
+        5i64 => .Friday,
+        _ => .Saturday,
+    }
+}
+
+priv fn sched_win_trigger(spec: CronSpec) -> neotales.win.scheduler.Trigger {
+    let kind = sched_win_kind(spec.clone())
+    let hhmm = sched_win_start_hhmm(spec.clone())
+    let start_time = "2026-01-01T${hhmm}:00"
+    if kind == "onboot" {
+        return .OnBoot
+    }
+    if kind == "interval" {
+        let mins = sched_win_interval_minutes(spec.clone())
+        let every = if mins < 1i64 { 60i64 } else { mins }
+        return .Interval { start_time: start_time.clone(), every_minutes: every.to_u32() }
+    }
+    if kind == "weekly" {
+        let days: Vec<neotales.win.scheduler.Weekday> = []
+        for d in spec.dow.values.clone() {
+            days.push(sched_win_weekday(d))
+        }
+        return .Weekly { start_time: start_time.clone(), weeks_interval: 1u32, weekdays: days.clone() }
+    }
+    if kind == "daily" {
+        return .Daily { start_time: start_time.clone(), days_interval: 1u32 }
+    }
+    .Once { start_boundary: start_time.clone() }
+}
+
+// --- Backend resolution --------------------------------------------------------------
+
+/// Resolves the concrete backend name for (`os_name`, requested
+/// backend, systemctl presence): `auto` picks systemd-or-cron on
+/// Linux, launchd on macOS, schtasks on Windows. Returns `""` when an
+/// explicitly requested backend does not belong to `os_name`, and
+/// `"unsupported"` for unknown operating systems under `auto`.
+pub fn sched_backend_name(os_name: str, requested: str, has_systemctl: bool) -> str {
+    let req = sched_lower(requested.trim())
+    if req == "auto" || req.is_empty() {
+        if os_name == "linux" {
+            return if has_systemctl { "systemd" } else { "cron" }
+        }
+        if os_name == "macos" {
+            return "launchd"
+        }
+        if os_name == "windows" {
+            return "schtasks"
+        }
+        return "unsupported"
+    }
+    if req == "systemd" {
+        return if os_name == "linux" { "systemd" } else { "" }
+    }
+    if req == "cron" {
+        return if os_name == "linux" { "cron" } else { "" }
+    }
+    if req == "launchd" {
+        return if os_name == "macos" { "launchd" } else { "" }
+    }
+    if req == "schtasks" {
+        return if os_name == "windows" { "schtasks" } else { "" }
+    }
+    ""
+}
+
+priv struct SchedBackend {
+    scope: str,
+    os: str,
+    backend: str,
+    target: str,
+    notes: str,
+    kind: str,
+}
+
+priv fn sched_home(ev: Evaluator) -> str {
+    ev.env_vars.lookup("HOME") ?? (ev.env_vars.lookup("USERPROFILE") ?? "")
+}
+
+priv fn sched_systemd_dir(ev: Evaluator, scope: str) -> str {
+    if scope == "machine" {
+        return "/etc/systemd/system"
+    }
+    let xdg = ev.env_vars.lookup("XDG_CONFIG_HOME") ?? ""
+    let base = if !xdg.is_empty() {
+        xdg.clone()
+    } else {
+        let home = sched_home(ev)
+        if !home.is_empty() { "${home}/.config" } else { ".config" }
+    }
+    ev.resolve_user_path("${base}/systemd/user")
+}
+
+priv fn sched_launchd_dir(ev: Evaluator, scope: str) -> str {
+    if scope == "machine" {
+        return "/Library/LaunchDaemons"
+    }
+    let home = sched_home(ev)
+    if !home.is_empty() {
+        ev.resolve_user_path("${home}/Library/LaunchAgents")
+    } else {
+        ev.resolve_user_path("~/Library/LaunchAgents")
+    }
+}
+
+priv fn sched_has_systemctl() -> bool needs { std.sys.Fs } {
+    let a = std.sys.Fs.exists("/usr/bin/systemctl") catch { std.sys.IoError { .. } => false }
+    if a {
+        return true
+    }
+    std.sys.Fs.exists("/bin/systemctl") catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sched_resolve_scope(op: str, opts: Vec<(str, Value)>) -> str fails { VshError } {
+    let raw = sched_opt_text(opts.clone(), "scope") ?? "user"
+    let scope = sched_lower(raw.trim())
+    if scope.is_empty() {
+        return "user"
+    }
+    if scope == "user" || scope == "machine" {
+        return scope
+    }
+    fail sched_fail(op, "invalid --scope '${raw}' (expected user or machine)")
+}
+
+priv fn sched_resolve_backend(ev: Evaluator, op: str, opts: Vec<(str, Value)>) -> SchedBackend needs { std.sys.Fs } fails { VshError } {
+    let scope = sched_resolve_scope(op.clone(), opts.clone())?
+    let requested_raw = sched_opt_text(opts.clone(), "backend") ?? "auto"
+    let requested = sched_lower(requested_raw.trim())
+    if requested.is_empty() {
+        fail sched_fail(op, "invalid --backend '' (expected auto, systemd, cron, launchd, or schtasks)")
+    }
+    if requested != "auto" && requested != "systemd" && requested != "cron" && requested != "launchd" && requested != "schtasks" {
+        fail sched_fail(op, "invalid --backend '${requested_raw}' (expected auto, systemd, cron, launchd, or schtasks)")
+    }
+    let os_name = os_host_name()
+    let backend = sched_backend_name(os_name.clone(), requested.clone(), sched_has_systemctl())
+    if backend.is_empty() {
+        fail sched_fail(op, "--backend ${requested} is only supported on ${sched_backend_home_os(requested.clone())}, not on ${os_name}")
+    }
+    if backend == "unsupported" {
+        return SchedBackend {
+            scope: scope.clone(),
+            os: os_name.clone(),
+            backend: "unsupported".clone(),
+            target: "".clone(),
+            notes: "std/schedule is supported on Linux, macOS, and Windows only".clone(),
+            kind: "unsupported".clone(),
+        }
+    }
+    if backend == "systemd" {
+        let dir = sched_systemd_dir(ev, scope.clone())
+        let notes = if scope == "machine" {
+            "systemd .service/.timer units in /etc/systemd/system (machine scope requires root); @reboot maps to OnBootSec=0"
+        } else {
+            "systemd user .service/.timer units (vaelshell-task-<name>.*); @reboot maps to OnBootSec=0; use --backend cron for a crontab entry"
+        }
+        return SchedBackend { scope: scope.clone(), os: os_name.clone(), backend: backend.clone(), target: dir.clone(), notes: notes.clone(), kind: "systemd".clone() }
+    }
+    if backend == "cron" && scope == "machine" {
+        return SchedBackend {
+            scope: scope.clone(),
+            os: os_name.clone(),
+            backend: backend.clone(),
+            target: "/etc/crontab".clone(),
+            notes: "entries appended to /etc/crontab with a user field (machine scope requires root)".clone(),
+            kind: "cron-machine".clone(),
+        }
+    }
+    if backend == "cron" {
+        let notes = if requested == "cron" {
+            "per-user crontab managed via crontab -l/- (entries tagged # vaelshell-task:<name>)"
+        } else {
+            "no systemctl binary found, falling back to the per-user crontab (crontab -l/-; entries tagged # vaelshell-task:<name>)"
+        }
+        return SchedBackend { scope: scope.clone(), os: os_name.clone(), backend: backend.clone(), target: "crontab".clone(), notes: notes.clone(), kind: "cron-user".clone() }
+    }
+    if backend == "launchd" {
+        let dir = sched_launchd_dir(ev, scope.clone())
+        let notes = if scope == "machine" {
+            "LaunchDaemon plist in /Library/LaunchDaemons (machine scope requires root); @reboot maps to RunAtLoad"
+        } else {
+            "LaunchAgent plist (StartCalendarInterval; @reboot maps to RunAtLoad)"
+        }
+        return SchedBackend { scope: scope.clone(), os: os_name.clone(), backend: backend.clone(), target: dir.clone(), notes: notes.clone(), kind: "launchd".clone() }
+    }
+    SchedBackend {
+        scope: scope.clone(),
+        os: os_name.clone(),
+        backend: backend.clone(),
+        target: "\\VaelShell".clone(),
+        notes: "Task Scheduler tasks in the \\VaelShell folder via neotales.win.scheduler/schtasks; @reboot maps to a boot trigger".clone(),
+        kind: "schtasks".clone(),
+    }
+}
+
+priv fn sched_backend_home_os(backend: str) -> str {
+    if backend == "systemd" || backend == "cron" {
+        "Linux"
+    } else if backend == "launchd" {
+        "macOS"
+    } else if backend == "schtasks" {
+        "Windows"
+    } else {
+        "Linux, macOS, or Windows"
+    }
+}
+
+priv fn sched_require_supported(op: str, info: SchedBackend) -> () fails { VshError } {
+    if info.kind == "unsupported" {
+        fail sched_fail(op, "std/schedule is only supported on Linux, macOS, and Windows")
+    }
+}
+
+priv fn sched_backend_record(info: SchedBackend) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("scope", Value.Str(info.scope.clone()))
+    m.insert("os", Value.Str(info.os.clone()))
+    m.insert("backend", Value.Str(info.backend.clone()))
+    m.insert("target", Value.Str(info.target.clone()))
+    m.insert("notes", Value.Str(info.notes.clone()))
+    Value.Record(m)
+}
+
+priv fn sched_entry_record(name: str, schedule: str, command: str, enabled: bool, backend: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("schedule", Value.Str(schedule.clone()))
+    m.insert("command", Value.Str(command.clone()))
+    m.insert("enabled", Value.Bool(enabled))
+    m.insert("backend", Value.Str(backend.clone()))
+    Value.Record(m)
+}
+
+priv fn sched_create_record(name: str, cron_text: str, info: SchedBackend, target: str) -> Value {
+    let m: Map<str, Value> = Map.new()
+    m.insert("name", Value.Str(name.clone()))
+    m.insert("cron", Value.Str(cron_text.clone()))
+    m.insert("backend", Value.Str(info.backend.clone()))
+    m.insert("target", Value.Str(target.clone()))
+    m.insert("created", Value.Bool(true))
+    Value.Record(m)
+}
+
+priv fn sched_systemctl_argv(scope: str, tail: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["systemctl"]
+    if scope == "user" {
+        argv.push("--user")
+    }
+    for a in tail.clone() {
+        argv.push(a.clone())
+    }
+    argv
+}
+
+priv fn sched_launchd_domain(ev: Evaluator, machine: bool) -> str needs { neotales.os.Sys } {
+    if machine {
+        return "system"
+    }
+    match neotales.os.effective_uid() {
+        .Some(uid) => "gui/${uid}",
+        .None => "gui/current",
+    }
+}
+
+priv fn sched_cron_read_user(op: str) -> str needs { std.sys.Process } fails { VshError } {
+    let checked = sched_run_text(op.clone(), "crontab", ["-l"], .None)?
+    if checked.0 == 0i64 { checked.1.clone() } else { "" }
+}
+
+priv fn sched_cron_write_user(op: str, text: str) -> () needs { std.sys.Process } fails { VshError } {
+    let _o = sched_run_checked(op.clone(), "crontab", ["-"], .Some(std.bytes.of_str(text.clone())))?
+    ()
+}
+
+priv fn sched_windows_task_name(name: str) -> str {
+    "VaelShell\\${name}"
+}
+
+priv fn sched_windows_error(op: str, e: neotales.win.scheduler.SchedulerError) -> VshError {
+    sched_fail(op, neotales.win.scheduler.SchedulerError.describe(e))
+}
+
+/// Evaluates a `std/schedule` function (`schedule-backend`,
+/// `schedule-list`, `schedule-create`, `schedule-remove`,
+/// `schedule-enable`, `schedule-disable`, `schedule-run`) in call or
+/// command/pipeline form. Cron expressions are validated by the pure
+/// `parse_cron` parser and translated per backend (see the file
+/// header); mutations honor `--dry-run`, `--readonly-fs`,
+/// `--allow-dir` (file targets), and `--no-exec`.
+pub fn Evaluator.eval_schedule_op(mut ev: Evaluator, op: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.win.scheduler.TaskScheduler } fails { VshError } {
+    let info = sched_resolve_backend(ev.clone(), op.clone(), opts.clone())?
+
+    if op == "schedule-backend" {
+        return sched_backend_record(info.clone())
+    }
+
+    sched_require_supported(op.clone(), info.clone())?
+
+    if op == "schedule-list" {
+        if ev.dry_run {
+            ev.stderr_buf.push_str("[dry-run] schedule-list (backend=${info.backend}, scope=${info.scope})\n")
+            let empty: Vec<Value> = []
+            return Value.List(empty)
+        }
+        if info.kind == "systemd" {
+            ev.sandbox_check_read(info.target.clone())?
+            let out: Vec<Value> = []
+            let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(info.target.clone()) catch { std.sys.IoError { .. } => [] }
+            let names: Vec<str> = []
+            for e in entries.clone() {
+                names.push(e.name.clone())
+            }
+            for fname in sort_strings(names.clone()) {
+                if fname.starts_with("vaelshell-task-") && fname.ends_with(".service") {
+                    let text = sched_read_text(std.path.join(info.target.clone(), fname.clone()))
+                    let ename = fname[15u64..(fname.len() - 8u64)].clone()
+                    let ecron = ""
+                    let ecmd = ""
+                    for ln in text.lines().clone() {
+                        if ln.starts_with("# name:") {
+                            ename = ln[7u64..ln.len()].clone().trim()
+                        } else if ln.starts_with("# cron:") {
+                            ecron = ln[7u64..ln.len()].clone().trim()
+                        } else if ln.starts_with("# command:") {
+                            ecmd = ln[10u64..ln.len()].clone().trim()
+                        }
+                    }
+                    let timer_path = std.path.join(info.target.clone(), "vaelshell-task-${ename}.timer")
+                    let timer_ex = std.sys.Fs.exists(timer_path.clone()) catch { std.sys.IoError { .. } => false }
+                    out.push(sched_entry_record(ename.clone(), ecron.clone(), ecmd.clone(), timer_ex, info.backend.clone()))
+                }
+            }
+            return Value.List(out)
+        }
+        if info.kind == "launchd" {
+            ev.sandbox_check_read(info.target.clone())?
+            let out2: Vec<Value> = []
+            let entries2: Vec<std.sys.DirEntry> = std.sys.Fs.list(info.target.clone()) catch { std.sys.IoError { .. } => [] }
+            for e2 in entries2.clone() {
+                let prefix = "com.vaelworks.vaelshell.task."
+                if e2.name.starts_with(prefix) && e2.name.ends_with(".plist") {
+                    let ename2 = e2.name[prefix.len()..(e2.name.len() - 6u64)].clone()
+                    out2.push(sched_entry_record(ename2.clone(), "", "", true, info.backend.clone()))
+                }
+            }
+            return Value.List(out2)
+        }
+        if info.kind == "cron-user" {
+            let text = sched_cron_read_user(op.clone())?
+            let out3: Vec<Value> = []
+            for e3 in parse_crontab_entries(text.clone(), false).clone() {
+                out3.push(sched_entry_record(e3.name.clone(), e3.schedule.clone(), e3.command.clone(), e3.enabled, info.backend.clone()))
+            }
+            return Value.List(out3)
+        }
+        if info.kind == "cron-machine" {
+            ev.sandbox_check_read("/etc/crontab")?
+            let text = sched_read_text("/etc/crontab")
+            let out4: Vec<Value> = []
+            for e4 in parse_crontab_entries(text.clone(), true).clone() {
+                out4.push(sched_entry_record(e4.name.clone(), e4.schedule.clone(), e4.command.clone(), e4.enabled, info.backend.clone()))
+            }
+            return Value.List(out4)
+        }
+        // schtasks
+        let listed: Result<Vec<neotales.win.scheduler.TaskInfo>, neotales.win.scheduler.SchedulerError> = try {
+            .Ok(neotales.win.scheduler.TaskScheduler.list("")?)
+        } catch {
+            e => .Err(e),
+        }
+        match listed {
+            .Err(e) => fail sched_windows_error(op.clone(), e),
+            .Ok(items) => {
+                let out5: Vec<Value> = []
+                for t in items.clone() {
+                    let tname = t.name.clone()
+                    if tname.contains("VaelShell") {
+                        let bare = match sched_find_sub(tname.clone(), "VaelShell\\") {
+                            .Some(idx) => tname[(idx + 10u64)..tname.len()].clone(),
+                            .None => tname.clone(),
+                        }
+                        let enabled = t.status.clone() != "Disabled"
+                        out5.push(sched_entry_record(bare.clone(), "", "", enabled, info.backend.clone()))
+                    }
+                }
+                return Value.List(out5)
+            },
+        }
+    }
+
+    if op == "schedule-create" {
+        let name = ""
+        let cmd = ""
+        if piped_in.is_some() {
+            cmd = Value.to_text(piped_in.clone() ?? Value.Null)
+            name = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+        } else {
+            name = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else { "" }
+            cmd = if vals.len() >= 2u64 { Value.to_text(vals[1].clone()) } else { "" }
+        }
+        if name.is_empty() {
+            fail sched_fail(op.clone(), "schedule-create requires a task name")
+        }
+        sched_check_name(op.clone(), name.clone())?
+        if cmd.is_empty() {
+            fail sched_fail(op.clone(), "schedule-create requires a command to run")
+        }
+        if sched_contains_bad_line(cmd.clone()) {
+            fail sched_fail(op.clone(), "schedule-create: command must not contain CR or LF")
+        }
+        let cron_raw = match sched_opt_text(opts.clone(), "cron") {
+            .Some(c) => {
+                if c.trim().is_empty() {
+                    if piped_in.is_some() && vals.len() >= 2u64 {
+                        Value.to_text(vals[1].clone())
+                    } else if vals.len() >= 3u64 {
+                        Value.to_text(vals[2].clone())
+                    } else {
+                        ""
+                    }
+                } else {
+                    c.clone()
+                }
+            },
+            .None => {
+                if piped_in.is_some() && vals.len() >= 2u64 {
+                    Value.to_text(vals[1].clone())
+                } else if vals.len() >= 3u64 {
+                    Value.to_text(vals[2].clone())
+                } else {
+                    ""
+                }
+            },
+        }
+        if cron_raw.is_empty() {
+            fail sched_fail(op.clone(), "schedule-create requires a cron expression via --cron <expr> (min hour dom mon dow, or @hourly/@daily/@weekly/@monthly/@reboot)")
+        }
+        let spec = parse_cron(cron_raw.clone())
+        if !spec.error.is_empty() {
+            fail sched_fail(op.clone(), "invalid cron expression '${cron_raw}': ${spec.error}")
+        }
+        if spec.reboot == false && sched_launchd_dict_count(spec.clone()) > 1024u64 && info.kind == "launchd" {
+            fail sched_fail(op.clone(), "cron expression '${cron_raw}' expands to too many launchd StartCalendarInterval entries (max 1024); narrow the fields or use --backend systemd/cron on Linux")
+        }
+        let args = sched_opt_args(opts.clone())
+        for a in args.clone() {
+            if sched_contains_bad_line(a.clone()) {
+                fail sched_fail(op.clone(), "schedule-create: arguments must not contain CR or LF")
+            }
+        }
+        let cwd_raw = sched_opt_text(opts.clone(), "cwd") ?? ""
+        if sched_contains_bad_line(cwd_raw.clone()) {
+            fail sched_fail(op.clone(), "schedule-create: --cwd must not contain CR or LF")
+        }
+        let cwd = if cwd_raw.is_empty() { "" } else { ev.resolve_user_path(cwd_raw.clone()) }
+        let description = sched_opt_text(opts.clone(), "description") ?? ""
+        if sched_contains_bad_line(description.clone()) {
+            fail sched_fail(op.clone(), "schedule-create: --description must not contain CR or LF")
+        }
+        let cmdline = sched_shell_line(cmd.clone(), args.clone())
+
+        if info.kind == "systemd" {
+            let svc_path = "${info.target}/vaelshell-task-${name}.service"
+            let timer_path = "${info.target}/vaelshell-task-${name}.timer"
+            let desc = "schedule-create ${name} (backend=systemd, target=${timer_path}, cron=${spec.normalized})"
+            if sched_gate(mut ev, desc.clone())? {
+                return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), timer_path.clone())
+            }
+            let _sk = ev.sandbox_check_write(svc_path.clone(), desc.clone())?
+            sched_write_or_fail(op.clone(), svc_path.clone(), format_systemd_service(name.clone(), spec.clone(), cmdline.clone(), cwd.clone(), description.clone()))?
+            sched_write_or_fail(op.clone(), timer_path.clone(), format_systemd_timer(name.clone(), spec.clone(), description.clone()))?
+            let _r1 = sched_run_checked(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["daemon-reload"]), .None)?
+            let _r2 = sched_run_checked(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["enable", "--now", "vaelshell-task-${name}.timer"]), .None)?
+            return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), timer_path.clone())
+        }
+        if info.kind == "launchd" {
+            let plist_path = "${info.target}/com.vaelworks.vaelshell.task.${name}.plist"
+            let desc = "schedule-create ${name} (backend=launchd, target=${plist_path}, cron=${spec.normalized})"
+            if sched_gate(mut ev, desc.clone())? {
+                return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), plist_path.clone())
+            }
+            let _sk2 = ev.sandbox_check_write(plist_path.clone(), desc.clone())?
+            sched_write_or_fail(op.clone(), plist_path.clone(), format_launchd_plist(name.clone(), spec.clone(), cmdline.clone(), cwd.clone()))?
+            let domain = sched_launchd_domain(ev.clone(), info.scope == "machine")
+            let _r3 = sched_run_checked(op.clone(), "launchctl", ["bootstrap", domain.clone(), plist_path.clone()], .None)?
+            return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), plist_path.clone())
+        }
+        if info.kind == "cron-user" {
+            let desc = "schedule-create ${name} (backend=cron, target=crontab, cron=${spec.normalized})"
+            if sched_gate(mut ev, desc.clone())? {
+                return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "crontab")
+            }
+            let current = sched_cron_read_user(op.clone())?
+            let line = format_crontab_line(spec.clone(), name.clone(), cmdline.clone(), "")
+            sched_cron_write_user(op.clone(), crontab_upsert(current.clone(), line.clone(), name.clone()))?
+            return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "crontab")
+        }
+        if info.kind == "cron-machine" {
+            let desc = "schedule-create ${name} (backend=cron, target=/etc/crontab, cron=${spec.normalized})"
+            if sched_gate(mut ev, desc.clone())? {
+                return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "/etc/crontab")
+            }
+            let _sk3 = ev.sandbox_check_write("/etc/crontab", desc.clone())?
+            let user = ev.env_vars.lookup("USER") ?? "root"
+            let current = sched_read_text("/etc/crontab")
+            let line = format_crontab_line(spec.clone(), name.clone(), cmdline.clone(), user.clone())
+            sched_write_or_fail(op.clone(), "/etc/crontab", crontab_upsert(current.clone(), line.clone(), name.clone()))?
+            return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "/etc/crontab")
+        }
+        // schtasks
+        let task_name = sched_windows_task_name(name.clone())
+        let desc = "schedule-create ${name} (backend=schtasks, target=\\${task_name}, cron=${spec.normalized})"
+        if sched_gate(mut ev, desc.clone())? {
+            return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "\\${task_name}")
+        }
+        let kind = sched_win_kind(spec.clone())
+        if kind == "unsupported" {
+            fail sched_fail(op.clone(), "cron expression '${cron_raw}' cannot be represented by Windows Task Scheduler triggers (supported: hourly/interval steps, daily, weekly, monthly on one day-of-month, and @reboot)")
+        }
+        if kind == "monthly" {
+            let hhmm = sched_win_start_hhmm(spec.clone())
+            let dom = if spec.dom.values.is_empty() { 1i64 } else { spec.dom.values[0] }
+            let tr = if cmdline.contains(" ") { "\"${cmdline}\"" } else { cmdline.clone() }
+            let _r4 = sched_run_checked(op.clone(), "schtasks", ["/Create", "/TN", "\\${task_name}", "/TR", tr.clone(), "/SC", "MONTHLY", "/D", "${dom}", "/ST", hhmm.clone(), "/F"], .None)?
+            return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "\\${task_name}")
+        }
+        let first_toks = sched_split_ws(cmd.clone())
+        let prog = if first_toks.is_empty() { cmd.clone() } else { first_toks[0].clone() }
+        let arg_parts: Vec<str> = []
+        let cmd_rest = if first_toks.len() > 1u64 {
+            let rest_toks: Vec<str> = []
+            for ti in 1..first_toks.len() {
+                rest_toks.push(first_toks[ti].clone())
+            }
+            std.text.join(rest_toks.clone(), " ")
+        } else {
+            ""
+        }
+        if !cmd_rest.is_empty() {
+            arg_parts.push(cmd_rest.clone())
+        }
+        for a2 in args.clone() {
+            arg_parts.push(sched_shell_quote(a2.clone()))
+        }
+        let tspec = neotales.win.scheduler.TaskSpec {
+            name: task_name.clone(),
+            description: "vaelshell-task cron=${spec.normalized} cmd=${cmdline}",
+            trigger: sched_win_trigger(spec.clone()),
+            action: neotales.win.scheduler.TaskAction { command: prog.clone(), args: std.text.join(arg_parts.clone(), " "), working_dir: cwd.clone() },
+            run_level: .LeastPrivilege,
+            enabled: true,
+            logon_type: .InteractiveToken,
+            user_id: .None,
+        }
+        let made: Result<(), neotales.win.scheduler.SchedulerError> = try {
+            neotales.win.scheduler.TaskScheduler.create(tspec, true)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match made {
+            .Err(e) => fail sched_windows_error(op.clone(), e),
+            .Ok(()) => return sched_create_record(name.clone(), spec.normalized.clone(), info.clone(), "\\${task_name}"),
+        }
+    }
+
+    // schedule-remove / schedule-enable / schedule-disable / schedule-run
+    let name = if !vals.is_empty() {
+        Value.to_text(vals[0].clone())
+    } else if piped_in is .Some(pv) {
+        Value.to_text(pv.clone())
+    } else {
+        ""
+    }
+    if name.is_empty() {
+        fail sched_fail(op.clone(), "${op} requires a task name")
+    }
+    sched_check_name(op.clone(), name.clone())?
+    let desc = "${op} ${name} (backend=${info.backend}, scope=${info.scope})"
+
+    if info.kind == "systemd" {
+        let svc_path = "${info.target}/vaelshell-task-${name}.service"
+        let timer_path = "${info.target}/vaelshell-task-${name}.timer"
+        let exists = std.sys.Fs.exists(svc_path.clone()) catch { std.sys.IoError { .. } => false }
+        if sched_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        if !exists {
+            return Value.Bool(false)
+        }
+        if op == "schedule-remove" {
+            let _sk4 = ev.sandbox_check_write(svc_path.clone(), desc.clone())?
+            let _d1: Option<(i64, str)> = try { Option.Some(sched_run_text(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["disable", "--now", "vaelshell-task-${name}.timer"]), .None)?) } catch { _ => Option.None }
+            let _rm1: Option<()> = try { std.sys.Fs.remove(svc_path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            let _rm2: Option<()> = try { std.sys.Fs.remove(timer_path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            let _d2: Option<(i64, str)> = try { Option.Some(sched_run_text(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["daemon-reload"]), .None)?) } catch { _ => Option.None }
+            return Value.Bool(true)
+        }
+        if op == "schedule-enable" {
+            let _r = sched_run_checked(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["enable", "--now", "vaelshell-task-${name}.timer"]), .None)?
+            return Value.Bool(true)
+        }
+        if op == "schedule-disable" {
+            let _r = sched_run_checked(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["disable", "--now", "vaelshell-task-${name}.timer"]), .None)?
+            return Value.Bool(true)
+        }
+        let _r = sched_run_checked(op.clone(), "systemctl", sched_systemctl_argv(info.scope.clone(), ["start", "vaelshell-task-${name}.service"]), .None)?
+        return Value.Bool(true)
+    }
+
+    if info.kind == "launchd" {
+        let plist_path = "${info.target}/com.vaelworks.vaelshell.task.${name}.plist"
+        let label = "com.vaelworks.vaelshell.task.${name}"
+        let exists = std.sys.Fs.exists(plist_path.clone()) catch { std.sys.IoError { .. } => false }
+        let domain = sched_launchd_domain(ev.clone(), info.scope == "machine")
+        if sched_gate(mut ev, desc.clone())? {
+            return Value.Bool(exists)
+        }
+        if !exists {
+            return Value.Bool(false)
+        }
+        if op == "schedule-remove" {
+            let _sk5 = ev.sandbox_check_write(plist_path.clone(), desc.clone())?
+            let _b1: Option<(i64, str)> = try { Option.Some(sched_run_text(op.clone(), "launchctl", ["bootout", "${domain}/${label}"], .None)?) } catch { _ => Option.None }
+            let _rm3: Option<()> = try { std.sys.Fs.remove(plist_path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            return Value.Bool(true)
+        }
+        if op == "schedule-enable" {
+            let _r = sched_run_checked(op.clone(), "launchctl", ["bootstrap", domain.clone(), plist_path.clone()], .None)?
+            return Value.Bool(true)
+        }
+        if op == "schedule-disable" {
+            let _r = sched_run_checked(op.clone(), "launchctl", ["bootout", "${domain}/${label}"], .None)?
+            return Value.Bool(true)
+        }
+        let _r = sched_run_checked(op.clone(), "launchctl", ["kickstart", "-k", "${domain}/${label}"], .None)?
+        return Value.Bool(true)
+    }
+
+    if info.kind == "cron-user" || info.kind == "cron-machine" {
+        let machine = info.kind == "cron-machine"
+        if sched_gate(mut ev, desc.clone())? {
+            return Value.Bool(true)
+        }
+        let current = if machine {
+            let _sk6 = ev.sandbox_check_write("/etc/crontab", desc.clone())?
+            sched_read_text("/etc/crontab")
+        } else {
+            sched_cron_read_user(op.clone())?
+        }
+        let entries = parse_crontab_entries(current.clone(), machine)
+        let found = false
+        let found_cmd = ""
+        for e5 in entries.clone() {
+            if e5.name == name {
+                found = true
+                found_cmd = e5.command.clone()
+            }
+        }
+        if !found {
+            return Value.Bool(false)
+        }
+        if op == "schedule-run" {
+            let _o2 = ev.run_external_command("/bin/sh", ["-c", found_cmd.clone()], [], .None, false)?
+            return Value.Bool(true)
+        }
+        let new_text = if op == "schedule-remove" {
+            crontab_remove(current.clone(), name.clone()).0.clone()
+        } else if op == "schedule-enable" {
+            crontab_set_enabled(current.clone(), name.clone(), true).0.clone()
+        } else {
+            crontab_set_enabled(current.clone(), name.clone(), false).0.clone()
+        }
+        if machine {
+            sched_write_or_fail(op.clone(), "/etc/crontab", new_text.clone())?
+        } else {
+            sched_cron_write_user(op.clone(), new_text.clone())?
+        }
+        return Value.Bool(true)
+    }
+
+    // schtasks
+    if sched_gate(mut ev, desc.clone())? {
+        return Value.Bool(true)
+    }
+    let task_name = sched_windows_task_name(name.clone())
+    if op == "schedule-run" {
+        let ran: Result<(), neotales.win.scheduler.SchedulerError> = try {
+            neotales.win.scheduler.TaskScheduler.run(task_name.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match ran {
+            .Ok(()) => return Value.Bool(true),
+            .Err(.NotFound) => return Value.Bool(false),
+            .Err(e) => fail sched_windows_error(op.clone(), e),
+        }
+    }
+    if op == "schedule-remove" {
+        let del: Result<(), neotales.win.scheduler.SchedulerError> = try {
+            neotales.win.scheduler.TaskScheduler.delete(task_name.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match del {
+            .Ok(()) => return Value.Bool(true),
+            .Err(.NotFound) => return Value.Bool(false),
+            .Err(e) => fail sched_windows_error(op.clone(), e),
+        }
+    }
+    let en = op == "schedule-enable"
+    let toggled: Result<(), neotales.win.scheduler.SchedulerError> = try {
+        neotales.win.scheduler.TaskScheduler.set_enabled(task_name.clone(), en)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match toggled {
+        .Ok(()) => Value.Bool(true),
+        .Err(.NotFound) => Value.Bool(false),
+        .Err(e) => fail sched_windows_error(op.clone(), e),
+    }
+}

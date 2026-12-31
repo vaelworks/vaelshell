@@ -202,6 +202,16 @@ Lock {
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     }
     LockedDep {
+      name: "neotales.win.service"
+      url: "https://github.com/neotales/blood.git"
+      version: "0.0.6"
+      ref: "refs/tags/v0.0.6"
+      commit: "eea8f50894ea486d856b293e5c43facd488fb408"
+      hash: "blake3:59d17fbb85586ec890813d5cc25671b4cb7b1f1a229965a0a51c1dbafdc4035b"
+      path: "lib/win/service"
+      allow_ffi: true
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

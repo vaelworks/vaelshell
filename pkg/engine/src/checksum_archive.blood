@@ -309,7 +309,7 @@ fn Evaluator.ca_file_digest(ev: Evaluator, op: str, resolved: str, display: str,
 /// Evaluates a `std/checksum` function (call or command/pipeline form),
 /// honoring `--allow-dir` for reads and `--readonly-fs`/`--dry-run` for
 /// `checksum-create --output` writes.
-pub fn Evaluator.eval_checksum_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_checksum_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     let algo = ca_algo_from_opts(opts.clone())
     if name == "checksum-file" {
         let raw_path = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
@@ -841,7 +841,7 @@ fn Evaluator.ca_collect_inputs(ev: Evaluator, inputs: Vec<str>) -> Vec<CaEntry> 
     out
 }
 
-fn Evaluator.ca_run_tar(mut ev: Evaluator, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn Evaluator.ca_run_tar(mut ev: Evaluator, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     if ev.no_exec {
         fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
     }
@@ -852,7 +852,7 @@ fn Evaluator.ca_run_tar(mut ev: Evaluator, op: str, args: Vec<str>) -> str needs
     }
 }
 
-fn Evaluator.ca_bz2_list(mut ev: Evaluator, op: str, archive_resolved: str) -> Vec<CaEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+fn Evaluator.ca_bz2_list(mut ev: Evaluator, op: str, archive_resolved: str) -> Vec<CaEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     let listing = ev.ca_run_tar(op.clone(), ["-tvjf".clone(), archive_resolved.clone()])?
     let entries: Vec<CaEntry> = []
     for line in listing.split("\n") {
@@ -942,7 +942,7 @@ priv fn ca_symlink_in_path(ev: Evaluator, dest_resolved: str, rel_path: str) -> 
 /// honoring `--allow-dir`/`--readonly-fs`/`--dry-run`. Extraction inspects
 /// every entry (including link targets and existing symlink components)
 /// before writing anything.
-pub fn Evaluator.eval_archive_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_archive_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     if name == "archive-list" {
         let raw = if !vals.is_empty() { Value.to_text(vals[0].clone()) } else if piped_in is .Some(pv) { Value.to_text(pv) } else { "" }
         if raw.is_empty() {
@@ -1197,7 +1197,7 @@ pub fn Evaluator.eval_archive_op(mut ev: Evaluator, name: str, vals: Vec<Value>,
 /// `Range` (`--resume`), renders a progress line to stderr when
 /// interactive or `--progress` is given, and verifies `--checksum` before
 /// the `.part` file is moved into place.
-pub fn Evaluator.eval_http_download_op(mut ev: Evaluator, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
+pub fn Evaluator.eval_http_download_op(mut ev: Evaluator, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, WinEnvBroadcast } fails { VshError } {
     let op = "http-download".clone()
     let url = ""
     let raw_dest = ""

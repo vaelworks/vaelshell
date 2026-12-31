@@ -84,7 +84,7 @@ pub fn all_std_modules() -> Vec<str> {
         "json", "yaml", "toml", "ini", "csv", "tsv", "semver",
         "ansi", "log", "datetime", "paths", "winreg",
         "workers", "progress", "help", "util", "assert", "keychain", "binary",
-        "fs", "regex", "http", "env", "checksum", "archive", "process", "net",
+        "fs", "regex", "http", "env", "checksum", "archive", "process", "net", "schedule",
     ]
 }
 
@@ -93,7 +93,7 @@ pub fn all_std_modules() -> Vec<str> {
 /// `win/registry` is an alias of `std/winreg`; both names work.
 pub fn all_os_modules() -> Vec<str> {
     [
-        "win/registry", "win/acl", "win/scheduler", "win/accounts", "win/creds",
+        "win/registry", "win/acl", "win/scheduler", "win/accounts", "win/creds", "win/svc",
         "linux/systemd", "linux/mounts", "linux/libsecret",
         "darwin/launchd", "darwin/plists", "darwin/keychain",
         "std/keychain",
@@ -111,6 +111,9 @@ pub fn os_module_functions(mod_key: str) -> Vec<str> {
         return ["schtask-list", "schtask-get", "schtask-create", "schtask-delete", "schtask-run", "schtask-enable", "schtask-disable"]
     }
     if mod_key == "win/accounts" { return ["win-users", "win-groups", "win-whoami"] }
+    if mod_key == "win/svc" {
+        return ["win-svc-list", "win-svc-status", "win-svc-install", "win-svc-remove", "win-svc-start", "win-svc-stop", "win-svc-restart"]
+    }
     if mod_key == "win/creds" { return ["cred-get", "cred-set", "cred-delete", "cred-list"] }
     if mod_key == "linux/systemd" {
         return ["systemd-status", "systemd-is-active", "systemd-start", "systemd-stop", "systemd-restart", "systemd-enable", "systemd-disable", "systemd-list", "systemd-logs"]
@@ -200,6 +203,9 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     }
     if mod_name == "net" {
         return ["ping"]
+    }
+    if mod_name == "schedule" {
+        return ["schedule-backend", "schedule-list", "schedule-create", "schedule-remove", "schedule-enable", "schedule-disable", "schedule-run"]
     }
     []
 }
@@ -732,6 +738,43 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
             builtin_param_record("timeout", "duration", [], false, -1i64, true, "per-reply timeout (default 2s)"),
         ]
     }
+    if name == "win-svc-install" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "service name (SCM key name)"),
+            builtin_param_record("bin", "string", [], false, 1i64, false, "absolute Windows binary path for the service"),
+            builtin_param_record("display", "string", [], false, -1i64, true, "display name (defaults to the service name)"),
+            builtin_param_record("description", "string", [], false, -1i64, true, "service description"),
+            builtin_param_record("start", "string", [], false, -1i64, true, "start type: auto, manual (default), or disabled"),
+        ]
+    }
+    if name == "win-svc-status" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" {
+        return [builtin_param_record("name", "string", [], true, 0i64, false, "service name (piped input binds here)")]
+    }
+    if name == "schedule-backend" || name == "schedule-list" {
+        return [
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+            builtin_param_record("backend", "string", [], false, -1i64, true, "auto (default), systemd, cron, launchd, or schtasks"),
+        ]
+    }
+    if name == "schedule-create" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "task name ([A-Za-z0-9_.-]+, no traversal or whitespace)"),
+            builtin_param_record("cmd", "string", [], false, 1i64, false, "command to run on schedule"),
+            builtin_param_record("cron", "string", [], false, -1i64, true, "5-field cron expression (min hour dom mon dow) or @hourly/@daily/@weekly/@monthly/@reboot"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+            builtin_param_record("backend", "string", [], false, -1i64, true, "auto (default), systemd, cron, launchd, or schtasks"),
+            builtin_param_record("args", "list", [], false, -1i64, true, "extra arguments appended to the command (repeatable)"),
+            builtin_param_record("cwd", "string", [], false, -1i64, true, "working directory for the scheduled command"),
+            builtin_param_record("description", "string", [], false, -1i64, true, "task description"),
+        ]
+    }
+    if name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
+        return [
+            builtin_param_record("name", "string", [], true, 0i64, false, "task name (piped input binds here)"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "user (default) or machine"),
+            builtin_param_record("backend", "string", [], false, -1i64, true, "auto (default), systemd, cron, launchd, or schtasks"),
+        ]
+    }
     if name == "start" || name == "open" {
         return [
             builtin_param_record("target", "string", [], true, 0i64, false, "file, directory, URL (http/https/mailto/file), or command/app to start (piped input binds here)"),
@@ -781,7 +824,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
         return "bool"
     }
     if name == "checksum-verify" {
@@ -793,7 +836,7 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "checksum-verify-file" || name == "archive-extract" || name == "archive-create" || name == "http-download" || name == "process-start" || name == "ping" || name == "start" || name == "open" {
         return "record"
     }
-    if name == "process-list" {
+    if name == "process-list" || name == "win-svc-list" || name == "schedule-list" {
         return "list"
     }
     if name == "archive-list" {
@@ -802,7 +845,7 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "env-get" {
         return "string"
     }
-    if name == "env-list" || name == "env-backend" {
+    if name == "env-list" || name == "env-backend" || name == "win-svc-status" || name == "schedule-backend" || name == "schedule-create" {
         return "record"
     }
     if name == "complete-line" || name == "list-functions" || name == "list-modules" {
@@ -1033,9 +1076,9 @@ pub fn format_help_index(funcs: Map<str, FnDef>) -> str {
     lines.push("Standard Modules (import std/<name>):")
     lines.push("  std/json, std/yaml, std/toml, std/ini, std/csv, std/tsv, std/semver")
     lines.push("  std/ansi, std/progress, std/log, std/datetime, std/paths, std/winreg, std/workers, std/help, std/keychain, std/binary")
-    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net")
+    lines.push("  std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule")
     lines.push("OS Modules (top-level imports):")
-    lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds")
+    lines.push("  win/registry (alias of std/winreg), win/acl, win/scheduler, win/accounts, win/creds, win/svc")
     lines.push("  linux/systemd, linux/mounts, linux/libsecret")
     lines.push("  darwin/launchd, darwin/plists, darwin/keychain")
     std.text.join(lines, "\n")
@@ -1185,6 +1228,20 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "env-unset" { return .Some("env-unset <name> [--scope process|user|machine] [--file <path>] — Alias of env-delete: remove an environment variable; true if present (std/env).") }
     if name == "env-list" { return .Some("env-list [--scope process|user|machine] [--file <path>] — All environment variables as a { KEY: \"VALUE\" } record (std/env). Default --scope process lists the in-memory environment.") }
     if name == "env-backend" { return .Some("env-backend [--scope process|user|machine] [--file <path>] — { scope, os, backend, target, persistence, takes_effect } record describing exactly which store env-* will read/write and when changes take effect. Inspect this before any --scope user/machine write (std/env).") }
+    if name == "win-svc-list" { return .Some("win-svc-list — List Windows services as [{name, display_name, state, start_type, bin_path, pid}] via the Service Control Manager (win/svc; Windows only).") }
+    if name == "win-svc-status" { return .Some("win-svc-status <name> — One service record {name, display_name, state, start_type, bin_path, pid}, or null when not installed (win/svc; Windows only).") }
+    if name == "win-svc-install" { return .Some("win-svc-install <name> <bin> [--display <d>] [--description <d>] [--start auto|manual|disabled] — Install a Windows service; true (win/svc; Windows only, elevation required). The binary must be an absolute Windows path.") }
+    if name == "win-svc-remove" { return .Some("win-svc-remove <name> — Remove a Windows service; true (win/svc; Windows only, elevation required).") }
+    if name == "win-svc-start" { return .Some("win-svc-start <name> — Start a Windows service; true (win/svc; Windows only).") }
+    if name == "win-svc-stop" { return .Some("win-svc-stop <name> — Stop a Windows service; true (win/svc; Windows only).") }
+    if name == "win-svc-restart" { return .Some("win-svc-restart <name> — Restart a Windows service (stop tolerating already-stopped, then start); true (win/svc; Windows only).") }
+    if name == "schedule-backend" { return .Some("schedule-backend [--scope user|machine] [--backend auto|systemd|cron|launchd|schtasks] — {scope, os, backend, target, notes} describing exactly which native scheduler schedule-* will use (std/schedule).") }
+    if name == "schedule-list" { return .Some("schedule-list [--scope user|machine] [--backend auto|...] — Scheduled tasks as [{name, schedule, command, enabled, backend}] (std/schedule).") }
+    if name == "schedule-create" { return .Some("schedule-create <name> <cmd> --cron <expr> [--scope user|machine] [--backend auto|...] [--args <list>] [--cwd <dir>] [--description <d>] — Create a scheduled task from a 5-field cron expression (or @hourly/@daily/@weekly/@monthly/@reboot), translated to the OS scheduler (systemd timer, crontab, launchd StartCalendarInterval, or Task Scheduler); {name, cron, backend, target, created} (std/schedule).") }
+    if name == "schedule-remove" { return .Some("schedule-remove <name> [--scope user|machine] [--backend auto|...] — Remove a scheduled task; true if it existed (std/schedule).") }
+    if name == "schedule-enable" { return .Some("schedule-enable <name> [--scope user|machine] [--backend auto|...] — Enable a scheduled task; true if found (std/schedule).") }
+    if name == "schedule-disable" { return .Some("schedule-disable <name> [--scope user|machine] [--backend auto|...] — Disable a scheduled task; true if found (std/schedule).") }
+    if name == "schedule-run" { return .Some("schedule-run <name> [--scope user|machine] [--backend auto|...] — Run a scheduled task once now; true if found (std/schedule).") }
     if name == "map" { return .Some("map <list> { |x| ... } — Apply a closure to each element (global collection builtin).") }
     if name == "reduce" { return .Some("reduce <list> <init> { |acc, x| ... } — Fold a list with a closure (global collection builtin).") }
     if name == "sort-by" { return .Some("sort-by <list> [field|{ |x| key }] [--desc] — Sort records by field/key, or values directly (global).") }
