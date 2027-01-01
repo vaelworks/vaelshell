@@ -104,7 +104,7 @@ pub fn all_os_modules() -> Vec<str> {
 /// (see `all_os_modules`).
 pub fn os_module_functions(mod_key: str) -> Vec<str> {
     if mod_key == "win/registry" || mod_key == "std/winreg" {
-        return ["reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
+        return ["winreg-get", "winreg-set", "winreg-delete", "winreg-exists", "winreg-list", "winreg-keys", "winreg-values", "reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
     }
     if mod_key == "win/acl" { return ["acl-get", "acl-grant", "acl-revoke"] }
     if mod_key == "win/scheduler" {
@@ -165,7 +165,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
         return ["path-add", "path-remove", "path-has", "path-resolve", "path-is-absolute", "path-join", "path-pop", "add-path", "remove-path", "has-path", "resolve-path", "is-absolute-path", "join-path", "pop-path"]
     }
     if mod_name == "winreg" {
-        return ["reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
+        return ["winreg-get", "winreg-set", "winreg-delete", "winreg-exists", "winreg-list", "winreg-keys", "winreg-values", "reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
     }
     if mod_name == "keychain" {
         return ["keychain-get", "keychain-set", "keychain-delete", "keychain-exists"]
@@ -702,6 +702,41 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     if name == "sha256" {
         return [builtin_param_record("value", "any", [], true, 0i64, false, "string or binary to digest (piped input binds here)")]
     }
+    if name == "winreg-get" || name == "reg-get" {
+        return [
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("name", "string", ["n"], false, -1i64, true, "value name to read (--name; positional value name also accepted)"),
+        ]
+    }
+    if name == "winreg-set" || name == "reg-set" {
+        return [
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("name", "string", ["n"], false, -1i64, true, "value name to write (--name; positional value name also accepted)"),
+            builtin_param_record("value", "any", ["v"], false, -1i64, true, "value to write (--value; positional value also accepted)"),
+            builtin_param_record("type", "string", ["t"], false, -1i64, true, "registry type (REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_DWORD, REG_QWORD, REG_BINARY, REG_NONE; inferred from the value when omitted)"),
+        ]
+    }
+    if name == "winreg-delete" || name == "reg-delete" {
+        return [
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("name", "string", ["n"], false, -1i64, true, "value name to delete (--name; omit to delete the whole key tree)"),
+        ]
+    }
+    if name == "winreg-exists" || name == "reg-exists" {
+        return [
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("name", "string", ["n"], false, -1i64, true, "optional value name to test for (--name)"),
+        ]
+    }
+    if name == "winreg-list" || name == "reg-list" {
+        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)")]
+    }
+    if name == "winreg-keys" || name == "reg-keys" {
+        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)")]
+    }
+    if name == "winreg-values" || name == "reg-values" {
+        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)")]
+    }
     if name == "progress-bar" {
         return [
             builtin_param_record("current", "long", [], false, 0i64, false, "current progress value"),
@@ -1137,7 +1172,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "path-has" || name == "path-is-absolute" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-set-secret" || name == "secret-env-allow" || name == "secret-env-revoke" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "path-has" || name == "path-is-absolute" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "winreg-exists" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-set-secret" || name == "secret-env-allow" || name == "secret-env-revoke" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
         return "bool"
     }
     if name == "font-remove" || name == "icon-remove" || name == "menu-remove" || name == "shortcut-remove" || name == "filetype-remove" {
@@ -1162,6 +1197,12 @@ pub fn builtin_return_type(name: str) -> str {
         return "record"
     }
     if name == "process-list" || name == "win-svc-list" || name == "schedule-list" || name == "net-interfaces" || name == "hyperv-list" || name == "hyperv-snapshot-list" {
+        return "list"
+    }
+    if name == "winreg-list" || name == "reg-list" {
+        return "record"
+    }
+    if name == "winreg-keys" || name == "winreg-values" || name == "reg-keys" || name == "reg-values" {
         return "list"
     }
     if name == "archive-list" {
@@ -1511,7 +1552,20 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "docopt-parse" { return .Some("docopt-parse <text> — Parse Docopt help text into { commands, usages, options, subcommands } (Usage: patterns, Options: flags with descriptions, subcommand paths, <placeholders>).") }
     if name == "register-docopt-completer" { return .Some("register-docopt-completer <cmd> <docopt-text> [--resolvers <record>] — Parse Docopt text and register a live completer for <cmd>; --resolvers maps <placeholder> names to dynamic candidate closures. Returns true.") }
     if name == "complete-line" { return .Some("complete-line <line> [--cursor <n>] — Return completion candidates (records with text/description/kind) for a command line.") }
-    if name == "reg-get" { return .Some("reg-get <key> [--name <n>] — Read a Windows registry value (std/winreg or win/registry; Windows only).") }
+    if name == "winreg-get" { return .Some("winreg-get <key> [--name <n>] — Read a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>, e.g. HKCU/Environment; legacy alias: reg-get).") }
+    if name == "winreg-set" { return .Some("winreg-set <key> [--name <n>] [--value <v>] [--type <t>] — Write a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-set).") }
+    if name == "winreg-delete" { return .Some("winreg-delete <key> [--name <n>] — Delete a Windows registry value, or the whole key tree when --name is omitted (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-delete).") }
+    if name == "winreg-exists" { return .Some("winreg-exists <key> [--name <n>] — True when a Windows registry key (or named value) exists (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-exists).") }
+    if name == "winreg-list" { return .Some("winreg-list <key> — List subkeys and values under a Windows registry key as {keys, values} (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-list).") }
+    if name == "winreg-keys" { return .Some("winreg-keys <key> — List subkey names under a Windows registry key (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-keys).") }
+    if name == "winreg-values" { return .Some("winreg-values <key> — List values ({name, type, value}) under a Windows registry key (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-values).") }
+    if name == "reg-get" { return .Some("reg-get <key> [--name <n>] — Legacy alias of winreg-get: read a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
+    if name == "reg-set" { return .Some("reg-set <key> [--name <n>] [--value <v>] [--type <t>] — Legacy alias of winreg-set: write a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
+    if name == "reg-delete" { return .Some("reg-delete <key> [--name <n>] — Legacy alias of winreg-delete: delete a Windows registry value or key tree (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
+    if name == "reg-exists" { return .Some("reg-exists <key> [--name <n>] — Legacy alias of winreg-exists: true when a Windows registry key (or named value) exists (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
+    if name == "reg-list" { return .Some("reg-list <key> — Legacy alias of winreg-list: list subkeys and values under a Windows registry key (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
+    if name == "reg-keys" { return .Some("reg-keys <key> — Legacy alias of winreg-keys: list subkey names under a Windows registry key (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
+    if name == "reg-values" { return .Some("reg-values <key> — Legacy alias of winreg-values: list values under a Windows registry key (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>).") }
     if name == "acl-get" { return .Some("acl-get <path> — List ACL entries ({principal, permissions}) for a path via icacls (win/acl; Windows only).") }
     if name == "acl-grant" { return .Some("acl-grant <path> <principal> <perm> — Grant a permission via icacls /grant (win/acl; Windows only).") }
     if name == "acl-revoke" { return .Some("acl-revoke <path> <principal> — Remove a principal via icacls /remove (win/acl; Windows only).") }

@@ -146,11 +146,29 @@ pub fn parse_reg_query_output(stdout: str) -> Value {
     Value.Record(out)
 }
 
+/// Normalizes a registry key path by replacing every forward slash (`/`)
+/// with a backslash (`\`), so `HKCU/Environment`, `HKCU\Environment`, and
+/// mixed-separator paths such as `HKEY_LOCAL_MACHINE/SOFTWARE\MyApp` all
+/// denote the same key.
+pub fn reg_normalize_key(key: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == 47u8 {
+            buf.push_byte(92u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => key.clone() }
+}
+
 /// Returns `true` when `key` is a safe local registry key path for `reg.exe`:
-/// non-empty and not starting with `/`, `-`, or `\` (the latter two would be
-/// parsed as switches or a UNC remote-registry path by `reg.exe`).
+/// non-empty and, after forward-slash normalization, not starting with `/`,
+/// `-`, or `\` (the latter two would be parsed as switches or a UNC
+/// remote-registry path by `reg.exe`).
 pub fn is_valid_reg_key(key: str) -> bool {
-    let k = key.trim()
+    let k = reg_normalize_key(key.trim())
     if k.is_empty() {
         return false
     }
@@ -202,11 +220,11 @@ priv fn reg_upper(s: str) -> str {
 }
 
 /// Splits a registry key path into its hive and subkey at the first
-/// backslash, accepting both long (`HKEY_LOCAL_MACHINE\...`) and short
-/// (`HKLM\...`) hive names. Returns `.None` when no known hive prefixes
-/// the path.
+/// backslash (after forward-slash normalization), accepting both long
+/// (`HKEY_LOCAL_MACHINE\...`) and short (`HKLM\...`) hive names. Returns
+/// `.None` when no known hive prefixes the path.
 priv fn reg_split_key(key: str) -> Option<(neotales.win.reg.Hive, str)> {
-    let k = key.trim()
+    let k = reg_normalize_key(key.trim())
     if k.starts_with("HKEY_LOCAL_MACHINE\\") {
         return .Some((.Hklm, k[19u64..k.len()].clone()))
     }
@@ -301,11 +319,15 @@ priv fn reg_fail(op: str, e: neotales.win.reg.RegError) -> VshError {
     .RuntimeError { code: 1i64, message: "std/winreg: ${op}: ${neotales.win.reg.RegError.describe(e.clone())}", trace: [] }
 }
 
-/// Evaluates a `std/winreg` builtin operation (`reg-get`, `reg-set`, `reg-delete`,
-/// `reg-exists`, `reg-list`, `reg-keys`, `reg-values`) by delegating to
-/// `neotales.win.reg.RegStore`. Input validation (safe local key path and
-/// the `reg.exe /t` type allowlist) is unchanged and runs before the
-/// Windows platform check.
+/// Evaluates a `std/winreg` builtin operation (`winreg-get`, `winreg-set`,
+/// `winreg-delete`, `winreg-exists`, `winreg-list`, `winreg-keys`,
+/// `winreg-values`; the legacy `reg-*` spellings are accepted as aliases
+/// via `canonical_builtin_name`) by delegating to
+/// `neotales.win.reg.RegStore`. The key path is normalized (`/` -> `\`)
+/// before validation and hive splitting, so both `HKCU/Environment` and
+/// `HKCU\Environment` work identically. Input validation (safe local key
+/// path and the `reg.exe /t` type allowlist) is unchanged and runs before
+/// the Windows platform check.
 pub fn eval_winreg_op(
     op: str,
     vals: Vec<Value>,
@@ -313,18 +335,19 @@ pub fn eval_winreg_op(
     type_opt: Option<str>,
     value_opt: Option<Value>,
 ) -> Value needs { neotales.win.reg.RegStore } fails { VshError } {
+    let op = canonical_builtin_name(op.clone())
     if vals.is_empty() {
         fail .RuntimeError { code: 1i64, message: "std/winreg: ${op} requires a registry key path", trace: [] }
     }
-    let key = Value.to_text(vals[0u64].clone())
+    let key = reg_normalize_key(Value.to_text(vals[0u64].clone()))
 
     if !is_valid_reg_key(key.clone()) {
         fail .RuntimeError { code: 1i64, message: "std/winreg: ${op}: unsafe registry key path (must be a local key not starting with '/', '-', or '\\')", trace: [] }
     }
-    if op == "reg-set" {
+    if op == "winreg-set" {
         if type_opt is .Some(t) {
             if !t.is_empty() && !is_valid_reg_type(t.clone()) {
-                fail .RuntimeError { code: 1i64, message: "std/winreg: reg-set: unsupported registry value type (allowlist: REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_DWORD, REG_QWORD, REG_BINARY, REG_NONE)", trace: [] }
+                fail .RuntimeError { code: 1i64, message: "std/winreg: winreg-set: unsupported registry value type (allowlist: REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_DWORD, REG_QWORD, REG_BINARY, REG_NONE)", trace: [] }
             }
         }
     }
@@ -340,7 +363,7 @@ pub fn eval_winreg_op(
     let hive = hive_sub.0.clone()
     let subkey = hive_sub.1.clone()
 
-    if op == "reg-get" {
+    if op == "winreg-get" {
         let vname = if name_opt is .Some(n) {
             n.clone()
         } else if vals.len() >= 2u64 {
@@ -360,7 +383,7 @@ pub fn eval_winreg_op(
         }
     }
 
-    if op == "reg-set" {
+    if op == "winreg-set" {
         let vname = ""
         let val_v_opt: Option<Value> = value_opt.clone()
         if name_opt is .Some(n) {
@@ -378,7 +401,7 @@ pub fn eval_winreg_op(
         }
         let val_v = match val_v_opt {
             .Some(v) => v,
-            .None => fail .RuntimeError { code: 1i64, message: "std/winreg: reg-set requires a value", trace: [] },
+            .None => fail .RuntimeError { code: 1i64, message: "std/winreg: winreg-set requires a value", trace: [] },
         }
         let reg_type = if type_opt is .Some(t) && !t.is_empty() {
             t.clone()
@@ -435,7 +458,7 @@ pub fn eval_winreg_op(
         }
     }
 
-    if op == "reg-delete" {
+    if op == "winreg-delete" {
         let vname = if name_opt is .Some(n) {
             n.clone()
         } else if vals.len() >= 2u64 {
@@ -459,7 +482,7 @@ pub fn eval_winreg_op(
         }
     }
 
-    if op == "reg-exists" {
+    if op == "winreg-exists" {
         let vname = if name_opt is .Some(n) {
             n.clone()
         } else if vals.len() >= 2u64 {
@@ -489,9 +512,9 @@ pub fn eval_winreg_op(
         }
     }
 
-    if op == "reg-list" || op == "reg-keys" || op == "reg-values" {
+    if op == "winreg-list" || op == "winreg-keys" || op == "winreg-values" {
         let keys: Vec<Value> = []
-        if op == "reg-list" || op == "reg-keys" {
+        if op == "winreg-list" || op == "winreg-keys" {
             let listed: Result<Vec<str>, neotales.win.reg.RegError> = try {
                 .Ok(neotales.win.reg.RegStore.list_subkeys(hive.clone(), subkey.clone())?)
             } catch {
@@ -507,7 +530,7 @@ pub fn eval_winreg_op(
             }
         }
         let values: Vec<Value> = []
-        if op == "reg-list" || op == "reg-values" {
+        if op == "winreg-list" || op == "winreg-values" {
             let listed: Result<Vec<(str, neotales.win.reg.RegValue)>, neotales.win.reg.RegError> = try {
                 .Ok(neotales.win.reg.RegStore.list_values(hive.clone(), subkey.clone())?)
             } catch {
@@ -526,10 +549,10 @@ pub fn eval_winreg_op(
                 },
             }
         }
-        if op == "reg-keys" {
+        if op == "winreg-keys" {
             return Value.List(keys)
         }
-        if op == "reg-values" {
+        if op == "winreg-values" {
             return Value.List(values)
         }
         let out: Map<str, Value> = Map.new()

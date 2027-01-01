@@ -62,7 +62,8 @@ priv fn os_platform_error(m: str, op: str, platform: str) -> VshError {
 
 /// Returns `true` when `name` is a command provided by a top-level OS
 /// module (`win/*`, `linux/*`, `darwin/*`, or `std/keychain`), excluding
-/// the `reg-*` commands which stay on the `std/winreg` dispatch path.
+/// the `winreg-*` commands (and legacy `reg-*` aliases) which stay on the
+/// `std/winreg` dispatch path.
 pub fn is_os_module_command(name: str) -> bool {
     if name == "acl-get" || name == "acl-grant" || name == "acl-revoke" { return true }
     if name == "schtask-list" || name == "schtask-get" || name == "schtask-create" || name == "schtask-delete" || name == "schtask-run" || name == "schtask-enable" || name == "schtask-disable" { return true }

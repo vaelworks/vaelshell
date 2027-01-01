@@ -380,6 +380,13 @@ pub fn canonical_builtin_name(name: str) -> str {
     if name == "from-bytes" { return "bytes-to-str" }
     if name == "slice-bytes" { return "bytes-slice" }
     if name == "concat-bytes" { return "bytes-concat" }
+    if name == "reg-get" { return "winreg-get" }
+    if name == "reg-set" { return "winreg-set" }
+    if name == "reg-delete" { return "winreg-delete" }
+    if name == "reg-exists" { return "winreg-exists" }
+    if name == "reg-list" { return "winreg-list" }
+    if name == "reg-keys" { return "winreg-keys" }
+    if name == "reg-values" { return "winreg-values" }
     name.clone()
 }
 
@@ -4855,7 +4862,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return ev.eval_paths_op(canonical_builtin_name(name.clone()), vals, prepend_flag)?
     }
-    if name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
+    if name == "winreg-get" || name == "winreg-set" || name == "winreg-delete" || name == "winreg-exists" || name == "winreg-list" || name == "winreg-keys" || name == "winreg-values" || name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
         ev.require_std_mod("winreg", name)?
         let reg_name_opt: Option<str> = .None
         let reg_type_opt: Option<str> = .None
@@ -4874,7 +4881,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
                 },
             }
         }
-        return eval_winreg_op(name, vals, reg_name_opt, reg_type_opt, reg_value_opt)?
+        return eval_winreg_op(canonical_builtin_name(name.clone()), vals, reg_name_opt, reg_type_opt, reg_value_opt)?
     }
     if is_svc_builtin(name.clone()) {
         ev.require_os_mod("win/svc", name.clone())?
@@ -7038,6 +7045,13 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "append"
         || name == "prepend"
         || name == "format-table"
+        || name == "winreg-get"
+        || name == "winreg-set"
+        || name == "winreg-delete"
+        || name == "winreg-exists"
+        || name == "winreg-list"
+        || name == "winreg-keys"
+        || name == "winreg-values"
         || name == "reg-get"
         || name == "reg-set"
         || name == "reg-delete"
@@ -7848,12 +7862,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(ev.eval_paths_op(canonical_builtin_name(name.clone()), all_v, prepend_path_flag)?)
     }
 
-    if name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
+    if name == "winreg-get" || name == "winreg-set" || name == "winreg-delete" || name == "winreg-exists" || name == "winreg-list" || name == "winreg-keys" || name == "winreg-values" || name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
         ev.require_std_mod("winreg", name)?
         let all_v: Vec<Value> = []
         if piped_in is .Some(pv) { all_v.push(pv.clone()) }
         for v in vals { all_v.push(v.clone()) }
-        return .Some(eval_winreg_op(name, all_v, reg_name_opt, reg_type_opt, reg_value_opt)?)
+        return .Some(eval_winreg_op(canonical_builtin_name(name.clone()), all_v, reg_name_opt, reg_type_opt, reg_value_opt)?)
     }
 
     if is_ansi_named_style(name) {

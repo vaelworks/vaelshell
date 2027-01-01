@@ -2318,6 +2318,155 @@ test "winreg key and type validation rejects unsafe inputs" {
     }
 }
 
+test "winreg-* canonical names, forward-slash keys, and reg-* legacy aliases" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // Forward-slash normalization (unit level, every platform).
+        assert reg_normalize_key("HKCU/Environment") == "HKCU\\Environment"
+        assert reg_normalize_key("HKEY_LOCAL_MACHINE/SOFTWARE/MyApp") == "HKEY_LOCAL_MACHINE\\SOFTWARE\\MyApp"
+        assert reg_normalize_key("HKLM\\SOFTWARE/Test") == "HKLM\\SOFTWARE\\Test"
+        assert reg_normalize_key("HKCU\\Environment") == "HKCU\\Environment"
+        assert is_valid_reg_key("HKCU/Environment")
+        assert is_valid_reg_key("HKEY_LOCAL_MACHINE/SOFTWARE/Test")
+        assert is_valid_reg_key("HKCU\\Environment")
+        assert !is_valid_reg_key("/remote")
+
+        // Canonical-name mapping: reg-* -> winreg-*, winreg-* passes through.
+        assert canonical_builtin_name("reg-get") == "winreg-get"
+        assert canonical_builtin_name("reg-set") == "winreg-set"
+        assert canonical_builtin_name("reg-delete") == "winreg-delete"
+        assert canonical_builtin_name("reg-exists") == "winreg-exists"
+        assert canonical_builtin_name("reg-list") == "winreg-list"
+        assert canonical_builtin_name("reg-keys") == "winreg-keys"
+        assert canonical_builtin_name("reg-values") == "winreg-values"
+        assert canonical_builtin_name("winreg-get") == "winreg-get"
+        assert canonical_builtin_name("winreg-values") == "winreg-values"
+
+        // Module function lists lead with winreg-* and keep reg-* aliases.
+        assert std_module_functions("winreg")[0u64] == "winreg-get"
+        assert std_module_functions("winreg").contains("winreg-set")
+        assert std_module_functions("winreg").contains("winreg-values")
+        assert std_module_functions("winreg").contains("reg-get")
+        assert std_module_functions("winreg").contains("reg-values")
+        assert os_module_functions("win/registry")[0u64] == "winreg-get"
+        assert os_module_functions("win/registry").contains("winreg-delete")
+        assert os_module_functions("win/registry").contains("reg-delete")
+        assert builtin_return_type("winreg-exists") == "bool"
+        assert builtin_return_type("winreg-list") == "record"
+        assert builtin_return_type("winreg-keys") == "list"
+        assert builtin_return_type("winreg-values") == "list"
+        let wh = format_builtin_help("winreg-get") ?? ""
+        assert wh.contains("winreg-get")
+        assert wh.contains("reg-get")
+        assert wh.contains("HKCU/Environment")
+
+        // Gating: both spellings fail without `import std/winreg` / `win/registry`.
+        let ungated = eval_source(r#"
+let r0 = try { winreg-exists "HKCU/Environment" }
+let r1 = try { reg-exists "HKCU/Environment" }
+println "UNGATED:$(r0.is_err())|$(r1.is_err())"
+"#, test_opts())?
+        assert ungated.stdout == "UNGATED:true|true\n"
+
+        // Introspection sees the canonical names (and legacy aliases).
+        let intro = eval_source(r#"
+import win/registry
+let gf = get-function("winreg-get")
+let lf = list-functions "winreg-*"
+let lg = list-functions "reg-*"
+println "GF:$(is-null $gf)|$gf.name"
+println "LF:$(length $lf)|$(length $lg)"
+"#, test_opts())?
+        assert intro.stdout.contains("GF:false|winreg-get\n")
+        assert intro.stdout.contains("LF:7|7\n")
+
+        if neotales.os.env.Platform.host() == .Windows {
+            // Full round-trip against the Memory RegStore, forward-slash keys.
+            let _s1 = eval_winreg_op("winreg-set", [Value.Str("HKCU/Environment")], .Some("PATH"), .Some("REG_SZ"), .Some(Value.Str("/tmp/bin")))?
+            let _s2 = eval_winreg_op("winreg-set", [Value.Str("HKCU/Environment/Sub")], .Some("Leaf"), .None, .Some(Value.Str("leafval")))?
+            assert Value.to_text(eval_winreg_op("winreg-get", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)?) == "/tmp/bin"
+            // Backslash and mixed separators denote the same key.
+            assert Value.to_text(eval_winreg_op("winreg-get", [Value.Str("HKCU\\Environment")], .Some("PATH"), .None, .None)?) == "/tmp/bin"
+            assert Value.to_text(eval_winreg_op("winreg-get", [Value.Str("HKCU\\Environment/Sub")], .Some("Leaf"), .None, .None)?) == "leafval"
+            assert (match eval_winreg_op("winreg-exists", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)? { .Bool(b) => b, _ => false })
+            assert (match eval_winreg_op("winreg-exists", [Value.Str("HKCU/Environment")], .None, .None, .None)? { .Bool(b) => b, _ => false })
+
+            // winreg-keys / winreg-values / winreg-list over the slash key.
+            let keys_v = eval_winreg_op("winreg-keys", [Value.Str("HKCU/Environment")], .None, .None, .None)?
+            let keys_ok = match keys_v { .List(xs) => xs.len() == 1u64 && Value.to_text(xs[0u64].clone()) == "Sub", _ => false }
+            assert keys_ok
+            let vals_v = eval_winreg_op("winreg-values", [Value.Str("HKCU/Environment")], .None, .None, .None)?
+            let vals_ok = match vals_v { .List(xs) => xs.len() == 1u64, _ => false }
+            assert vals_ok
+            let list_v = eval_winreg_op("winreg-list", [Value.Str("HKCU/Environment")], .None, .None, .None)?
+            let list_ok = match list_v {
+                .Record(rm) => match rm.lookup("keys") { .Some(.List(ks)) => ks.len() == 1u64, _ => false },
+                _ => false,
+            }
+            assert list_ok
+
+            // Legacy reg-* aliases still work against the same store.
+            let _s3 = eval_winreg_op("reg-set", [Value.Str("HKEY_LOCAL_MACHINE/SOFTWARE/Test")], .Some("V"), .None, .Some(Value.Str("legacy")))?
+            assert Value.to_text(eval_winreg_op("reg-get", [Value.Str("HKEY_LOCAL_MACHINE\\SOFTWARE\\Test")], .Some("V"), .None, .None)?) == "legacy"
+            assert (match eval_winreg_op("reg-exists", [Value.Str("HKEY_LOCAL_MACHINE/SOFTWARE/Test")], .Some("V"), .None, .None)? { .Bool(b) => b, _ => false })
+            let _d1 = eval_winreg_op("reg-delete", [Value.Str("HKEY_LOCAL_MACHINE/SOFTWARE/Test")], .Some("V"), .None, .None)?
+            assert !(match eval_winreg_op("reg-exists", [Value.Str("HKEY_LOCAL_MACHINE/SOFTWARE/Test")], .Some("V"), .None, .None)? { .Bool(b) => b, _ => false })
+
+            // winreg-delete removes the value; get then yields null.
+            let _d2 = eval_winreg_op("winreg-delete", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)?
+            assert !(match eval_winreg_op("winreg-exists", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)? { .Bool(b) => b, _ => false })
+            assert (match eval_winreg_op("winreg-get", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)? { .Null => true, _ => false })
+
+            // An unknown hive with forward slashes is still unsafe.
+            let bad_hive = try {
+                let _r = eval_winreg_op("winreg-get", [Value.Str("FOO/Bar")], .None, .None, .None)?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("unsafe registry key"),
+                _ => false,
+            }
+            assert bad_hive
+
+            // End-to-end call + command forms with forward-slash keys.
+            let e2e = eval_source(r#"
+import win/registry
+winreg-set "HKCU/Environment" --name "E2E" --value "yes"
+let a = winreg-get "HKCU/Environment" --name "E2E"
+let b = reg-get "HKCU\\Environment" --name "E2E"
+println "E2E:$a|$b|$(winreg-exists "HKCU/Environment" --name "E2E")"
+"#, test_opts())?
+            assert e2e.stdout.contains("E2E:yes|yes|true")
+        } else {
+            // Off Windows the platform guard still fires — but only after
+            // normalization and validation succeed, so a forward-slash key
+            // must NOT be rejected as unsafe.
+            let plat = try {
+                let _r = eval_winreg_op("winreg-get", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("only supported on Windows"),
+                _ => false,
+            }
+            assert plat
+            let plat_legacy = try {
+                let _r = eval_winreg_op("reg-get", [Value.Str("HKEY_LOCAL_MACHINE/SOFTWARE/Test")], .Some("V"), .None, .None)?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("only supported on Windows"),
+                _ => false,
+            }
+            assert plat_legacy
+            // End-to-end: imported winreg-* with a slash key hits the platform guard.
+            let e2e_plat = eval_source(r#"
+import std/winreg
+try { winreg-get "HKCU/Environment" --name "PATH" } catch (err) { println "$err.message" }
+try { reg-exists "HKCU/Environment" } catch (err) { println "$err.message" }
+"#, test_opts())?
+            assert e2e_plat.stdout.contains("only supported on Windows")
+            assert e2e_plat.stdout.contains("winreg-get is only supported on Windows")
+        }
+    }
+}
+
 test "parse-yaml handles 500 records quickly (perf regression)" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
         let out = eval_source(r#"
