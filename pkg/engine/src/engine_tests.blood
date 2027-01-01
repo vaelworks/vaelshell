@@ -3181,18 +3181,20 @@ println "$(hello())|$(is-undefined($who))"
 
 test "normalized stdlib modules (datetime/semver/paths/workers/binary) canonical and legacy names" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
-        // std/semver: canonical semver-parse/-stringify/-bump + legacy aliases
+        // std/semver: canonical semver-parse/-emit/-bump + semver-stringify/legacy aliases
         let sv = eval_source(r#"
 import std/semver
 let v = semver-parse("1.2.3")
-let s = semver-stringify($v)
+let s = semver-emit($v)
+let s_alias = semver-stringify($v)
 let b = semver-bump($v, --minor)
 let sat = semver-satisfies("1.2.3", "^1.0.0")
+let canon_pipe = parse-semver("3.0.0") | semver-emit
 let legacy = parse-semver("2.0.0") | emit-semver
 let legacy_bump = bump-semver("1.0.0", --patch)
-println "$s|$b|$sat|$legacy|$legacy_bump"
+println "$s|$($s == $s_alias)|$b|$sat|$canon_pipe|$legacy|$legacy_bump"
 "#, test_opts())?
-        assert sv.stdout == "1.2.3|1.3.0|true|2.0.0|1.0.1\n"
+        assert sv.stdout == "1.2.3|true|1.3.0|true|3.0.0|2.0.0|1.0.1\n"
 
         // std/paths: canonical path-* + legacy aliases
         let pp = eval_source(r#"
@@ -3265,8 +3267,18 @@ println "$pre.state|$pre.name|$started|$w1.state|$w1.result|$g1.result|$g2.name|
         assert dt_fns[0u64] == "datetime-new"
         assert dt_fns[1u64] == "datetime-now"
         assert dt_fns.contains("new-datetime")
+        assert std_module_functions("semver") == ["semver-parse", "semver-emit", "semver-bump", "semver-satisfies", "semver-stringify", "parse-semver", "emit-semver", "bump-semver"]
         assert std_module_functions("semver")[0u64] == "semver-parse"
+        assert std_module_functions("semver").contains("semver-emit")
         assert std_module_functions("semver").contains("parse-semver")
+        assert canonical_builtin_name("emit-semver") == "semver-emit"
+        assert canonical_builtin_name("semver-stringify") == "semver-emit"
+        assert canonical_builtin_name("semver-emit") == "semver-emit"
+        assert builtin_return_type("semver-emit") == "string"
+        assert builtin_return_type("semver-stringify") == "string"
+        assert builtin_param_schemas("semver-emit").len() == 1u64
+        assert (format_builtin_help("semver-emit") ?? "").contains("semver-emit")
+        assert (format_builtin_help("semver-stringify") ?? "").contains("Alias of semver-emit")
         assert std_module_functions("paths")[0u64] == "path-add"
         assert std_module_functions("paths").contains("add-path")
         assert std_module_functions("workers")[0u64] == "work-add"
@@ -5664,11 +5676,19 @@ test "area-verb canonical format names keep legacy aliases" {
         // Pure name mapping helpers.
         assert is_format_parse_builtin("json-parse")
         assert is_format_parse_builtin("parse-json")
+        assert is_format_stringify_builtin("json-emit")
+        assert is_format_stringify_builtin("yaml-emit")
+        assert is_format_stringify_builtin("toml-emit")
+        assert is_format_stringify_builtin("ini-emit")
+        assert is_format_stringify_builtin("csv-emit")
+        assert is_format_stringify_builtin("tsv-emit")
+        assert is_format_stringify_builtin("dotenv-emit")
         assert is_format_stringify_builtin("json-stringify")
         assert is_format_stringify_builtin("to-json")
         assert is_format_stringify_builtin("emit-json")
         assert !is_format_parse_builtin("parse-bogus")
         assert !is_format_stringify_builtin("bogus-stringify")
+        assert !is_format_stringify_builtin("bogus-emit")
         let fp1 = match format_parse_name_of("json-parse") { .Some(s) => s.clone(), .None => "" }
         assert fp1 == "json"
         let fp2 = match format_parse_name_of("parse-toml") { .Some(s) => s.clone(), .None => "" }
@@ -5677,27 +5697,55 @@ test "area-verb canonical format names keep legacy aliases" {
         assert fs1 == "csv"
         let fs2 = match format_stringify_name_of("to-dotenv") { .Some(s) => s.clone(), .None => "" }
         assert fs2 == "dotenv"
+        let fs3 = match format_stringify_name_of("json-emit") { .Some(s) => s.clone(), .None => "" }
+        assert fs3 == "json"
+        let fs4 = match format_stringify_name_of("yaml-emit") { .Some(s) => s.clone(), .None => "" }
+        assert fs4 == "yaml"
+        let fs5 = match format_stringify_name_of("tsv-emit") { .Some(s) => s.clone(), .None => "" }
+        assert fs5 == "tsv"
         // Canonical names lead each module's function list; aliases follow.
-        assert std_module_functions("json") == ["json-parse", "json-stringify", "parse-json", "emit-json", "to-json"]
-        assert std_module_functions("yaml") == ["yaml-parse", "yaml-stringify", "parse-yaml", "emit-yaml", "to-yaml"]
-        assert std_module_functions("toml") == ["toml-parse", "toml-stringify", "parse-toml", "emit-toml", "to-toml"]
-        assert std_module_functions("ini") == ["ini-parse", "ini-stringify", "parse-ini", "emit-ini", "to-ini"]
-        assert std_module_functions("dotenv") == ["dotenv-parse", "dotenv-stringify", "parse-dotenv", "emit-dotenv", "to-dotenv"]
-        assert std_module_functions("csv").contains("csv-parse")
+        assert std_module_functions("json") == ["json-parse", "json-emit", "json-stringify", "parse-json", "emit-json", "to-json"]
+        assert std_module_functions("yaml") == ["yaml-parse", "yaml-emit", "yaml-stringify", "parse-yaml", "emit-yaml", "to-yaml"]
+        assert std_module_functions("toml") == ["toml-parse", "toml-emit", "toml-stringify", "parse-toml", "emit-toml", "to-toml"]
+        assert std_module_functions("ini") == ["ini-parse", "ini-emit", "ini-stringify", "parse-ini", "emit-ini", "to-ini"]
+        assert std_module_functions("dotenv") == ["dotenv-parse", "dotenv-emit", "dotenv-stringify", "parse-dotenv", "emit-dotenv", "to-dotenv"]
+        assert std_module_functions("csv") == ["csv-parse", "csv-emit", "tsv-parse", "tsv-emit", "csv-stringify", "tsv-stringify", "parse-csv", "emit-csv", "to-csv", "parse-tsv", "emit-tsv", "to-tsv"]
+        assert std_module_functions("tsv") == ["tsv-parse", "tsv-emit", "tsv-stringify", "parse-tsv", "emit-tsv", "to-tsv"]
+        assert std_module_functions("csv").contains("csv-emit")
         assert std_module_functions("csv").contains("csv-stringify")
         assert std_module_functions("csv").contains("to-csv")
-        assert std_module_functions("tsv").contains("tsv-stringify")
         assert all_std_modules().contains("dotenv")
         // Help/schema/return-type surface knows the canonical names.
         assert builtin_return_type("json-parse") == "any"
+        assert builtin_return_type("json-emit") == "any"
         assert builtin_return_type("json-stringify") == "any"
         assert builtin_return_type("to-yaml") == "any"
+        assert builtin_return_type("yaml-emit") == "any"
+        assert builtin_return_type("csv-emit") == "any"
+        assert builtin_return_type("dotenv-emit") == "any"
         assert builtin_return_type("dotenv-parse") == "any"
+        assert builtin_param_schemas("json-emit").len() == 2u64
         assert builtin_param_schemas("json-stringify").len() == 2u64
         assert builtin_param_schemas("yaml-parse").len() == 1u64
+        assert builtin_param_schemas("yaml-emit").len() == 1u64
+        assert builtin_param_schemas("toml-emit").len() == 1u64
+        assert builtin_param_schemas("ini-emit").len() == 1u64
+        assert builtin_param_schemas("csv-emit").len() == 1u64
+        assert builtin_param_schemas("tsv-emit").len() == 1u64
+        assert builtin_param_schemas("dotenv-emit").len() == 1u64
         assert builtin_param_schemas("dotenv-stringify").len() == 1u64
         assert (format_builtin_help("json-parse") ?? "").contains("json-parse")
+        assert (format_builtin_help("json-emit") ?? "").contains("json-emit")
+        assert (format_builtin_help("json-emit") ?? "").contains("json-stringify")
+        assert (format_builtin_help("json-stringify") ?? "").contains("Alias of json-emit")
+        assert (format_builtin_help("emit-json") ?? "").contains("Alias of json-emit")
+        assert (format_builtin_help("yaml-emit") ?? "").contains("yaml-emit")
         assert (format_builtin_help("yaml-stringify") ?? "").contains("yaml-stringify")
+        assert (format_builtin_help("toml-emit") ?? "").contains("toml-emit")
+        assert (format_builtin_help("ini-emit") ?? "").contains("ini-emit")
+        assert (format_builtin_help("csv-emit") ?? "").contains("csv-emit")
+        assert (format_builtin_help("tsv-emit") ?? "").contains("tsv-emit")
+        assert (format_builtin_help("dotenv-emit") ?? "").contains("dotenv-emit")
         assert (format_builtin_help("dotenv-parse") ?? "").contains("dotenv-parse")
         // Call + command/pipeline forms, canonical and alias parity.
         let out = eval_source(r#"
@@ -5706,43 +5754,53 @@ import std/yaml
 import std/toml
 import std/csv
 import std/dotenv
+import std/ini
 let a = json-parse("{\"k\": 7}")
 let b = parse-json("{\"k\": 8}")
 let c = "{\"k\": 9}" | json-parse
-let d = json-stringify(a)
+let d = json-emit(a)
+let d_alias = json-stringify(a)
 let e = to-json(a)
 let f = emit-json(a)
 let y = yaml-parse("name: ted")
-let ys = yaml-stringify(y)
+let ys = yaml-emit(y)
+let ys_alias = yaml-stringify(y)
 let t = toml-parse("k = 3")
+let t_out = toml-emit(t)
+let ini_obj = ini-parse("[app]\nname = vsh")
+let ini_out = ini-emit(ini_obj)
 let rows = csv-parse("name,zip\nted,12345")
 let crow = rows[0]
+let trows = tsv-parse("name\tzip\nted\t12345")
 let env1 = dotenv-parse("A=one\nexport B=two\n# comment\nC=\"three\"")
 let env2 = parse-dotenv("A=x")
-let env_out = dotenv-stringify(env1)
-println "$(a.k)|$(b.k)|$(c.k)|$(d == $e)|$(d == $f)|$(y.name)|$(ys | contains "name: ted")|$(t.k)|$(crow.name)|$(crow.zip)|$(env1.A)|$(env1.B)|$(env1.C)|$(env2.A)|$(env_out | contains "A=one")"
+let env_out = dotenv-emit(env1)
+let env_out_alias = dotenv-stringify(env1)
+println "$(a.k)|$(b.k)|$(c.k)|$(d == $e)|$(d == $f)|$(d == $d_alias)|$(y.name)|$(ys | contains "name: ted")|$($ys == $ys_alias)|$(t.k)|$(t_out == toml-stringify(t))|$(ini_out == ini-stringify(ini_obj))|$(csv-emit(rows) == csv-stringify(rows))|$(tsv-emit(trows) == tsv-stringify(trows))|$(crow.name)|$(crow.zip)|$(env1.A)|$(env1.B)|$(env1.C)|$(env2.A)|$(env_out | contains "A=one")|$($env_out == $env_out_alias)"
 "#, test_opts())?
         assert out.code == 0i32
-        assert out.stdout == "7|8|9|true|true|ted|true|3|ted|12345|one|two|three|x|true\n"
+        assert out.stdout == "7|8|9|true|true|true|ted|true|true|3|true|true|true|true|ted|12345|one|two|three|x|true|true\n"
         // Command forms.
         let cmd_out = eval_source(r#"
 import std/json
 import std/csv
 let a = json-parse "{\"k\": 5}"
 let b = "{\"k\": 6}" | parse-json
-let s = a | json-stringify
+let s = a | json-emit
+let s_alias = a | json-stringify
 let rows = csv-parse "name,zip\nada,999"
-println "$(a.k)|$(b.k)|$s|$(rows[0].name)"
+let crow_out = rows | csv-emit
+println "$(a.k)|$(b.k)|$s|$($s == $s_alias)|$(rows[0].name)|$(contains $crow_out "ada")"
 "#, test_opts())?
-        assert cmd_out.stdout == "5|6|{\"k\":5}|ada\n"
+        assert cmd_out.stdout == "5|6|{\"k\":5}|true|ada|true\n"
         // list-functions includes canonical names and aliases after import.
         let lf = eval_source(r#"
 import std/json
 import std/net
 let fs = list-functions
-println "$(contains $fs 'json-parse')|$(contains $fs 'parse-json')|$(contains $fs 'json-stringify')|$(contains $fs 'to-json')|$(contains $fs 'net-ping')|$(contains $fs 'ping')"
+println "$(contains $fs 'json-parse')|$(contains $fs 'parse-json')|$(contains $fs 'json-emit')|$(contains $fs 'json-stringify')|$(contains $fs 'to-json')|$(contains $fs 'net-ping')|$(contains $fs 'ping')"
 "#, test_opts())?
-        assert lf.stdout == "true|true|true|true|true|true\n"
+        assert lf.stdout == "true|true|true|true|true|true|true\n"
         // Tab completion surfaces the canonical names.
         let ev = Evaluator.new(test_opts())
         let _imp = ev.eval_chunk("import std/json\nimport std/net\n")?
@@ -5755,6 +5813,14 @@ println "$(contains $fs 'json-parse')|$(contains $fs 'parse-json')|$(contains $f
             }
         }
         assert cand_texts.contains("json-parse")
+        let cand_texts_e: Vec<str> = []
+        for ce in ev.complete_input("json-e", "json-e".len()).clone() {
+            match ce.clone() {
+                .Record(m) => cand_texts_e.push(match m.lookup("text") { .Some(.Str(s)) => s.clone(), _ => "" }),
+                _ => (),
+            }
+        }
+        assert cand_texts_e.contains("json-emit")
         let cands2 = ev.complete_input("net-p", "net-p".len())
         let cand2_texts: Vec<str> = []
         for c2 in cands2.clone() {
@@ -5781,6 +5847,14 @@ println "$(contains $fs 'json-parse')|$(contains $fs 'parse-json')|$(contains $f
             _ => false,
         }
         assert gated_env
+        let gated_emit = try {
+            eval_source("let v = json-emit({})\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("requires 'import std/json'"),
+            _ => false,
+        }
+        assert gated_emit
     }
 }
 
@@ -6602,7 +6676,7 @@ println "cap:$cap"
     }
 }
 
-test "dotenv-parse honors directives and dotenv-stringify round-trips encrypted values" {
+test "dotenv-parse honors directives and dotenv-emit round-trips encrypted values" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
         let ev0 = Evaluator.new(test_opts())
         let _seed = ev0.eval_chunk("export secret SEED = \"password-123\"\n")?
@@ -6633,14 +6707,16 @@ test "dotenv-parse honors directives and dotenv-stringify round-trips encrypted 
 import std/dotenv
 let rec = dotenv-parse("# vaelenv:secret\nMY=\"password-123\"\n# vaelenv:encrypted secret\nMY2=\"BAREPLACEHOLDER\"\n# vaelenv:encrypted secret\nMY3=\"STOREDPLACEHOLDER\"\nPLAIN=hello\n")
 println "$rec.MY|$rec.MY2|$rec.MY3|$rec.PLAIN|$(unprotect($rec.MY))|$(unprotect($rec.MY2))|$(unprotect($rec.MY3))"
-let text = dotenv-stringify(rec)
+let text = dotenv-emit(rec)
+let text_alias = dotenv-stringify(rec)
+println "alias-eq:$($text == $text_alias)"
 println "has-directive:$(contains $text "# vaelenv:encrypted secret")"
 println "leaks-plain:$(contains $text "password-123")"
 let rec2 = dotenv-parse($text)
 println "roundtrip:$(unprotect($rec2.MY))|$(unprotect($rec2.MY2))|$(unprotect($rec2.MY3))|$rec2.PLAIN"
 "##.replace("BAREPLACEHOLDER", bare.clone()).replace("STOREDPLACEHOLDER", stored.clone())
         let out = eval_source(script, test_opts())?
-        assert out.stdout == "*******|*******|*******|hello|password-123|password-123|password-123\nhas-directive:true\nleaks-plain:false\nroundtrip:password-123|password-123|password-123|hello\n"
+        assert out.stdout == "*******|*******|*******|hello|password-123|password-123|password-123\nalias-eq:true\nhas-directive:true\nleaks-plain:false\nroundtrip:password-123|password-123|password-123|hello\n"
         assert !out.stdout.contains("vsh:enc:v1:")
 
         // Malformed encrypted directive fails clearly through the builtin.

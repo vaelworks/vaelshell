@@ -484,13 +484,13 @@ let ok = $count > 0 ? true : false
 
 Standard library modules are imported with `import std/<name>`:
 
-- **`std/json`:** `json-parse` / `parse json`, `json-stringify` / `emit json` (`--indent N`). Format builtins use canonical `area-verb` names (`json-parse`, `yaml-stringify`, …); the legacy verbs (`parse-json`, `emit-json`, `to-json`) keep working as aliases in call, command, and pipeline forms, and all spellings appear in `list-functions` / tab completion.
-- **`std/yaml`:** `yaml-parse` / `parse yaml`, `yaml-stringify` / `emit yaml` (aliases: `parse-yaml`, `emit-yaml`, `to-yaml`)
-- **`std/toml`:** `toml-parse` / `parse toml`, `toml-stringify` / `emit toml` (aliases: `parse-toml`, `emit-toml`, `to-toml`)
-- **`std/ini`:** `ini-parse` / `parse ini`, `ini-stringify` / `emit ini` (aliases: `parse-ini`, `emit-ini`, `to-ini`)
-- **`std/csv`:** canonical `csv-parse`/`csv-stringify` and `tsv-parse`/`tsv-stringify` (`tsv` is also importable from `std/csv`; aliases: `parse-csv`, `emit-csv`, `to-csv`, `parse-tsv`, `emit-tsv`, `to-tsv`; `--no-headers`, `--columns`, `--delimiter`)
-- **`std/dotenv`:** `dotenv-parse` / `dotenv-stringify` (aliases: `parse-dotenv`, `emit-dotenv`, `to-dotenv`) — flat `KEY=value` records; `export ` prefixes, comments, and quoted values handled; stringify quotes values containing whitespace/`#`/`=`/quotes/newlines; the `# vaelenv:secret` / `# vaelenv:encrypted secret` comment directives are honored (see §8.2), and stringify emits encrypted values back in that directive form
-- **`std/semver`:** canonical `semver-parse`, `semver-stringify`, `semver-bump`, `semver-satisfies` (legacy aliases: `parse-semver`, `emit-semver`, `bump-semver`; SemVer range matching: exact, `^`, `~`, `>=`/`<=`/`>`/`<`/`!=`/`=`, wildcards `1.x`/`1.2.*`/`*`, hyphen ranges, AND comparators, and `||` OR branches)
+- **`std/json`:** `json-parse` / `parse json`, `json-emit` / `emit json` (`--indent N`). Format builtins use canonical `area-verb` names (`json-parse`, `yaml-emit`, …); the `*-stringify` spellings (`json-stringify`, …) and the legacy verbs (`parse-json`, `emit-json`, `to-json`) keep working as aliases in call, command, and pipeline forms, and all spellings appear in `list-functions` / tab completion.
+- **`std/yaml`:** `yaml-parse` / `parse yaml`, `yaml-emit` / `emit yaml` (aliases: `yaml-stringify`, `parse-yaml`, `emit-yaml`, `to-yaml`)
+- **`std/toml`:** `toml-parse` / `parse toml`, `toml-emit` / `emit toml` (aliases: `toml-stringify`, `parse-toml`, `emit-toml`, `to-toml`)
+- **`std/ini`:** `ini-parse` / `parse ini`, `ini-emit` / `emit ini` (aliases: `ini-stringify`, `parse-ini`, `emit-ini`, `to-ini`)
+- **`std/csv`:** canonical `csv-parse`/`csv-emit` and `tsv-parse`/`tsv-emit` (`tsv` is also importable from `std/csv`; aliases: `csv-stringify`, `tsv-stringify`, `parse-csv`, `emit-csv`, `to-csv`, `parse-tsv`, `emit-tsv`, `to-tsv`; `--no-headers`, `--columns`, `--delimiter`)
+- **`std/dotenv`:** `dotenv-parse` / `dotenv-emit` (aliases: `dotenv-stringify`, `parse-dotenv`, `emit-dotenv`, `to-dotenv`) — flat `KEY=value` records; `export ` prefixes, comments, and quoted values handled; emit quotes values containing whitespace/`#`/`=`/quotes/newlines; the `# vaelenv:secret` / `# vaelenv:encrypted secret` comment directives are honored (see §8.2), and emit writes encrypted values back in that directive form
+- **`std/semver`:** canonical `semver-parse`, `semver-emit`, `semver-bump`, `semver-satisfies` (aliases: `semver-stringify`, `parse-semver`, `emit-semver`, `bump-semver`; SemVer range matching: exact, `^`, `~`, `>=`/`<=`/`>`/`<`/`!=`/`=`, wildcards `1.x`/`1.2.*`/`*`, hyphen ranges, AND comparators, and `||` OR branches)
 - **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`), and terminal color capability detection: `is-color-enabled`, `color-mode` (`"none"`, `"8"`, `"16"`, `"256"`, `"truecolor"`), `color-support` (record with `enabled`, `mode`, `level`, `has8`, `has16`, `has256`, `truecolor`), and `set-color-mode` (`"auto"`, `"off"`, `"none"`, `"on"`, `"8"`, `"16"`, `"256"`, `"truecolor"`)
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
 - **`std/datetime`:** Calendar & UTC utilities: canonical `datetime-new`, `datetime-now` (current UTC datetime from the host wall clock; optional timezone-offset argument), `datetime-add-year`, `datetime-add-month`, `datetime-add-day`, `datetime-add-hour`, `datetime-add-minute`, `datetime-add-second`, `datetime-to-utc`, `datetime-from-utc` (legacy aliases: `new-datetime`, `add-year`, `add-month`, `add-day`, `add-hour`, `add-minute`, `add-second`, `to-utc`, `from-utc`)
@@ -520,7 +520,7 @@ import std/log
 import std/datetime
 
 let obj = '{"a":1,"b":2}' | json-parse
-let pretty = $obj | json-stringify --indent 4
+let pretty = $obj | json-emit --indent 4
 let dt = datetime-new(2026, 1, 31, 12, 0, 0) | datetime-add-month 1 | datetime-from-utc "-06:00"
 log-info "scheduled: $dt"
 ```
@@ -606,7 +606,7 @@ export MY2="<raw-base64-vshp>"
 MY3="vsh:enc:v1:<raw-base64-vshp>"
 ```
 
-`# vaelenv:secret` encrypts the plaintext value on load; `# vaelenv:encrypted secret` / `# vaelenv:encrypted-secret` validates and stores the already-encrypted envelope without re-encrypting (malformed values fail with `dotenv: invalid encrypted secret for '<KEY>' (expected base64 VSHP envelope)`). In `dotenv-parse` both directives yield masked `Value.Secret`s, and `dotenv-stringify` emits a secret wrapping `vsh:enc:v1:<base64>` back as `# vaelenv:encrypted secret` plus the raw base64, so encrypted `.env` files round-trip.
+`# vaelenv:secret` encrypts the plaintext value on load; `# vaelenv:encrypted secret` / `# vaelenv:encrypted-secret` validates and stores the already-encrypted envelope without re-encrypting (malformed values fail with `dotenv: invalid encrypted secret for '<KEY>' (expected base64 VSHP envelope)`). In `dotenv-parse` both directives yield masked `Value.Secret`s, and `dotenv-emit` (alias `dotenv-stringify`) emits a secret wrapping `vsh:enc:v1:<base64>` back as `# vaelenv:encrypted secret` plus the raw base64, so encrypted `.env` files round-trip.
 
 **CLI subcommands: `vsh protect` / `vsh unprotect`.** The same engine is exposed as CLI subcommands for shell pipelines and scripts (see also §10):
 

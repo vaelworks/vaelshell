@@ -356,7 +356,8 @@ pub fn canonical_builtin_name(name: str) -> str {
     if name == "to-utc" { return "datetime-to-utc" }
     if name == "from-utc" { return "datetime-from-utc" }
     if name == "parse-semver" { return "semver-parse" }
-    if name == "emit-semver" { return "semver-stringify" }
+    if name == "emit-semver" { return "semver-emit" }
+    if name == "semver-stringify" { return "semver-emit" }
     if name == "bump-semver" { return "semver-bump" }
     if name == "add-path" { return "path-add" }
     if name == "remove-path" { return "path-remove" }
@@ -4136,7 +4137,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         } else { "" }
         return parse_semver_value(txt)?
     }
-    if name == "semver-stringify" || name == "emit-semver" {
+    if name == "semver-emit" || name == "semver-stringify" || name == "emit-semver" {
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -6991,6 +6992,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "parse-tsv"
         || name == "emit-tsv"
         || name == "semver-parse"
+        || name == "semver-emit"
         || name == "semver-stringify"
         || name == "semver-bump"
         || name == "parse-semver"
@@ -7997,7 +7999,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(parse_semver_value(txt)?)
     }
 
-    if name == "semver-stringify" || name == "emit-semver" {
+    if name == "semver-emit" || name == "semver-stringify" || name == "emit-semver" {
         let val = if !vals.is_empty() {
             vals[0].clone()
         } else if piped_in is .Some(pv) {
@@ -8952,7 +8954,7 @@ fn Evaluator.materialize_slice(ev: Evaluator, source_var: str, offset: u64, len:
 }
 
 /// Returns `true` for a format name handled by the `parse-*`/`*-parse`
-/// and `emit-*`/`to-*`/`*-stringify` builtins.
+/// and `emit-*`/`to-*`/`*-stringify`/`*-emit` builtins.
 pub fn is_known_format_name(fmt: str) -> bool {
     fmt == "json" || fmt == "yaml" || fmt == "toml" || fmt == "ini" || fmt == "csv" || fmt == "tsv" || fmt == "dotenv"
 }
@@ -8977,8 +8979,8 @@ pub fn format_parse_name_of(name: str) -> Option<str> {
 }
 
 /// Returns the format named by a stringify builtin (`emit-json`,
-/// `to-json`, and the canonical `json-stringify` all yield `"json"`),
-/// or `.None`.
+/// `to-json`, the alias `json-stringify`, and the canonical
+/// `json-emit` all yield `"json"`), or `.None`.
 pub fn format_stringify_name_of(name: str) -> Option<str> {
     if name.starts_with("emit-") {
         let fmt = name[5u64..name.len()].clone()
@@ -8996,6 +8998,12 @@ pub fn format_stringify_name_of(name: str) -> Option<str> {
     }
     if name.ends_with("-stringify") && name.len() > 10u64 {
         let fmt = name[0u64..(name.len() - 10u64)].clone()
+        if is_known_format_name(fmt.clone()) {
+            return .Some(fmt)
+        }
+    }
+    if name.ends_with("-emit") && name.len() > 5u64 {
+        let fmt = name[0u64..(name.len() - 5u64)].clone()
         if is_known_format_name(fmt.clone()) {
             return .Some(fmt)
         }
