@@ -6297,12 +6297,12 @@ test "export encrypted secret: bare, prefixed, vshp1, secret and binary forms; m
         assert normalize_encrypted_secret_value(Value.Str(bare.clone())) == .Some(stored.clone())
         assert normalize_encrypted_secret_value(Value.Binary(base64_decode(bare.clone()) ?? [])) == .Some(stored.clone())
         assert normalize_encrypted_secret_value(Value.Str("plain")) == .None
-        assert dotenv_secret_directive_of_comment("# vsh:secret") == .Some(DotenvSecretDirective.Secret)
-        assert dotenv_secret_directive_of_comment("vsh:secret") == .Some(DotenvSecretDirective.Secret)
-        assert dotenv_secret_directive_of_comment("# vsh:encrypted secret") == .Some(DotenvSecretDirective.EncryptedSecret)
-        assert dotenv_secret_directive_of_comment("# VSH:ENCRYPTED-SECRET because reasons") == .Some(DotenvSecretDirective.EncryptedSecret)
+        assert dotenv_secret_directive_of_comment("# vaelenv:secret") == .Some(DotenvSecretDirective.Secret)
+        assert dotenv_secret_directive_of_comment("vaelenv:secret") == .Some(DotenvSecretDirective.Secret)
+        assert dotenv_secret_directive_of_comment("# vaelenv:encrypted secret") == .Some(DotenvSecretDirective.EncryptedSecret)
+        assert dotenv_secret_directive_of_comment("# VAELENV:ENCRYPTED-SECRET because reasons") == .Some(DotenvSecretDirective.EncryptedSecret)
         assert dotenv_secret_directive_of_comment("# ordinary comment") == .None
-        assert dotenv_secret_directive_of_comment("# vsh:secrets") == .None
+        assert dotenv_secret_directive_of_comment("# vaelenv:secrets") == .None
 
         // Script forms: export secret source, protect() string, := form,
         // and raw VSHP binary all store without double-encrypting.
@@ -6381,7 +6381,7 @@ println "masked:$env.ATOK"
     }
 }
 
-test "dotenv builtin honors # vsh:secret and # vsh:encrypted secret directives" {
+test "dotenv builtin honors # vaelenv:secret and # vaelenv:encrypted secret directives" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
         let ev0 = Evaluator.new(test_opts())
         let _seed = ev0.eval_chunk("export secret SEED = \"password-123\"\n")?
@@ -6389,7 +6389,7 @@ test "dotenv builtin honors # vsh:secret and # vsh:encrypted secret directives" 
         assert stored.starts_with("vsh:enc:v1:")
         let bare = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
         std.sys.Fs.make_dir_all("/work")?
-        let env_text = "PLAIN=hello\n\n# vsh:secret\nexport MY=\"password-123\"\n\n# vsh:secret\n# explanatory comment still applies\nMY_EXPLAINED=\"explained-secret\"\n\n# vsh:encrypted secret\nexport MY2=\"${bare}\"\n\n# vsh:encrypted secret\nMY3=\"${stored}\"\n\n# vsh:secret\n\nAFTER_BLANK=plain-value\n"
+        let env_text = "PLAIN=hello\n\n# vaelenv:secret\nexport MY=\"password-123\"\n\n# vaelenv:secret\n# explanatory comment still applies\nMY_EXPLAINED=\"explained-secret\"\n\n# vaelenv:encrypted secret\nexport MY2=\"${bare}\"\n\n# vaelenv:encrypted secret\nMY3=\"${stored}\"\n\n# vaelenv:secret\n\nAFTER_BLANK=plain-value\n"
         std.sys.write_text("/work/.env", env_text)?
         let out = eval_source(r#"
 dotenv /work/.env
@@ -6404,8 +6404,8 @@ println "cap:$cap"
         assert !out.stdout.contains("vsh:enc:v1:")
         assert !out.stdout.contains(bare.clone())
 
-        // A malformed `# vsh:encrypted secret` value fails clearly.
-        std.sys.write_text("/work/bad.env", "# vsh:encrypted secret\nBAD=\"not-a-vshp-blob\"\n")?
+        // A malformed `# vaelenv:encrypted secret` value fails clearly.
+        std.sys.write_text("/work/bad.env", "# vaelenv:encrypted secret\nBAD=\"not-a-vshp-blob\"\n")?
         let bad = try {
             eval_source("dotenv /work/bad.env\n", test_opts())?
             false
@@ -6425,8 +6425,8 @@ test "dotenv-parse honors directives and dotenv-stringify round-trips encrypted 
         let bare = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
 
         // Pure parsers: encrypted directives mask, stringify re-emits
-        // the `# vsh:encrypted secret` directive form.
-        let pure = parse_dotenv_value("# vsh:encrypted secret\nK=\"${stored}\"\nPLAIN=x\n")
+        // the `# vaelenv:encrypted secret` directive form.
+        let pure = parse_dotenv_value("# vaelenv:encrypted secret\nK=\"${stored}\"\nPLAIN=x\n")
         let pure_is_secret = match pure.clone() {
             .Record(m) => match m.lookup("K") { .Some(.Secret { .. }) => true, _ => false },
             _ => false,
@@ -6438,7 +6438,7 @@ test "dotenv-parse honors directives and dotenv-stringify round-trips encrypted 
         }
         assert pure_plain == "x"
         let pure_out = stringify_dotenv_value(pure.clone())
-        assert pure_out.contains("# vsh:encrypted secret")
+        assert pure_out.contains("# vaelenv:encrypted secret")
         assert pure_out.contains("K=\"${bare}\"")
         assert pure_out.contains("PLAIN=x")
 
@@ -6446,10 +6446,10 @@ test "dotenv-parse honors directives and dotenv-stringify round-trips encrypted 
         // unprotect, and a stringify/parse round-trip preserves them.
         let script = r##"
 import std/dotenv
-let rec = dotenv-parse("# vsh:secret\nMY=\"password-123\"\n# vsh:encrypted secret\nMY2=\"BAREPLACEHOLDER\"\n# vsh:encrypted secret\nMY3=\"STOREDPLACEHOLDER\"\nPLAIN=hello\n")
+let rec = dotenv-parse("# vaelenv:secret\nMY=\"password-123\"\n# vaelenv:encrypted secret\nMY2=\"BAREPLACEHOLDER\"\n# vaelenv:encrypted secret\nMY3=\"STOREDPLACEHOLDER\"\nPLAIN=hello\n")
 println "$rec.MY|$rec.MY2|$rec.MY3|$rec.PLAIN|$(unprotect($rec.MY))|$(unprotect($rec.MY2))|$(unprotect($rec.MY3))"
 let text = dotenv-stringify(rec)
-println "has-directive:$(contains $text "# vsh:encrypted secret")"
+println "has-directive:$(contains $text "# vaelenv:encrypted secret")"
 println "leaks-plain:$(contains $text "password-123")"
 let rec2 = dotenv-parse($text)
 println "roundtrip:$(unprotect($rec2.MY))|$(unprotect($rec2.MY2))|$(unprotect($rec2.MY3))|$rec2.PLAIN"
@@ -6461,7 +6461,7 @@ println "roundtrip:$(unprotect($rec2.MY))|$(unprotect($rec2.MY2))|$(unprotect($r
         // Malformed encrypted directive fails clearly through the builtin.
         let bad_script = r##"
 import std/dotenv
-let r = dotenv-parse("# vsh:encrypted secret\nBAD=\"not-a-vshp-blob\"\n")
+let r = dotenv-parse("# vaelenv:encrypted secret\nBAD=\"not-a-vshp-blob\"\n")
 println "unreachable"
 "##
         let bad = try {
@@ -6487,11 +6487,11 @@ test "encrypt_dotenv_secrets and decrypt_dotenv_secrets rewrite directives, pres
         assert is_vshp_bytes(blob.clone())
         assert ev.unprotect_from_blob(blob.clone(), .None)? == std.bytes.of_str("blob-value")
 
-        let text = "# top comment\nPLAIN=hello\n\n# vsh:secret\nexport MY=\"password\"\n\n# vsh:secret trailing note\nMY2=plain\n\n# vsh:encrypted secret\nPRE=\"${bare}\"\n"
+        let text = "# top comment\nPLAIN=hello\n\n# vaelenv:secret\nexport MY=\"password\"\n\n# vaelenv:secret trailing note\nMY2=plain\n\n# vaelenv:encrypted secret\nPRE=\"${bare}\"\n"
         let (encrypted, changed) = encrypt_dotenv_secrets(ev.clone(), text.clone(), .None)?
         assert changed == 2u64
-        assert encrypted.contains("# vsh:encrypted secret\n")
-        assert encrypted.contains("# vsh:encrypted secret trailing note")
+        assert encrypted.contains("# vaelenv:encrypted secret\n")
+        assert encrypted.contains("# vaelenv:encrypted secret trailing note")
         assert encrypted.contains("export MY=\"")
         assert !encrypted.contains("\"password\"")
         assert !encrypted.contains("MY2=plain")
@@ -6516,11 +6516,11 @@ println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$en
         assert encrypted2 == encrypted.clone()
 
         // Decrypting reverses every encrypted entry (including the
-        // pre-existing one) back to `# vsh:secret` + plaintext.
+        // pre-existing one) back to `# vaelenv:secret` + plaintext.
         let (decrypted, dchanged) = decrypt_dotenv_secrets(ev.clone(), encrypted.clone(), .None)?
         assert dchanged == 3u64
-        assert decrypted.contains("# vsh:secret\n")
-        assert decrypted.contains("# vsh:secret trailing note")
+        assert decrypted.contains("# vaelenv:secret\n")
+        assert decrypted.contains("# vaelenv:secret trailing note")
         assert decrypted.contains("export MY=\"password\"")
         assert decrypted.contains("MY2=\"plain\"")
         assert decrypted.contains("PRE=\"seeded-plain\"")
@@ -6530,7 +6530,7 @@ println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$en
         // A custom key round-trips through both transformers, and a
         // wrong key fails cleanly.
         let key_opt: Option<Value> = .Some(Value.Str("correct horse"))
-        let key_text = "# vsh:secret\nMY=\"password\"\n\n# vsh:secret\nMY2=plain\n"
+        let key_text = "# vaelenv:secret\nMY=\"password\"\n\n# vaelenv:secret\nMY2=plain\n"
         let (key_enc, key_changed) = encrypt_dotenv_secrets(ev.clone(), key_text.clone(), key_opt.clone())?
         assert key_changed == 2u64
         let (key_dec, _) = decrypt_dotenv_secrets(ev.clone(), key_enc.clone(), key_opt.clone())?
@@ -6547,7 +6547,7 @@ println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$en
         // A malformed encrypted-secret value fails with the dotenv
         // loader's message.
         let bad_msg = try {
-            decrypt_dotenv_secrets(ev.clone(), "# vsh:encrypted secret\nBAD=\"not-a-vshp-blob\"\n", .None)?
+            decrypt_dotenv_secrets(ev.clone(), "# vaelenv:encrypted secret\nBAD=\"not-a-vshp-blob\"\n", .None)?
             ""
         } catch {
             VshError.RuntimeError { message, .. } => message.clone(),

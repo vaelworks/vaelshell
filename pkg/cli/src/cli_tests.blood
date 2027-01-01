@@ -523,13 +523,13 @@ test "cli vsh protect --encrypt-env encrypts dotenv secrets and unprotect --decr
         let bare = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
         std.sys.Stdio.Capture.clear_stdout()
 
-        let orig_text = "# top comment\nPLAIN=hello\n\n# vsh:secret\nexport MY=\"password\"\n\n# vsh:secret\nMY2=plain\n\n# vsh:encrypted secret\nPRE=\"${bare}\"\n"
+        let orig_text = "# top comment\nPLAIN=hello\n\n# vaelenv:secret\nexport MY=\"password\"\n\n# vaelenv:secret\nMY2=plain\n\n# vaelenv:encrypted secret\nPRE=\"${bare}\"\n"
         std.sys.write_text("/work/.env", orig_text.clone())?
 
         assert run_cli(["protect", "--encrypt-env", "/work/.env"]) == 0u8
         let encrypted = std.sys.Fs.read_text("/work/.env")?
-        assert encrypted.contains("# vsh:encrypted secret")
-        assert !encrypted.contains("# vsh:secret\n")
+        assert encrypted.contains("# vaelenv:encrypted secret")
+        assert !encrypted.contains("# vaelenv:secret\n")
         assert encrypted.contains("export MY=\"")
         assert !encrypted.contains("\"password\"")
         assert !encrypted.contains("MY2=plain")
@@ -559,7 +559,7 @@ println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$en
         // --decrypt-env reverses the file back to plaintext secrets.
         assert run_cli(["unprotect", "--decrypt-env", "/work/.env"]) == 0u8
         let decrypted = std.sys.Fs.read_text("/work/.env")?
-        assert decrypted.contains("# vsh:secret\n")
+        assert decrypted.contains("# vaelenv:secret\n")
         assert decrypted.contains("export MY=\"password\"")
         assert decrypted.contains("MY2=\"plain\"")
         assert decrypted.contains("PRE=\"seeded-plain\"")
@@ -571,7 +571,7 @@ println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$en
         std.sys.write_text("/work/src.env", orig_text.clone())?
         assert run_cli(["protect", "--encrypt-env", "/work/src.env", "-o", "/work/dest.env"]) == 0u8
         assert std.sys.Fs.read_text("/work/src.env")? == orig_text.clone()
-        assert std.sys.Fs.read_text("/work/dest.env")?.contains("# vsh:encrypted secret")
+        assert std.sys.Fs.read_text("/work/dest.env")?.contains("# vaelenv:encrypted secret")
         assert run_cli(["unprotect", "--decrypt-env", "/work/dest.env", "--out-file", "/work/back.env"]) == 0u8
         assert std.sys.Fs.read_text("/work/back.env")?.contains("export MY=\"password\"")
     }
@@ -591,7 +591,7 @@ test "cli protect and unprotect honor --readonly-fs --dry-run and --no-unprotect
         assert !std.sys.Fs.exists("/work/x.enc")?
 
         // --readonly-fs refuses in-place --encrypt-env / --decrypt-env.
-        let orig_text = "# vsh:secret\nMY=\"password\"\n\n# vsh:secret\nMY2=plain\n"
+        let orig_text = "# vaelenv:secret\nMY=\"password\"\n\n# vaelenv:secret\nMY2=plain\n"
         std.sys.write_text("/work/.env", orig_text.clone())?
         assert run_cli(["protect", "--encrypt-env", "/work/.env", "--readonly-fs"]) == 1u8
         assert std.sys.Fs.read_text("/work/.env")? == orig_text.clone()
@@ -613,7 +613,7 @@ test "cli protect and unprotect honor --readonly-fs --dry-run and --no-unprotect
         // Encrypt for real, then refuse decryption paths.
         assert run_cli(["protect", "--encrypt-env", "/work/.env"]) == 0u8
         let encrypted = std.sys.Fs.read_text("/work/.env")?
-        assert encrypted.contains("# vsh:encrypted secret")
+        assert encrypted.contains("# vaelenv:encrypted secret")
 
         std.sys.Stdio.Capture.clear_stderr()
         assert run_cli(["unprotect", "--decrypt-env", "/work/.env", "--readonly-fs"]) == 1u8

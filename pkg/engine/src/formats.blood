@@ -541,12 +541,12 @@ pub fn stringify_ini_value(v: Value) -> str {
 /// and surrounding single/double quotes are removed (double-quoted values
 /// also unescape `\n`, `\r`, and `\\`).
 ///
-/// The `# vsh:secret` and `# vsh:encrypted secret` comment directives
+/// The `# vaelenv:secret` and `# vaelenv:encrypted secret` comment directives
 /// apply to the next assignment (a blank line clears a pending
 /// directive): encrypted-secret values are validated and returned as
 /// masked `Value.Secret`s wrapping the `vsh:enc:v1:` storage form, and
 /// values already in that form are masked too. This pure parser cannot
-/// encrypt plaintext itself, so a `# vsh:secret` value is returned as a
+/// encrypt plaintext itself, so a `# vaelenv:secret` value is returned as a
 /// masked `Value.Secret` wrapping the plaintext; the evaluator's
 /// `dotenv` / `dotenv-parse` builtins encrypt it properly.
 pub fn parse_dotenv_value(text: str) -> Value {
@@ -647,7 +647,7 @@ priv fn dotenv_needs_quote(s: str) -> bool {
 /// Serializes a record as dotenv (`KEY=value`) lines, quoting values that
 /// contain whitespace, `#`, `=`, quotes, or newlines. A `Value.Secret`
 /// wrapping an encrypted-env value (`"vsh:enc:v1:<base64-VSHP>"`) is
-/// emitted as a `# vsh:encrypted secret` directive plus the raw base64
+/// emitted as a `# vaelenv:encrypted secret` directive plus the raw base64
 /// envelope, so the output round-trips through `dotenv` /
 /// `dotenv-parse` without ever printing plaintext or ciphertext forms
 /// a loader would mistake for plaintext.
@@ -669,7 +669,7 @@ pub fn stringify_dotenv_value(v: Value) -> str {
                 }
                 match encrypted_b64 {
                     .Some(b64) => {
-                        out.push_str("# vsh:encrypted secret\n${k}=\"${b64}\"\n")
+                        out.push_str("# vaelenv:encrypted secret\n${k}=\"${b64}\"\n")
                         continue
                     },
                     .None => (),

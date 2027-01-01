@@ -3565,13 +3565,13 @@ pub fn Evaluator.secret_env_store_value(ev: Evaluator, v: Value, key_opt: Option
     }
 }
 
-/// Parses dotenv text into a flat record honoring the `# vsh:secret`
-/// and `# vsh:encrypted secret` comment directives (the `dotenv-parse`
+/// Parses dotenv text into a flat record honoring the `# vaelenv:secret`
+/// and `# vaelenv:encrypted secret` comment directives (the `dotenv-parse`
 /// / `parse-dotenv` implementation): a directive applies to the next
 /// assignment only — ordinary comments in between leave it pending, a
-/// blank line clears it. `# vsh:secret` encrypts the plaintext value
+/// blank line clears it. `# vaelenv:secret` encrypts the plaintext value
 /// and yields a masked `Value.Secret` wrapping the ciphertext;
-/// `# vsh:encrypted secret` validates the already-encrypted VSHP
+/// `# vaelenv:encrypted secret` validates the already-encrypted VSHP
 /// envelope (raw base64 or `vsh:enc:v1:` form) and yields it masked
 /// without re-encrypting, failing clearly when malformed. Values
 /// already in `vsh:enc:v1:` form are masked the same way.
@@ -6518,8 +6518,8 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
             std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "dotenv: cannot read '${resolved}'", trace: [] },
             std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "dotenv: invalid UTF-8 in '${resolved}'", trace: [] },
         }
-        // Walk the document nodes in order so the `# vsh:secret` and
-        // `# vsh:encrypted secret` comment directives apply to the
+        // Walk the document nodes in order so the `# vaelenv:secret` and
+        // `# vaelenv:encrypted secret` comment directives apply to the
         // next assignment: a directive stays pending across ordinary
         // comments, a blank line clears it, and applying it (or any
         // assignment) consumes it.
