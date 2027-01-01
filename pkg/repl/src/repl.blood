@@ -1675,5 +1675,8 @@ pub fn run_repl(opts: vaelshell.engine.RunOptions) -> u8 needs { std.sys.Fs, std
     }
 
     ev.run_logout_files()
+    // Scrub every secret from the REPL evaluator on exit (normal EOF,
+    // `exit`/`quit`, and ExitSignal alike — the loop has already ended).
+    ev.scrub_all_secrets()
     exit_code
 }

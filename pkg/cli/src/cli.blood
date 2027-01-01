@@ -833,6 +833,7 @@ priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) ->
         let text_opt = cli_read_file_text(encrypt_env.clone())
         if text_opt is .None {
             write_err("vsh protect: cannot read '${encrypt_env}'\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
         let text = text_opt ?? ""
@@ -851,17 +852,21 @@ priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) ->
         }
         if result_opt is .None {
             write_err("vsh protect: ${run_err}\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
         let (new_text, changed) = result_opt ?? ("".clone(), 0u64)
         if dry_run {
             write_err("[dry-run] protect --encrypt-env ${encrypt_env} -> ${dest} (${changed} secret(s))\n")
+            ev.scrub_all_secrets()
             return 0u8
         }
         if !cli_write_atomic(dest.clone(), std.bytes.of_str(new_text.clone())) {
             write_err("vsh protect: cannot write '${dest}'\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
+        ev.scrub_all_secrets()
         return 0u8
     }
 
@@ -873,6 +878,7 @@ priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) ->
             .Some(b) => { plaintext = b.clone() },
             .None => {
                 write_err("vsh protect: cannot read '${input_file}'\n")
+                ev.scrub_all_secrets()
                 return 1u8
             },
         }
@@ -881,6 +887,7 @@ priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) ->
             .Some(v) => { plaintext = std.bytes.of_str(v.clone()) },
             .None => {
                 write_err("vsh protect: environment variable '${input_env}' is not set\n")
+                ev.scrub_all_secrets()
                 return 1u8
             },
         }
@@ -904,6 +911,7 @@ priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) ->
     }
     if blob_opt is .None {
         write_err("vsh protect: ${run_err2}\n")
+        ev.scrub_all_secrets()
         return 1u8
     }
     let blob = blob_opt ?? []
@@ -920,15 +928,19 @@ priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) ->
     if !out_file.is_empty() {
         if dry_run {
             write_err("[dry-run] protect -> ${out_file}\n")
+            ev.scrub_all_secrets()
             return 0u8
         }
         if !cli_write_atomic(out_file.clone(), out_bytes.clone()) {
             write_err("vsh protect: cannot write '${out_file}'\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
+        ev.scrub_all_secrets()
         return 0u8
     }
     cli_write_stdout_bytes(out_bytes.clone())
+    ev.scrub_all_secrets()
     0u8
 }
 
@@ -1125,6 +1137,7 @@ priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) 
         let text_opt = cli_read_file_text(decrypt_env.clone())
         if text_opt is .None {
             write_err("vsh unprotect: cannot read '${decrypt_env}'\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
         let text = text_opt ?? ""
@@ -1143,17 +1156,21 @@ priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) 
         }
         if result_opt is .None {
             write_err("vsh unprotect: ${run_err}\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
         let (new_text, changed) = result_opt ?? ("".clone(), 0u64)
         if dry_run {
             write_err("[dry-run] unprotect --decrypt-env ${decrypt_env} -> ${dest} (${changed} secret(s))\n")
+            ev.scrub_all_secrets()
             return 0u8
         }
         if !cli_write_atomic(dest.clone(), std.bytes.of_str(new_text.clone())) {
             write_err("vsh unprotect: cannot write '${dest}'\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
+        ev.scrub_all_secrets()
         return 0u8
     }
 
@@ -1165,6 +1182,7 @@ priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) 
             .Some(b) => { protected = b.clone() },
             .None => {
                 write_err("vsh unprotect: cannot read '${input_file}'\n")
+                ev.scrub_all_secrets()
                 return 1u8
             },
         }
@@ -1173,6 +1191,7 @@ priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) 
             .Some(v) => { protected = std.bytes.of_str(v.clone()) },
             .None => {
                 write_err("vsh unprotect: environment variable '${input_env}' is not set\n")
+                ev.scrub_all_secrets()
                 return 1u8
             },
         }
@@ -1196,6 +1215,7 @@ priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) 
             .Some(b) => { blob = b.clone() },
             .None => {
                 write_err("vsh unprotect: invalid protected value (expected base64 VSHP envelope)\n")
+                ev.scrub_all_secrets()
                 return 1u8
             },
         }
@@ -1216,21 +1236,26 @@ priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) 
     }
     if plain_opt is .None {
         write_err("vsh unprotect: ${run_err2}\n")
+        ev.scrub_all_secrets()
         return 1u8
     }
     let plain = plain_opt ?? []
     if !out_file.is_empty() {
         if dry_run {
             write_err("[dry-run] unprotect -> ${out_file}\n")
+            ev.scrub_all_secrets()
             return 0u8
         }
         if !cli_write_atomic(out_file.clone(), plain.clone()) {
             write_err("vsh unprotect: cannot write '${out_file}'\n")
+            ev.scrub_all_secrets()
             return 1u8
         }
+        ev.scrub_all_secrets()
         return 0u8
     }
     cli_write_stdout_bytes(plain.clone())
+    ev.scrub_all_secrets()
     0u8
 }
 

@@ -240,7 +240,10 @@ pub struct Evaluator {
     priv current_script_file: str,
 }
 
-/// Parses, statically checks, and evaluates a VaelShell script.
+/// Parses, statically checks, and evaluates a VaelShell script. On
+/// exit — normal return and error unwind alike, after `on-exit` /
+/// `defer` handlers have run — every secret is scrubbed from the
+/// evaluator (see [`Evaluator.scrub_all_secrets`]).
 pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let stmts = parse_program(src)?
     check_program(stmts)?
@@ -630,13 +633,18 @@ fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput n
         VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
         VshError.RuntimeError { code, message, trace } => Option.Some(ev.attach_trace(VshError.RuntimeError { code: code, message: message, trace: trace })),
     }
-    // Script-level on-exit handlers run LIFO on every exit path (including error unwind).
+    // Script-level on-exit handlers run LIFO on every exit path (including error unwind),
+    // then every secret is scrubbed from the evaluator — on BOTH the normal and the
+    // error-unwind path (see `Evaluator.scrub_all_secrets`).
     ev.run_on_exit_handlers()
+    ev.scrub_all_secrets()
     if exec_res is .Some(err) {
         fail err
     }
 
     ev.run_logout_files()
+    // Logout files may have created new secrets; scrub again before returning.
+    ev.scrub_all_secrets()
 
     let out_s = ev.stdout_buf.to_str() catch { std.Malformed { .. } => "" }
     let err_s = ev.stderr_buf.to_str() catch { std.Malformed { .. } => "" }
@@ -645,7 +653,7 @@ fn eval_stmts_with_evaluator(stmts: Vec<Stmt>, mut ev: Evaluator) -> RunOutput n
     }
     RunOutput {
         code: exit_code,
-        value: final_val,
+        value: scrub_secret_slot_value(final_val.clone()),
         stdout: out_s,
         stderr: err_s,
     }
@@ -674,7 +682,7 @@ priv fn Evaluator.emit_out(mut ev: Evaluator, s: str) needs { std.sys.Stdio } {
 
 priv fn Evaluator.set_last_code(mut ev: Evaluator, code: i64) {
     ev.last_code = code
-    ev.env_vars.insert("LAST_EXIT_CODE", "${code}")
+    ev.set_env_var("LAST_EXIT_CODE", "${code}")
 }
 
 fn Evaluator.resolve_user_path(ev: Evaluator, path: str) -> str {
@@ -972,6 +980,422 @@ priv fn Evaluator.clear_var_in_place(mut ev: Evaluator, name: str) -> Value fail
     ev.lookup_var(name)
 }
 
+/// Normalizes a secret-clearing target name: strips a leading `$env.`,
+/// `env.`, or `$` prefix (and surrounding whitespace) so bare names
+/// (`"GH_TOKEN"`), `"$env.GH_TOKEN"`, and `"env.GH_TOKEN"` all reduce
+/// to the plain variable name.
+priv fn normalize_secret_clear_name(raw: str) -> str {
+    let t = raw.trim()
+    let byte0 = if t.is_empty() { 0u8 } else { t.byte(0u64) }
+    if t.len() >= 5u64 && byte0 == 36u8 && t[1u64..5u64].clone() == "env." {
+        return t[5u64..t.len()].clone()
+    }
+    if t.starts_with("env.") {
+        return t[4u64..t.len()].clone()
+    }
+    if byte0 == 36u8 {
+        return t[1u64..t.len()].clone()
+    }
+    t.clone()
+}
+
+/// Evicts any active-secret state for environment variable `name`:
+/// removes every `name` entry from `active_secret_env` and removes the
+/// corresponding decrypted plaintext(s) from `active_redactions`
+/// (one redaction occurrence per removed pair, matched from the end so
+/// other names sharing a plaintext keep their own redaction). A no-op
+/// when `name` has no active entries. This is what stops the old
+/// plaintext from reaching child processes or redacting output once
+/// the variable has been overwritten or unset.
+pub fn Evaluator.evict_secret_env_state(mut ev: Evaluator, name: str) {
+    let plains: Vec<str> = []
+    let kept_pairs: Vec<(str, str)> = []
+    for p in ev.active_secret_env.clone() {
+        if p.0 == name {
+            plains.push(p.1.clone())
+        } else {
+            kept_pairs.push(p.clone())
+        }
+    }
+    if plains.is_empty() {
+        return
+    }
+    ev.active_secret_env.clear()
+    for p in kept_pairs.clone() {
+        ev.active_secret_env.push(p.clone())
+    }
+    // Mark one redaction occurrence per evicted plaintext (last match
+    // wins, mirroring stack order), then rebuild without the marks.
+    let marks: Vec<bool> = []
+    for _r in ev.active_redactions.clone() {
+        marks.push(false)
+    }
+    for plain in plains.clone() {
+        let idx = ev.active_redactions.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if !marks[idx] && ev.active_redactions[idx] == plain {
+                marks[idx] = true
+                break
+            }
+        }
+    }
+    let kept_redactions: Vec<str> = []
+    let ri = 0u64
+    while ri < ev.active_redactions.len() {
+        if !marks[ri] {
+            kept_redactions.push(ev.active_redactions[ri].clone())
+        }
+        ri += 1u64
+    }
+    ev.active_redactions.clear()
+    for r in kept_redactions.clone() {
+        ev.active_redactions.push(r.clone())
+    }
+}
+
+/// Sets environment variable `name` to `new_val` in `ev.env_vars`,
+/// evicting the old secret first when the previous value was an
+/// encrypted (`vsh:enc:v1:...`) value (or the name is currently active
+/// under `with-secrets`) and the new value is not that same encrypted
+/// value — in particular whenever the new value is a plain
+/// (non-encrypted) string. After such an overwrite `$env.NAME` reads
+/// as the plain string, the old plaintext is gone from
+/// `active_secret_env`/`active_redactions`, and `unprotect` no longer
+/// sees the old secret. Every user-facing env mutation (export,
+/// `env.NAME =`, `env-set`, `dotenv`, bash-style `${NAME:=...}`,
+/// directory-rc unload, PATH/PWD bookkeeping) routes through here.
+pub fn Evaluator.set_env_var(mut ev: Evaluator, name: str, new_val: str) {
+    let prev = ev.env_vars.lookup(name.clone())
+    let was_active = secret_env_pair_present(ev.active_secret_env.clone(), name.clone())
+    let was_encrypted = match prev.clone() {
+        .Some(p) => is_encrypted_env_value(p.clone()),
+        .None => false,
+    }
+    if was_active || was_encrypted {
+        let new_encrypted = is_encrypted_env_value(new_val.clone())
+        let same_encrypted = match prev.clone() {
+            .Some(p) => new_encrypted && p == new_val,
+            .None => false,
+        }
+        if !same_encrypted {
+            ev.evict_secret_env_state(name.clone())
+        }
+    }
+    ev.env_vars.insert(name.clone(), new_val.clone())
+}
+
+/// Unsets environment variable `name` from `ev.env_vars`, evicting any
+/// active-secret state for it first (see
+/// [`Evaluator.evict_secret_env_state`]). Returns whether the variable
+/// was present.
+pub fn Evaluator.unset_env_var(mut ev: Evaluator, name: str) -> bool {
+    let existed = ev.env_vars.lookup(name.clone()).is_some()
+    ev.evict_secret_env_state(name.clone())
+    if existed {
+        let _removed = ev.env_vars.remove(name.clone())
+    }
+    existed
+}
+
+/// Returns `true` when `v` is, or (for lists/records/results) contains,
+/// a `Value.Secret`.
+priv fn value_contains_secret(v: Value) -> bool {
+    match v.clone() {
+        .Secret { .. } => true,
+        .List(xs) => {
+            for x in xs.clone() {
+                if value_contains_secret(x.clone()) {
+                    return true
+                }
+            }
+            false
+        },
+        .Record(m) => {
+            for k in m.keys_view() {
+                if value_contains_secret(m.lookup(k) ?? Value.Undefined) {
+                    return true
+                }
+            }
+            false
+        },
+        .ResultVal { payload, .. } => value_contains_secret(payload.get()),
+        _ => false,
+    }
+}
+
+/// Returns `v` scrubbed of secrets for storage in a slot during
+/// [`Evaluator.scrub_all_secrets`]: a `Value.Secret` is zeroized and
+/// cleared via `clear_value`; a list/record containing a secret at any
+/// depth is emptied via `clear_value`; a result containing a secret
+/// has its payload cleared the same way. Values containing no secret
+/// are returned unchanged.
+priv fn scrub_secret_slot_value(v: Value) -> Value {
+    if !value_contains_secret(v.clone()) {
+        return v.clone()
+    }
+    match v.clone() {
+        .ResultVal { is_ok, payload } => Value.ResultVal { is_ok: is_ok, payload: Box.new(clear_value(payload.get().clone())) },
+        other => clear_value(other.clone()),
+    }
+}
+
+/// Clears every secret held by this evaluator from memory:
+///
+/// - every `Value.Secret` slot in every scope (zeroized and replaced
+///   with an empty secret; a list/record slot containing a secret at
+///   any depth is emptied, a result slot has its payload cleared),
+///   plus the `globals` map,
+/// - every entry of `active_secret_env`, `active_redactions`, and
+///   `secret_buffer_marks`,
+/// - every encrypted (`vsh:enc:v1:...`) entry in `env_vars` (plain
+///   entries are left intact), and any saved encrypted env entries or
+///   secret slots in directory-rc layers (`active_dir_rcs`).
+///
+/// Honest framing: Blood strings are heap-managed, so this cannot
+/// scrub copies the runtime may have made of string data; what it does
+/// guarantee is that no live VaelShell reference (scope slot, globals
+/// entry, env entry, active-secret stack, dir-rc saved layer) retains
+/// a secret after the call, and owned `Vec<u8>` secret/key buffers are
+/// zeroized where mutable. Called automatically on script exit
+/// (normal and error unwind), REPL exit, and in the `vsh protect` /
+/// `vsh unprotect` CLI helpers before they return.
+pub fn Evaluator.scrub_all_secrets(mut ev: Evaluator) {
+    let si = 0u64
+    while si < ev.scopes.len() {
+        let keys: Vec<str> = []
+        for k in ev.scopes[si].keys_view() {
+            keys.push(k.clone())
+        }
+        for k in keys.clone() {
+            match ev.scopes[si].lookup(k.clone()) {
+                .Some(slot) => {
+                    if value_contains_secret(slot.value.clone()) {
+                        let cleared = scrub_secret_slot_value(slot.value.clone())
+                        ev.scopes[si].insert(k.clone(), Slot { kind: slot.kind, type_hint: slot.type_hint, value: cleared, assigned: true })
+                    }
+                },
+                .None => (),
+            }
+        }
+        si += 1u64
+    }
+    let gkeys: Vec<str> = []
+    for k in ev.globals_map.keys_view() {
+        gkeys.push(k.clone())
+    }
+    for k in gkeys.clone() {
+        match ev.globals_map.lookup(k.clone()) {
+            .Some(gv) => {
+                if value_contains_secret(gv.clone()) {
+                    ev.globals_map.insert(k.clone(), scrub_secret_slot_value(gv.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+    let ekeys: Vec<str> = []
+    for k in ev.env_vars.keys_view() {
+        match ev.env_vars.lookup(k.clone()) {
+            .Some(v) => {
+                if is_encrypted_env_value(v.clone()) {
+                    ekeys.push(k.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    for k in ekeys.clone() {
+        let _removed = ev.env_vars.remove(k.clone())
+    }
+    ev.active_secret_env.clear()
+    ev.active_redactions.clear()
+    ev.secret_buffer_marks.clear()
+    let li = 0u64
+    while li < ev.active_dir_rcs.len() {
+        let layer = ev.active_dir_rcs[li].clone()
+        let saved = layer.saved_env.clone()
+        let skeys = saved.keys_view()
+        for k in skeys.clone() {
+            match saved.lookup(k.clone()) {
+                .Some(.Some(old)) => {
+                    if is_encrypted_env_value(old.clone()) {
+                        let _removed = layer.saved_env.remove(k.clone())
+                    }
+                },
+                _ => (),
+            }
+        }
+        let saved_vars = layer.saved_vars.clone()
+        let vkeys = saved_vars.keys_view()
+        for k in vkeys.clone() {
+            match saved_vars.lookup(k.clone()) {
+                .Some(.Some(slot)) => {
+                    if value_contains_secret(slot.value.clone()) {
+                        let cleared = scrub_secret_slot_value(slot.value.clone())
+                        layer.saved_vars.insert(k.clone(), .Some(Slot { kind: slot.kind, type_hint: slot.type_hint, value: cleared, assigned: slot.assigned }))
+                    }
+                },
+                _ => (),
+            }
+        }
+        ev.active_dir_rcs[li] = layer.clone()
+        li += 1u64
+    }
+}
+
+/// Clears the secret named `name`, whether it is a `secret` variable
+/// (cleared in place via `clear_var_in_place`) and/or an encrypted
+/// environment variable (removed from `env_vars`, with its active
+/// `with-secrets` state evicted). `name` may be a bare name or an
+/// `$env.NAME` / `env.NAME` form. Returns the cleared value: the
+/// cleared slot value for a variable, an empty `Value.Secret` for an
+/// encrypted env var, or `Value.Undefined` when neither exists.
+pub fn Evaluator.clear_secret_by_name(mut ev: Evaluator, name: str) -> Value fails { VshError } {
+    let n = normalize_secret_clear_name(name.clone())
+    if n.is_empty() {
+        return Value.Void
+    }
+    let had_slot = false
+    let si = 0u64
+    while si < ev.scopes.len() {
+        if ev.scopes[si].lookup(n.clone()).is_some() {
+            had_slot = true
+            break
+        }
+        si += 1u64
+    }
+    let result: Value = Value.Undefined
+    if had_slot {
+        result = ev.clear_var_in_place(n.clone())?
+    }
+    match ev.env_vars.lookup(n.clone()) {
+        .Some(stored) => {
+            let was_encrypted = is_encrypted_env_value(stored.clone())
+            if was_encrypted || !had_slot {
+                let _removed = ev.unset_env_var(n.clone())
+                if !had_slot {
+                    result = if was_encrypted {
+                        Value.Secret { bytes: [], is_string: true }
+                    } else {
+                        Value.Str("")
+                    }
+                }
+            }
+        },
+        .None => {
+            if secret_env_pair_present(ev.active_secret_env.clone(), n.clone()) {
+                ev.evict_secret_env_state(n.clone())
+                if !had_slot {
+                    result = Value.Secret { bytes: [], is_string: true }
+                }
+            }
+        },
+    }
+    result
+}
+
+/// Clears a secret passed by value: a `Value.Secret` (or string) whose
+/// bytes are an encrypted-env storage string (`vsh:enc:v1:...`)
+/// evicts the env var holding that ciphertext; a string naming a
+/// variable/env var clears it by name (see
+/// [`Evaluator.clear_secret_by_name`]); anything else falls back to
+/// `clear_value`. Returns the cleared value.
+pub fn Evaluator.clear_secret_value(mut ev: Evaluator, v: Value) -> Value fails { VshError } {
+    match v.clone() {
+        .Secret { bytes, .. } => {
+            let text = std.text.from_utf8_lossy(bytes.clone())
+            if is_encrypted_env_value(text.clone()) {
+                let hit = ev.clear_secret_env_by_stored_value(text.clone())
+                if hit {
+                    return Value.Secret { bytes: [], is_string: true }
+                }
+            }
+            clear_value(v.clone())
+        },
+        .Str(s) => {
+            if is_encrypted_env_value(s.clone()) {
+                let hit = ev.clear_secret_env_by_stored_value(s.clone())
+                if hit {
+                    return Value.Secret { bytes: [], is_string: true }
+                }
+                return clear_value(v.clone())
+            }
+            let n = normalize_secret_clear_name(s.clone())
+            if is_valid_env_name(n.clone()) {
+                let exists = ev.env_vars.lookup(n.clone()).is_some() || secret_env_pair_present(ev.active_secret_env.clone(), n.clone())
+                if exists {
+                    return ev.clear_secret_by_name(n.clone())?
+                }
+                let si = 0u64
+                while si < ev.scopes.len() {
+                    if ev.scopes[si].lookup(n.clone()).is_some() {
+                        return ev.clear_secret_by_name(n.clone())?
+                    }
+                    si += 1u64
+                }
+            }
+            clear_value(v.clone())
+        },
+        other => clear_value(other.clone()),
+    }
+}
+
+/// Unsets the env var whose stored value equals `stored` (an
+/// encrypted-env storage string), evicting its active-secret state.
+/// Returns whether a variable matched.
+pub fn Evaluator.clear_secret_env_by_stored_value(mut ev: Evaluator, stored: str) -> bool {
+    for k in ev.env_vars.keys_view() {
+        match ev.env_vars.lookup(k.clone()) {
+            .Some(v) => {
+                if v == stored {
+                    let _removed = ev.unset_env_var(k.clone())
+                    return true
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Clears one `clear-secret`/`clear`/`clear-all` argument expression:
+/// identifiers and `$env.NAME` fields are cleared by name (never
+/// evaluated into a copy first where avoidable); any other expression
+/// is evaluated and cleared by value (see
+/// [`Evaluator.clear_secret_value`]).
+priv fn Evaluator.clear_secret_arg(mut ev: Evaluator, expr: Expr) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    match expr.clone() {
+        .Ident(n) => ev.clear_secret_by_name(n.clone())?,
+        .DollarIdent(n) => ev.clear_secret_by_name(n.clone())?,
+        .EnvField(k) => {
+            match ev.env_vars.lookup(k.clone()) {
+                .Some(stored) => {
+                    let was_encrypted = is_encrypted_env_value(stored.clone())
+                    let _removed = ev.unset_env_var(k.clone())
+                    if was_encrypted {
+                        Value.Secret { bytes: [], is_string: true }
+                    } else {
+                        Value.Str("")
+                    }
+                },
+                .None => {
+                    if secret_env_pair_present(ev.active_secret_env.clone(), k.clone()) {
+                        ev.evict_secret_env_state(k.clone())
+                        Value.Secret { bytes: [], is_string: true }
+                    } else {
+                        Value.Undefined
+                    }
+                },
+            }
+        },
+        _ => {
+            let v = ev.eval_expr(expr.clone(), .None)?
+            ev.clear_secret_value(v.clone())?
+        },
+    }
+}
+
 /// Runs and clears the top defer frame (LIFO, best-effort: deferred errors are swallowed
 /// so cleanup on an error path never masks the original error).
 fn Evaluator.run_defer_frame_top(mut ev: Evaluator) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } {
@@ -1219,17 +1643,17 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     match val.clone() {
                         .Str(s) => {
                             match protected_to_secret_env_value(val.clone()) {
-                                .Some(stored) => { ev.env_vars.insert(key.clone(), stored.clone()) },
-                                .None => { ev.env_vars.insert(key.clone(), s.clone()) },
+                                .Some(stored) => { ev.set_env_var(key.clone(), stored.clone()) },
+                                .None => { ev.set_env_var(key.clone(), s.clone()) },
                             }
                         },
                         .Secret { .. } => {
                             let stored = ev.secret_env_store_value(val.clone(), .None)?
-                            ev.env_vars.insert(key.clone(), stored.clone())
+                            ev.set_env_var(key.clone(), stored.clone())
                         },
                         .Binary(b) => {
                             match protected_to_secret_env_value(val.clone()) {
-                                .Some(stored) => { ev.env_vars.insert(key.clone(), stored.clone()) },
+                                .Some(stored) => { ev.set_env_var(key.clone(), stored.clone()) },
                                 .None => fail .RuntimeError { code: 1i64, message: "environment variable '${key}' must be a string, got ${Value.type_name(val)}", trace: [] },
                             }
                         },
@@ -1283,24 +1707,24 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 // `vsh:enc:v1:...`); validate and store it normalized
                 // without re-encrypting.
                 match normalize_encrypted_secret_value(val.clone()) {
-                    .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                    .Some(stored) => { ev.set_env_var(name.clone(), stored.clone()) },
                     .None => fail .RuntimeError { code: 1i64, message: "export encrypted secret: invalid encrypted secret (expected base64 VSHP envelope)", trace: [] },
                 }
             } else {
                 match val.clone() {
                     .Str(s) => {
                         match protected_to_secret_env_value(val.clone()) {
-                            .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
-                            .None => { ev.env_vars.insert(name.clone(), s.clone()) },
+                            .Some(stored) => { ev.set_env_var(name.clone(), stored.clone()) },
+                            .None => { ev.set_env_var(name.clone(), s.clone()) },
                         }
                     },
                     .Secret { .. } => {
                         let stored = ev.secret_env_store_value(val.clone(), .None)?
-                        ev.env_vars.insert(name.clone(), stored.clone())
+                        ev.set_env_var(name.clone(), stored.clone())
                     },
                     .Binary(b) => {
                         match protected_to_secret_env_value(val.clone()) {
-                            .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                            .Some(stored) => { ev.set_env_var(name.clone(), stored.clone()) },
                             .None => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
                         }
                     },
@@ -1313,7 +1737,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             ev.exec_stmt(decl.get())?
         },
         .UnsetStmt { name, .. } => {
-            let _ = ev.env_vars.remove(name)
+            let _ = ev.unset_env_var(name.clone())
             .Normal(Value.Void)
         },
         .Typedef { name, fields, .. } => {
@@ -1898,10 +2322,20 @@ fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -
             ev.eval_fn_call_expr(name, args, piped_in, builtin_only)?
         },
         .MethodCall { target, method, args } => {
-            if method == "clear" || method == "clear-all" {
+            if method == "clear" || method == "clear-all" || method == "clear-secret" {
                 match target.get() {
                     .Ident(vname) => return ev.clear_var_in_place(vname)?,
                     .DollarIdent(vname) => return ev.clear_var_in_place(vname)?,
+                    .EnvField(kname) => {
+                        match ev.env_vars.lookup(kname.clone()) {
+                            .Some(stored) => {
+                                if is_encrypted_env_value(stored.clone()) {
+                                    return ev.clear_secret_arg(.EnvField(kname.clone()))?
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
                     _ => (),
                 }
             }
@@ -2299,7 +2733,7 @@ priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str nee
     if op == 61u8 { // '='
         if missing {
             let val = ev.interpolate_str(word_raw)?
-            ev.env_vars.insert(name, val.clone())
+            ev.set_env_var(name.clone(), val.clone())
             return val
         }
         return existing ?? ""
@@ -3032,9 +3466,9 @@ priv fn Evaluator.resolve_secret_env(ev: Evaluator, name: str, key_opt: Option<V
 
 /// Resolves every named secret first (so a failure leaves no partial
 /// state), then pushes them onto `active_secret_env` /
-/// `active_redactions`. Returns how many entries were pushed, for
-/// [`Evaluator.deactivate_secrets`].
-priv fn Evaluator.activate_secrets(mut ev: Evaluator, names: Vec<str>, key_opt: Option<Value>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+/// `active_redactions`. Returns the `(name, plaintext)` pairs pushed,
+/// for [`Evaluator.deactivate_secrets`].
+priv fn Evaluator.activate_secrets(mut ev: Evaluator, names: Vec<str>, key_opt: Option<Value>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let pairs: Vec<(str, str)> = []
     for n in names.clone() {
         let plain = ev.resolve_secret_env(n.clone(), key_opt.clone())?
@@ -3048,22 +3482,74 @@ priv fn Evaluator.activate_secrets(mut ev: Evaluator, names: Vec<str>, key_opt: 
     // deactivation only scrubs output produced while active (never
     // retroactively rewriting earlier transcript lines).
     ev.secret_buffer_marks.push((ev.stdout_buf.len(), ev.stderr_buf.len()))
-    pairs.len()
+    pairs.clone()
 }
 
-/// Pops `count` secrets pushed by [`Evaluator.activate_secrets`],
-/// wipes their plaintexts from the evaluator stacks, and scrubs any
-/// buffered stdout/stderr produced while they were active (covers
-/// output paths that bypass `emit_out`).
-priv fn Evaluator.deactivate_secrets(mut ev: Evaluator, count: u64) {
+/// Removes the secrets pushed by [`Evaluator.activate_secrets`]
+/// (`pushed` pairs), wipes their plaintexts from the evaluator
+/// stacks, and scrubs any buffered stdout/stderr produced while they
+/// were active (covers output paths that bypass `emit_out`). Removal
+/// is by `(name, plaintext)` identity rather than by count: a pair
+/// that was already evicted mid-block (its env var overwritten with a
+/// plain value or unset, or explicitly cleared) is simply absent, and
+/// pairs belonging to an enclosing `with-secrets` are never popped.
+priv fn Evaluator.deactivate_secrets(mut ev: Evaluator, pushed: Vec<(str, str)>) {
     let popped: Vec<str> = []
-    let i = 0u64
-    while i < count {
-        let red: str = try { ev.active_redactions.pop()? } catch { NotFound { .. } => "" }
-        popped.push(red.clone())
-        let _pair: (str, str) = try { ev.active_secret_env.pop()? } catch { NotFound { .. } => ("".clone(), "".clone()) }
-        let _ = _pair
-        i += 1u64
+    for pair in pushed.clone() {
+        // Find the last matching active pair (stack order).
+        let hit = 0u64
+        let found = false
+        let idx = ev.active_secret_env.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let cand = ev.active_secret_env[idx].clone()
+            if cand.0 == pair.0 && cand.1 == pair.1 {
+                hit = idx
+                found = true
+                break
+            }
+        }
+        if found {
+            let kept_pairs: Vec<(str, str)> = []
+            let ki = 0u64
+            while ki < ev.active_secret_env.len() {
+                if ki != hit {
+                    kept_pairs.push(ev.active_secret_env[ki].clone())
+                }
+                ki += 1u64
+            }
+            ev.active_secret_env.clear()
+            for kp in kept_pairs.clone() {
+                ev.active_secret_env.push(kp.clone())
+            }
+            // Remove one matching redaction occurrence (last match).
+            let rhit = 0u64
+            let rfound = false
+            let ridx = ev.active_redactions.len()
+            while ridx > 0u64 {
+                ridx -= 1u64
+                if ev.active_redactions[ridx] == pair.1 {
+                    rhit = ridx
+                    rfound = true
+                    break
+                }
+            }
+            if rfound {
+                let kept_redactions: Vec<str> = []
+                let ri = 0u64
+                while ri < ev.active_redactions.len() {
+                    if ri != rhit {
+                        kept_redactions.push(ev.active_redactions[ri].clone())
+                    }
+                    ri += 1u64
+                }
+                ev.active_redactions.clear()
+                for r in kept_redactions.clone() {
+                    ev.active_redactions.push(r.clone())
+                }
+            }
+            popped.push(pair.1.clone())
+        }
     }
     let mark: (u64, u64) = try { ev.secret_buffer_marks.pop()? } catch { NotFound { .. } => (0u64, 0u64) }
     if !popped.is_empty() {
@@ -4590,20 +5076,28 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return Value.Str(ans)
     }
-    if name == "clear" || name == "clear-all" {
-        if !args.is_empty() {
-            match args[0].clone() {
-                .Positional(.Ident(vname)) => {
-                    return ev.clear_var_in_place(vname)?
+    if name == "clear" || name == "clear-all" || name == "clear-secret" {
+        if args.is_empty() {
+            // `clear-all` with no arguments clears every secret in the
+            // evaluator (all secret variables in all scopes, all
+            // encrypted env vars, and all active-secret state).
+            if name == "clear-all" && piped_in.is_none() {
+                ev.scrub_all_secrets()
+            }
+            return Value.Void
+        }
+        let last_cleared: Value = Value.Void
+        for a in args.clone() {
+            match a.clone() {
+                .Positional(e) => {
+                    last_cleared = ev.clear_secret_arg(e.clone())?
                 },
-                .Positional(.DollarIdent(vname)) => {
-                    return ev.clear_var_in_place(vname)?
+                .Named { value, .. } => {
+                    last_cleared = ev.clear_secret_arg(value.clone())?
                 },
-                .Positional(e) => return clear_value(ev.eval_expr(e, .None)?),
-                .Named { value, .. } => return clear_value(ev.eval_expr(value, .None)?),
             }
         }
-        return Value.Void
+        return last_cleared
     }
     if name == "type-of" {
         let v = if !args.is_empty() {
@@ -5828,16 +6322,16 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
                     match pending_directive {
                         DotenvSecretDirective.Secret => {
                             let stored = ev.secret_env_store_value(Value.Str(a.value.clone()), .None)?
-                            ev.env_vars.insert(a.key.clone(), stored.clone())
+                            ev.set_env_var(a.key.clone(), stored.clone())
                         },
                         DotenvSecretDirective.EncryptedSecret => {
                             match normalize_encrypted_secret_text(a.value.clone()) {
-                                .Some(stored) => { ev.env_vars.insert(a.key.clone(), stored.clone()) },
+                                .Some(stored) => { ev.set_env_var(a.key.clone(), stored.clone()) },
                                 .None => fail .RuntimeError { code: 1i64, message: "dotenv: invalid encrypted secret for '${a.key}' (expected base64 VSHP envelope)", trace: [] },
                             }
                         },
                         DotenvSecretDirective.Plain => {
-                            ev.env_vars.insert(a.key.clone(), a.value.clone())
+                            ev.set_env_var(a.key.clone(), a.value.clone())
                         },
                     }
                     pending_directive = DotenvSecretDirective.Plain
@@ -6009,10 +6503,10 @@ priv fn Evaluator.change_dir_with_hooks(mut ev: Evaluator, initial_target: str, 
     if push_old {
         ev.dir_stack.push(old.clone())
     }
-    ev.env_vars.insert("OLDPWD", old.clone())
+    ev.set_env_var("OLDPWD", old.clone())
     ev.cwd = target.clone()
-    ev.env_vars.insert("PWD", target.clone())
-    ev.env_vars.insert("CWD", target.clone())
+    ev.set_env_var("PWD", target.clone())
+    ev.set_env_var("CWD", target.clone())
 
     // Synchronize directory-scoped .vshrc layers with the new cwd (covers
     // cd, pushd, and popd, which all funnel through this function), so
@@ -6216,6 +6710,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "join"
         || name == "clear"
         || name == "clear-all"
+        || name == "clear-secret"
         || name == "protect"
         || name == "unprotect"
         || name == "with-secrets"
@@ -7082,6 +7577,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
                 let vn: Option<str> = match e.clone() {
                     .Ident(n) => .Some(n),
                     .DollarIdent(n) => .Some(n),
+                    .EnvField(n) => .Some("env:${n}"),
                     _ => .None,
                 }
                 var_names.push(vn)
@@ -7743,15 +8239,47 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(Value.Bool(ev.remove_cd_hook(handle)))
     }
 
-    if name == "clear" || name == "clear-all" {
+    if name == "clear" || name == "clear-all" || name == "clear-secret" {
         if !var_names.is_empty() {
-            if var_names[0].clone() is .Some(vn) {
-                let cleared = ev.clear_var_in_place(vn)?
-                return .Some(cleared)
+            let last_cleared: Value = Value.Void
+            let vi = 0u64
+            while vi < var_names.len() {
+                match var_names[vi].clone() {
+                    .Some(vn) => {
+                        if vn.starts_with("env:") {
+                            last_cleared = ev.clear_secret_arg(.EnvField(vn[4u64..vn.len()].clone()))?
+                        } else {
+                            last_cleared = ev.clear_secret_by_name(vn.clone())?
+                        }
+                    },
+                    .None => {
+                        last_cleared = ev.clear_secret_value(vals[vi].clone())?
+                    },
+                }
+                vi += 1u64
             }
+            return .Some(last_cleared)
         }
-        let target = if piped_in is .Some(pv) { pv } else if !vals.is_empty() { vals[0].clone() } else { Value.Void }
-        return .Some(clear_value(target))
+        if piped_in is .Some(pv) {
+            if name == "clear-secret" {
+                return .Some(ev.clear_secret_value(pv)?)
+            }
+            return .Some(clear_value(pv))
+        }
+        if !vals.is_empty() {
+            let last_cleared2: Value = Value.Void
+            for v in vals.clone() {
+                last_cleared2 = ev.clear_secret_value(v.clone())?
+            }
+            return .Some(last_cleared2)
+        }
+        // `clear-all` with no arguments clears every secret in the
+        // evaluator (all secret variables in all scopes, all encrypted
+        // env vars, and all active-secret state).
+        if name == "clear-all" {
+            ev.scrub_all_secrets()
+        }
+        return .Some(Value.Void)
     }
 
     if name == "split" {
@@ -9337,7 +9865,7 @@ priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, pr
                 _ => fail .RuntimeError { code: 1i64, message: "add-path: invalid path entry", trace: [] },
             }
         }
-        ev.env_vars.insert(path_key, updated.clone())
+        ev.set_env_var(path_key.clone(), updated.clone())
         return Value.Str(updated)
     }
 
@@ -9348,7 +9876,7 @@ priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, pr
         let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
         let cur = ev.env_vars.lookup(path_key) ?? ""
         let updated = plat.remove_path(cur, entry)
-        ev.env_vars.insert(path_key, updated.clone())
+        ev.set_env_var(path_key.clone(), updated.clone())
         return Value.Str(updated)
     }
 

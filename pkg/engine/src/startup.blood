@@ -951,8 +951,8 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
         let layer = ev.active_dir_rcs.pop() catch { NotFound { .. } => empty_layer }
         for k in layer.saved_env.keys_view() {
             match layer.saved_env.lookup(k.clone()) {
-                .Some(.Some(old)) => { ev.env_vars.insert(k.clone(), old.clone()) },
-                .Some(.None) => { let _ = ev.env_vars.remove(k.clone()) },
+                .Some(.Some(old)) => { ev.set_env_var(k.clone(), old.clone()) },
+                .Some(.None) => { let _ = ev.unset_env_var(k.clone()) },
                 .None => (),
             }
         }

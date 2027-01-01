@@ -6337,3 +6337,211 @@ println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$en
         assert bad_msg.contains("dotenv: invalid encrypted secret for 'BAD' (expected base64 VSHP envelope)")
     }
 }
+
+test "overwriting encrypted env var with plain value evicts secret state everywhere" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // export / env.NAME = / env-set / unset / env-delete plain overwrites:
+        // $env.MY reads back as the plain string (unmasked) and unprotect
+        // passes it through instead of recovering the old secret.
+        let out = eval_source(r#"
+export secret MY = "password-123"
+println "masked:$env.MY"
+export MY = "plain"
+println "after-export:$env.MY|$(unprotect($env.MY))"
+export secret MY = "password-123"
+env.MY = "plain2"
+println "after-envfield:$env.MY|$(unprotect($env.MY))"
+import std/env
+export secret MY = "password-123"
+env-set MY "plain3"
+println "after-env-set:$env.MY|$(unprotect($env.MY))"
+export secret MY = "password-123"
+unset MY
+println "after-unset:$(is-undefined($env.MY))"
+export secret MY = "password-123"
+env-delete MY
+println "after-env-delete:$(is-undefined($env.MY))"
+export secret MY = "password-123"
+env-unset MY
+println "after-env-unset:$(is-undefined($env.MY))"
+"#, test_opts())?
+        assert out.stdout == "masked:*******\nafter-export:plain|plain\nafter-envfield:plain2|plain2\nafter-env-set:plain3|plain3\nafter-unset:true\nafter-env-delete:true\nafter-env-unset:true\n"
+        assert !out.stdout.contains("password-123")
+
+        // Overwriting inside `with-secrets` evicts the active plaintext:
+        // the old secret is no longer redacted afterwards, and the outer
+        // activation is untouched when an inner activation is evicted.
+        let out_ws = eval_source(r#"
+export secret MY = "password-123"
+export secret OUTER = "outer-secret-999"
+export secret INNER = "inner-secret-999"
+with-secrets MY {
+  println "before password-123 $env.MY"
+  export MY = "plain-inside"
+  println "after password-123 $env.MY"
+}
+println "outside:$env.MY"
+with-secrets OUTER {
+  with-secrets INNER {
+    export INNER = "plain-inner"
+  }
+  println "outer-still outer-secret-999"
+}
+"#, test_opts())?
+        assert out_ws.stdout == "before ******* *******\nafter password-123 plain-inside\noutside:plain-inside\nouter-still *******\n"
+        assert !out_ws.stdout.contains("inner-secret-999")
+
+        // Direct evaluator state after an in-block overwrite: env holds
+        // the plain value and both active-secret stacks are empty.
+        let ev = Evaluator.new(test_opts())
+        let _chunk = ev.eval_chunk("export secret MY = \"password-123\"\nwith-secrets MY { export MY = \"plain\" }\n")?
+        assert ev.env_vars.lookup("MY") == .Some("plain")
+        assert ev.active_secret_env.is_empty()
+        assert ev.active_redactions.is_empty()
+
+        // set_env_var/unset_env_var helpers evict active state directly.
+        let ev2 = Evaluator.new(test_opts())
+        let _chunk2 = ev2.eval_chunk("export secret MY = \"password-123\"\n")?
+        ev2.active_secret_env.push(("MY", "password-123"))
+        ev2.active_redactions.push("password-123")
+        ev2.set_env_var("MY", "now-plain")
+        assert ev2.env_vars.lookup("MY") == .Some("now-plain")
+        assert ev2.active_secret_env.is_empty()
+        assert ev2.active_redactions.is_empty()
+        ev2.set_env_var("MY", "vsh:enc:v1:QUJD")
+        ev2.active_secret_env.push(("MY", "password-123"))
+        ev2.active_redactions.push("password-123")
+        let removed = ev2.unset_env_var("MY")
+        assert removed
+        assert ev2.env_vars.lookup("MY").is_none()
+        assert ev2.active_secret_env.is_empty()
+        assert ev2.active_redactions.is_empty()
+
+        // dotenv loading a plain NAME=plain over an encrypted NAME evicts it.
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/plain-over.env", "MY=plain-dotenv\n")?
+        let out_dot = eval_source(r#"
+export secret MY = "password-123"
+dotenv /work/plain-over.env
+println "after-dotenv:$env.MY|$(unprotect($env.MY))"
+"#, test_opts())?
+        assert out_dot.stdout == "after-dotenv:plain-dotenv|plain-dotenv\n"
+        assert !out_dot.stdout.contains("password-123")
+    }
+}
+
+test "clear-secret and clear-all clear secret vars and encrypted env vars by name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let out = eval_source(r#"
+var tok = secret("super-secret-token")
+clear-secret $tok
+println "tok:$(unprotect $tok)|$(length($tok))"
+export secret GH_TOKEN = "gh-secret-value"
+clear-secret GH_TOKEN
+println "gh:$(is-undefined($env.GH_TOKEN))"
+export secret STRIPE_KEY = "stripe-secret-value"
+export secret OTHER = "other-secret-value"
+clear-all STRIPE_KEY OTHER
+println "stripe:$(is-undefined($env.STRIPE_KEY))|other:$(is-undefined($env.OTHER))"
+export secret OTHER2 = "other2-secret-value"
+clear-secret $env.OTHER2
+println "other2:$(is-undefined($env.OTHER2))"
+export secret CALLT = "call-secret-value"
+clear-secret("CALLT")
+println "callt:$(is-undefined($env.CALLT))"
+var sa = secret("aa-secret-value")
+var sb = secret("bb-secret-value")
+clear-all $sa $sb
+println "ab:$(length($sa))|$(length($sb))"
+"#, test_opts())?
+        assert out.stdout == "tok:|0\ngh:true\nstripe:true|other:true\nother2:true\ncallt:true\nab:0|0\n"
+        assert !out.stdout.contains("super-secret-token")
+        assert !out.stdout.contains("gh-secret-value")
+        assert !out.stdout.contains("stripe-secret-value")
+
+        // clear-all with no arguments wipes every secret variable in
+        // every scope, every encrypted env var, and all active-secret
+        // state — while plain env vars and plain variables survive.
+        let ev = Evaluator.new(test_opts())
+        let _chunk = ev.eval_chunk("var s1 = secret(\"s1-secret-value\")\nvar plainvar = \"keepme\"\nexport secret A1 = \"a1-secret-value\"\nexport secret A2 = \"a2-secret-value\"\nexport KEEPME = \"keepme-val\"\n")?
+        let _cleared = ev.eval_chunk("clear-all\n")?
+        assert ev.env_vars.lookup("A1").is_none()
+        assert ev.env_vars.lookup("A2").is_none()
+        assert ev.env_vars.lookup("KEEPME") == .Some("keepme-val")
+        assert ev.active_secret_env.is_empty()
+        assert ev.active_redactions.is_empty()
+        let s1_after = match ev.lookup_var("s1") { .Secret { bytes, .. } => bytes.is_empty(), _ => false }
+        assert s1_after
+        assert Value.equals(ev.lookup_var("plainvar"), Value.Str("keepme"))
+
+        // Script-level no-argument clear-all, then unprotect sees nothing.
+        let out_all = eval_source(r#"
+var s1 = secret("s1-secret-value")
+export secret A1 = "a1-secret-value"
+export KEEPME = "keepme-val"
+clear-all
+println "s1:$(length($s1))|$(unprotect($s1))|a1:$(is-undefined($env.A1))|keep:$env.KEEPME"
+"#, test_opts())?
+        assert out_all.stdout == "s1:0||a1:true|keep:keepme-val\n"
+        assert !out_all.stdout.contains("s1-secret-value")
+        assert !out_all.stdout.contains("a1-secret-value")
+    }
+}
+
+test "scrub_all_secrets and automatic exit scrubbing wipe secrets (normal and error unwind)" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // Direct scrub: secret slots across scopes, active stacks, and
+        // encrypted env vars are wiped; plain env vars/values survive.
+        let ev = Evaluator.new(test_opts())
+        let _chunk = ev.eval_chunk("var topsecret = secret(\"top-secret-value\")\nvar plainlist = \"keep-list\"\nexport secret ENC1 = \"enc-secret-value\"\nexport PLAINKEEP = \"keepme\"\n")?
+        ev.push_scope()
+        let _chunk2 = ev.eval_chunk("var innersecret = secret(\"inner-secret-value\")\n")?
+        ev.active_secret_env.push(("ENC1", "enc-secret-value"))
+        ev.active_redactions.push("enc-secret-value")
+        ev.scrub_all_secrets()
+        assert ev.env_vars.lookup("ENC1").is_none()
+        assert ev.env_vars.lookup("PLAINKEEP") == .Some("keepme")
+        assert ev.active_secret_env.is_empty()
+        assert ev.active_redactions.is_empty()
+        let top_cleared = match ev.lookup_var("topsecret") { .Secret { bytes, .. } => bytes.is_empty(), _ => false }
+        let inner_cleared = match ev.lookup_var("innersecret") { .Secret { bytes, .. } => bytes.is_empty(), _ => false }
+        assert top_cleared
+        assert inner_cleared
+        assert Value.equals(ev.lookup_var("plainlist"), Value.Str("keep-list"))
+        ev.pop_scope()
+
+        // Automatic exit scrubbing (eval_source path): on-exit handlers
+        // still see the masked encrypted value, then everything is wiped.
+        let ev_ok = Evaluator.new(test_opts())
+        let ok_stmts = parse_program("var s = secret(\"exit-secret-value\")\nexport secret ENC = \"enc-exit-value\"\nexport KEEP = \"keepme\"\non-exit { println \"onexit:$$env.ENC\" }\nprintln \"inside $$(unprotect($$s)) $$env.ENC\"\n")?
+        let ok_out = eval_stmts_with_evaluator(ok_stmts, mut ev_ok)?
+        assert ok_out.stdout == "inside exit-secret-value *******\nonexit:*******\n"
+        let ok_cleared = match ev_ok.lookup_var("s") { .Secret { bytes, .. } => bytes.is_empty(), _ => false }
+        assert ok_cleared
+        assert ev_ok.env_vars.lookup("ENC").is_none()
+        assert ev_ok.env_vars.lookup("KEEP") == .Some("keepme")
+        assert ev_ok.active_secret_env.is_empty()
+        assert ev_ok.active_redactions.is_empty()
+
+        // Error unwind: scrubbing still runs after the error.
+        let ev_bad = Evaluator.new(test_opts())
+        let bad_stmts = parse_program("var s = secret(\"err-secret-value\")\nexport secret ENC = \"enc-err-value\"\nexport KEEP = \"keepme\"\nfail \"boom\"\n")?
+        let failed = try {
+            eval_stmts_with_evaluator(bad_stmts, mut ev_bad)?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert failed
+        let bad_cleared = match ev_bad.lookup_var("s") { .Secret { bytes, .. } => bytes.is_empty(), _ => false }
+        assert bad_cleared
+        assert ev_bad.env_vars.lookup("ENC").is_none()
+        assert ev_bad.env_vars.lookup("KEEP") == .Some("keepme")
+
+        // A secret returned as the script value is scrubbed in RunOutput.
+        let out_val = eval_source("secret(\"final-secret\")\n", test_opts())?
+        let final_cleared = match out_val.value.clone() { .Secret { bytes, .. } => bytes.is_empty(), _ => false }
+        assert final_cleared
+    }
+}

@@ -941,7 +941,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
             if env_sandbox_write(mut ev, info.clone(), desc.clone())? {
                 return Value.Bool(true)
             }
-            ev.env_vars.insert(var_name.clone(), value.clone())
+            ev.set_env_var(var_name.clone(), value.clone())
             return Value.Bool(true)
         }
         if env_sandbox_write(mut ev, info.clone(), desc.clone())? {
@@ -995,7 +995,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
             return Value.Bool(existed)
         }
         if existed {
-            let _removed = ev.env_vars.remove(var_name.clone())
+            let _removed = ev.unset_env_var(var_name.clone())
         }
         return Value.Bool(existed)
     }

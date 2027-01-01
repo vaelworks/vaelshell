@@ -228,7 +228,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "append", "prepend", "slice", "format-table",
         "add-cd-hook", "rm-cd-hook",
         "readline", "history", "prompt-string", "prompt-choice", "prompt-secret",
-        "protect", "unprotect", "ok", "fail", "exit",
+        "protect", "unprotect", "ok", "fail", "exit", "clear", "clear-all", "clear-secret",
         "with-secrets", "secret-env-allow", "secret-env-revoke", "secret-env-list",
         "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
@@ -1384,6 +1384,9 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "secret-env-revoke" { return .Some("secret-env-revoke <cmd> [VAR...] — Remove secret-env authorization for <cmd> (specific vars, or all when omitted).") }
     if name == "secret-env-list" { return .Some("secret-env-list — Return the per-command secret-env allowlist as a { cmd: [vars...] } record.") }
     if name == "env-set-secret" { return .Some("env-set-secret <name> <value> [--scope process|user|machine] [--file <path>] [--key <b64>] — Encrypt <value> with protect (VSHP AES-256-GCM) and store it as vsh:enc:v1:<base64> (std/env). Reads mask to *******; unprotect($$env.NAME) or with-secrets decrypts. Default scope process is in-memory only.") }
+    if name == "clear" { return .Some("clear <var|env-name...> — Clear secret variable(s) in place (zeroizes Value.Secret slots) and/or remove encrypted env var(s) by name (e.g. clear GH_TOKEN); a non-variable value is cleared by value. Alias forms: clear-all, clear-secret.") }
+    if name == "clear-secret" { return .Some("clear-secret <var|env-name...> — Explicitly clear secrets from memory: secret variables are zeroized in place, and encrypted env vars named directly (bare name, $$env.NAME, or a $$env.NAME value) are removed from the environment together with their active with-secrets plaintext/redaction state. Multiple targets are cleared in order; returns the last cleared value.") }
+    if name == "clear-all" { return .Some("clear-all [<var|env-name>...] — With arguments: like clear-secret for each target. With NO arguments: clears ALL secrets from memory — every secret variable in every scope, every encrypted (vsh:enc:v1:...) env var, and all active-secret/redaction state (plain env vars are left intact). Also runs automatically on script/REPL/CLI exit.") }
     if name == "encode-base64" { return .Some("encode-base64 <string|binary> — Encode bytes as standard base64 text (std/binary).") }
     if name == "decode-base64" { return .Some("decode-base64 <string> — Decode base64 text to binary; fails cleanly on invalid input (std/binary).") }
     if name == "encode-hex" { return .Some("encode-hex <string|binary> — Encode bytes as lowercase hex (std/binary).") }
