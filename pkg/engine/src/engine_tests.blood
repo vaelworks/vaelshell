@@ -4042,7 +4042,7 @@ println "$got|$other|$in_proc|$del|$gone|$mget|$mget2|$mdel"
 test "std/env env-backend reports exact stores per scope" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
         assert all_std_modules().contains("env")
-        assert std_module_functions("env") == ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend"]
+        assert std_module_functions("env") == ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend", "env-set-secret"]
         assert builtin_return_type("env-set") == "bool"
         assert builtin_return_type("env-delete") == "bool"
         assert builtin_return_type("env-list") == "record"
@@ -5834,3 +5834,229 @@ test "embedder module access control allowlist denylist and globs" {
         assert free.stdout == "free-ok\n"
     }
 }
+
+test "secret env pure helpers: prefix, basename, scrub sorting, allowlist record" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        assert SECRET_ENV_PREFIX == "vsh:enc:v1:"
+        assert is_encrypted_env_value("vsh:enc:v1:QUJD")
+        assert !is_encrypted_env_value("vshp1:QUJD")
+        assert !is_encrypted_env_value("plain")
+        assert secret_env_cmd_basename("/usr/bin/gh") == "gh"
+        assert secret_env_cmd_basename("gh") == "gh"
+        assert secret_env_cmd_basename("C:\\tools\\cargo.exe") == "cargo"
+        assert secret_env_cmd_basename("./scripts/tool") == "tool"
+        // Longest-first: "alpha-secret" must win over its prefix "alpha".
+        assert scrub_secret_text("x alpha-secret y alpha z", ["alpha", "alpha-secret"]) == "x ******* y ******* z"
+        // Secrets shorter than 4 bytes are not redacted.
+        assert scrub_secret_text("x abc y", ["abc"]) == "x abc y"
+        assert scrub_secret_text("x abcd y", ["abcd"]) == "x ******* y"
+        let allow: Map<str, Vec<str>> = Map.new()
+        allow.insert("gh", ["GH_TOKEN"])
+        allow.insert("cargo", ["TOK_A", "TOK_B"])
+        assert secret_env_cmd_allowed_for(allow.clone(), "/usr/bin/gh", ["GH_TOKEN"])
+        assert !secret_env_cmd_allowed_for(allow.clone(), "gh", ["GH_TOKEN", "OTHER"])
+        assert !secret_env_cmd_allowed_for(allow.clone(), "curl", ["GH_TOKEN"])
+        assert secret_env_allow_for(allow.clone(), "cargo") == ["TOK_A", "TOK_B"]
+        let rec = secret_env_allow_to_record(allow.clone())
+        assert Value.to_text(rec.clone()) == "{ cargo: [TOK_A, TOK_B], gh: [GH_TOKEN] }"
+        let masked_kind = match masked_env_value("vsh:enc:v1:QUJD") { .Secret { .. } => "secret", _ => "other" }
+        assert masked_kind == "secret"
+        assert Value.to_text(masked_env_value("vsh:enc:v1:QUJD")) == "*******"
+        assert Value.to_text(masked_env_value("plain")) == "plain"
+        assert masked_env_list_value("vsh:enc:v1:QUJD") == "*******"
+        assert protected_to_secret_env_value(Value.Str("vshp1:QUJD")) == .Some("vsh:enc:v1:QUJD")
+        assert protected_to_secret_env_value(Value.Str("vsh:enc:v1:QUJD")) == .Some("vsh:enc:v1:QUJD")
+        assert protected_to_secret_env_value(Value.Str("plain")) == .None
+    }
+}
+
+test "env-set-secret stores vsh:enc:v1, reads mask, unprotect recovers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let ev = Evaluator.new(test_opts())
+        let stored_out = ev.eval_chunk("import std/env\nenv-set-secret MY_SEC \"super-secret-value\"\n")?
+        assert stored_out.code == 0i32
+        let stored = ev.env_vars.lookup("MY_SEC") ?? ""
+        assert stored.starts_with("vsh:enc:v1:")
+        assert !stored.contains("super-secret-value")
+
+        let out = eval_source(r#"
+import std/env
+env-set-secret MY_SEC "super-secret-value"
+let shown = "$env.MY_SEC"
+let got = env-get MY_SEC
+let listed = env-list
+let plain = unprotect($env.MY_SEC)
+let plain2 = unprotect($got)
+println "$shown|$plain|$plain2|$listed.MY_SEC"
+"#, test_opts())?
+        assert out.stdout == "*******|super-secret-value|super-secret-value|*******\n"
+        assert !out.stdout.contains("vsh:enc:v1:")
+
+        // env-set with a secret or protected value stores encrypted too.
+        let out2 = eval_source(r#"
+import std/env
+env-set("VIA_SECRET", secret("via-secret-value"))
+let enc = protect("via-protect-value")
+env-set VIA_PROTECT $enc
+println "$env.VIA_SECRET|$env.VIA_PROTECT|$(unprotect($env.VIA_SECRET))|$(unprotect($env.VIA_PROTECT))"
+"#, test_opts())?
+        assert out2.stdout == "*******|*******|via-secret-value|via-protect-value\n"
+
+        // export forms: `export secret NAME = ...`, `export NAME = secret(...)`, `export NAME = protect(...)`.
+        let out3 = eval_source(r#"
+export secret EXP1 = "export-secret-value"
+export EXP2 = secret("second-secret-value")
+export EXP3 = protect("third-secret-value")
+println "$env.EXP1|$env.EXP2|$env.EXP3|$(unprotect($env.EXP1))|$(unprotect($env.EXP2))|$(unprotect($env.EXP3))"
+"#, test_opts())?
+        assert out3.stdout == "*******|*******|*******|export-secret-value|second-secret-value|third-secret-value\n"
+    }
+}
+
+test "with-secrets block: multiple secrets, output redaction, wipe on error" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let out = eval_source(r#"
+import std/env
+env-set-secret TOK_A "alpha-secret-value"
+env-set-secret TOK_B "beta-secret-value"
+with-secrets TOK_A TOK_B {
+  println "both alpha-secret-value beta-secret-value $env.TOK_A $env.TOK_B"
+  eprintln "errline beta-secret-value"
+  echo "echoed alpha-secret-value"
+  println "after-echo"
+}
+println "outside"
+"#, test_opts())?
+        assert out.stdout == "both ******* ******* ******* *******\nafter-echo\noutside\n"
+        assert out.stderr == "errline *******\n"
+        assert !out.stdout.contains("alpha-secret-value")
+        assert !out.stdout.contains("beta-secret-value")
+        assert !out.stderr.contains("beta-secret-value")
+
+        // Call form: with-secrets(["NAME"], { ... }).
+        let out_call = eval_source(r#"
+import std/env
+env-set-secret TOK_A "alpha-secret-value"
+with-secrets(["TOK_A"], {
+  println "callform alpha-secret-value done"
+})
+"#, test_opts())?
+        assert out_call.stdout == "callform ******* done\n"
+
+        // Error unwind: secrets deactivate even when the block throws,
+        // so later output is no longer redacted and $env stays masked.
+        let out_err = eval_source(r#"
+import std/env
+env-set-secret TOK "wipe-me-secret"
+var caught := ""
+try {
+  with-secrets TOK {
+    println "inside wipe-me-secret"
+    fail "boom"
+  }
+} catch (err) {
+  caught = "caught"
+}
+println "$caught masked:$env.TOK"
+println "after wipe-me-secret free"
+"#, test_opts())?
+        assert out_err.stdout == "inside *******\ncaught masked:*******\nafter wipe-me-secret free\n"
+
+        // Missing variable fails clearly.
+        let missing_fails = try {
+            eval_source("with-secrets NOPE_NOT_SET { println \"x\" }\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("NOPE_NOT_SET") && message.contains("is not set"),
+            _ => false,
+        }
+        assert missing_fails
+    }
+}
+
+test "with-secrets command form (--): env passed, output redacted, custom key" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let out = eval_source(r#"
+import std/env
+env-set-secret TOK "cmd-secret-value"
+let captured = with-secrets TOK -- println "got cmd-secret-value and $env.TOK"
+println "cap:$captured"
+with-secrets TOK -- println "direct cmd-secret-value"
+"#, test_opts())?
+        assert out.stdout.contains("got ******* and *******")
+        assert out.stdout.contains("cap:got ******* and *******")
+        assert out.stdout.contains("direct *******")
+        assert !out.stdout.contains("cmd-secret-value")
+
+        // Custom --key: value protected with an explicit key resolves
+        // through both unprotect --key and with-secrets --key.
+        let out_key = eval_source(r#"
+import std/env
+let enc = protect("keyed-secret-value", --key "k1", --iterations 100)
+env-set KEYED $enc
+let d = unprotect($env.KEYED, --key "k1")
+println "d=$d"
+with-secrets KEYED --key "k1" {
+  println "inside keyed-secret-value $env.KEYED"
+}
+"#, test_opts())?
+        assert out_key.stdout == "d=keyed-secret-value\ninside ******* *******\n"
+    }
+}
+
+test "secret-env-allow/revoke/list and --no-unprotect (allow_unprotect=false)" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let opts = test_opts()
+        opts.allow_unprotect = false
+        let out = eval_source(r#"
+import std/env
+env-set-secret TOK "allow-secret-value"
+var blocked := ""
+try { let p = unprotect($env.TOK); blocked = p } catch (err) { blocked = "blocked:$(err.message)" }
+println "$blocked"
+var blk_blocked := ""
+try { with-secrets TOK { println "no-block" } } catch (err) { blk_blocked = "blkblocked:$(err.message)" }
+println "$blk_blocked"
+var cmd_blocked := ""
+try { let o = with-secrets TOK -- println "should-not-run allow-secret-value"; cmd_blocked = o } catch (err) { cmd_blocked = "cmdblocked:$(err.message)" }
+println "$cmd_blocked"
+secret-env-allow echo TOK
+secret-env-allow println TOK
+let lst = secret-env-list
+println "list:$lst"
+let o2 = with-secrets TOK -- println "cmdform allow-secret-value"
+println "cmdform-ret:$o2"
+let e2 = echo "direct allow-secret-value"
+println "echo-ret:$e2"
+secret-env-revoke echo TOK
+secret-env-revoke println TOK
+let lst2 = secret-env-list
+println "list2:$lst2"
+"#, opts)?
+        assert out.stdout.contains("blocked:sandbox: unprotect is disabled")
+        assert out.stdout.contains("blkblocked:sandbox: unprotect is disabled")
+        assert out.stdout.contains("cmdblocked:sandbox: unprotect is disabled")
+        assert out.stdout.contains("list:{ echo: [TOK], println: [TOK] }")
+        assert out.stdout.contains("cmdform allow-secret-value") == false
+        assert out.stdout.contains("cmdform *******")
+        assert !out.stdout.contains("allow-secret-value")
+        assert out.stdout.contains("list2:{  }") || out.stdout.contains("list2:{}") || out.stdout.contains("list2:{ }")
+
+        // Embedder-provided RunOptions.secret_env_allow works without
+        // any in-script secret-env-allow call.
+        let allow_map: Map<str, Vec<str>> = Map.new()
+        allow_map.insert("println", ["TOK"])
+        let opts2 = test_opts()
+        opts2.allow_unprotect = false
+        opts2.secret_env_allow = allow_map.clone()
+        let out2 = eval_source(r#"
+import std/env
+env-set-secret TOK "embedder-secret-value"
+let o = with-secrets TOK -- println "embed allow-secret-value embedder-secret-value"
+println "ret:$o"
+"#, opts2)?
+        assert !out2.stdout.contains("embedder-secret-value")
+        assert out2.stdout.contains("embed allow-secret-value *******")
+    }
+}
+

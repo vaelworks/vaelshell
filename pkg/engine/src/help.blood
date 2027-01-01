@@ -200,7 +200,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
         return ["archive-list", "archive-extract", "archive-create"]
     }
     if mod_name == "env" {
-        return ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend"]
+        return ["env-get", "env-set", "env-delete", "env-unset", "env-list", "env-backend", "env-set-secret"]
     }
     if mod_name == "process" {
         return ["process-list", "process-start", "process-kill", "process-exists"]
@@ -229,6 +229,7 @@ pub fn global_builtin_functions() -> Vec<str> {
         "add-cd-hook", "rm-cd-hook",
         "readline", "history", "prompt-string", "prompt-choice", "prompt-secret",
         "protect", "unprotect", "ok", "fail", "exit",
+        "with-secrets", "secret-env-allow", "secret-env-revoke", "secret-env-list",
         "test", "run-tests",
         "list-functions", "get-function", "list-modules", "get-module",
         "register-completer", "unregister-completer", "list-completers", "docopt-parse", "register-docopt-completer", "complete-line",
@@ -479,8 +480,39 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     }
     if name == "unprotect" {
         return [
-            builtin_param_record("value", "any", [], true, 0i64, false, "VSHP envelope (vshp1:... string or binary) or secret to unmask"),
+            builtin_param_record("value", "any", [], true, 0i64, false, "VSHP envelope (vshp1:... string, vsh:enc:v1:... string, or binary) or secret to unmask/decrypt; fails with 'sandbox: unprotect is disabled' under --no-unprotect"),
             builtin_param_record("key", "string", [], false, -1i64, true, "passphrase key used in protect"),
+        ]
+    }
+    if name == "with-secrets" {
+        return [
+            builtin_param_record("names", "list", [], true, 0i64, true, "secret environment variable names (bare words, quoted strings, or a list in call form: with-secrets([\"A\", \"B\"], { ... }))"),
+            builtin_param_record("block", "block", [], false, 1i64, true, "block to run with the secrets active (block form), or use '-- <command>' in command form"),
+            builtin_param_record("key", "string", [], false, -1i64, true, "custom protect key the values were encrypted with (--key <b64>)"),
+        ]
+    }
+    if name == "secret-env-allow" {
+        return [
+            builtin_param_record("command", "string", [], false, 0i64, false, "external command authorized to receive decrypted secrets (matched by basename, e.g. gh)"),
+            builtin_param_record("vars", "string", [], true, 1i64, true, "environment variable names to decrypt for that command (rest arguments)"),
+        ]
+    }
+    if name == "secret-env-revoke" {
+        return [
+            builtin_param_record("command", "string", [], false, 0i64, false, "external command whose secret authorization is removed (matched by basename)"),
+            builtin_param_record("vars", "string", [], true, 1i64, true, "variable names to revoke; omit to revoke all variables for the command (rest arguments)"),
+        ]
+    }
+    if name == "secret-env-list" {
+        return []
+    }
+    if name == "env-set-secret" {
+        return [
+            builtin_param_record("name", "string", [], false, 0i64, false, "variable name ([A-Za-z_][A-Za-z0-9_]*)"),
+            builtin_param_record("value", "any", [], false, 1i64, false, "plaintext (or secret/protected) value to encrypt and store as vsh:enc:v1:<base64-VSHP>"),
+            builtin_param_record("scope", "string", [], false, -1i64, true, "process (default, in-memory), user, or machine (persisted; machine requires elevation)"),
+            builtin_param_record("file", "string", [], false, -1i64, true, "override the persisted file target (file-backed stores only)"),
+            builtin_param_record("key", "string", [], false, -1i64, true, "custom protect key (base64 or passphrase); defaults to the per-user master key"),
         ]
     }
     if name == "list-functions" || name == "list-modules" {
@@ -980,7 +1012,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-set-secret" || name == "secret-env-allow" || name == "secret-env-revoke" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
         return "bool"
     }
     if name == "font-remove" || name == "icon-remove" || name == "menu-remove" || name == "shortcut-remove" || name == "filetype-remove" {
@@ -1013,7 +1045,7 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "env-get" {
         return "string"
     }
-    if name == "env-list" || name == "env-backend" || name == "win-svc-status" || name == "schedule-backend" || name == "schedule-create" {
+    if name == "env-list" || name == "env-backend" || name == "secret-env-list" || name == "win-svc-status" || name == "schedule-backend" || name == "schedule-create" {
         return "record"
     }
     if name == "complete-line" || name == "list-functions" || name == "list-modules" || name == "list-completers" {
@@ -1346,7 +1378,12 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "keychain-delete" { return .Some("keychain-delete <service> <account> — Delete a platform keychain secret; true if removed (std/keychain).") }
     if name == "keychain-exists" { return .Some("keychain-exists <service> <account> — Return whether a platform keychain secret exists (std/keychain).") }
     if name == "protect" { return .Some("protect <value> [--key <k>] [--iterations <n>] [--chunk-size <n>] [--kdf <pbkdf2|hkdf>] — Encrypt a string/binary/secret into a self-contained VSHP envelope (AES-256-GCM; \"vshp1:<base64>\" for strings, binary for binary/secret-bytes). Without --key, uses the per-user master key from the OS keychain or <state_dir>/protect.key.") }
-    if name == "unprotect" { return .Some("unprotect <value> [--key <k>] — Decrypt a VSHP envelope from protect (string \"vshp1:...\" or binary) and authenticate it; unmask a secret value to string/binary. Fails cleanly on tampering or a wrong key.") }
+    if name == "unprotect" { return .Some("unprotect <value> [--key <k>] — Decrypt a VSHP envelope from protect (string \"vshp1:...\"/\"vsh:enc:v1:...\" or binary) and authenticate it; unmask a secret value to string/binary. Fails cleanly on tampering or a wrong key, and with 'sandbox: unprotect is disabled' under --no-unprotect.") }
+    if name == "with-secrets" { return .Some("with-secrets <NAME>... { ... } | with-secrets <NAME>... -- <command...> | with-secrets([\"NAME\"...], { ... }) [--key <b64>] — Decrypt the named encrypted env vars (vsh:enc:v1:...) for the block/command only: child processes receive the plaintexts, and all stdout/stderr output (println/print/eprintln/echo and captured child output) is scrubbed to ******* while active. $$env.NAME still reads as masked ******* inside. Secrets are wiped on exit, including on error.") }
+    if name == "secret-env-allow" { return .Some("secret-env-allow <cmd> <VAR1> [VAR2...] — Authorize external command <cmd> (basename match, e.g. gh) to automatically receive decrypted vsh:enc:v1:... values for the named vars on spawn, with redacted output. Works under --no-unprotect.") }
+    if name == "secret-env-revoke" { return .Some("secret-env-revoke <cmd> [VAR...] — Remove secret-env authorization for <cmd> (specific vars, or all when omitted).") }
+    if name == "secret-env-list" { return .Some("secret-env-list — Return the per-command secret-env allowlist as a { cmd: [vars...] } record.") }
+    if name == "env-set-secret" { return .Some("env-set-secret <name> <value> [--scope process|user|machine] [--file <path>] [--key <b64>] — Encrypt <value> with protect (VSHP AES-256-GCM) and store it as vsh:enc:v1:<base64> (std/env). Reads mask to *******; unprotect($$env.NAME) or with-secrets decrypts. Default scope process is in-memory only.") }
     if name == "encode-base64" { return .Some("encode-base64 <string|binary> — Encode bytes as standard base64 text (std/binary).") }
     if name == "decode-base64" { return .Some("decode-base64 <string> — Decode base64 text to binary; fails cleanly on invalid input (std/binary).") }
     if name == "encode-hex" { return .Some("encode-hex <string|binary> — Encode bytes as lowercase hex (std/binary).") }

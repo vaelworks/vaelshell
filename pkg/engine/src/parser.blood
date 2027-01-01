@@ -356,13 +356,29 @@ priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
         fail .ParseError { line: p.peek().line, col: p.peek().col, message: "'env' is a reserved global and cannot be exported" }
     }
     let name = p.expect(.Ident, "expected environment variable name after 'export'")?
+    // `export secret NAME = "value"`: the `secret` marker wraps the
+    // value in `secret(...)` so the evaluator stores it encrypted
+    // (`vsh:enc:v1:...`) instead of as plaintext.
+    let is_secret_export = false
+    let export_name = name.text.clone()
+    if name.text == "secret" && p.peek().kind == .Ident {
+        // `name` already consumed the `secret` marker itself.
+        let real_name = p.advance()
+        export_name = real_name.text.clone()
+        is_secret_export = true
+    }
     if p.peek().kind == .Eq || p.peek().kind == .ColonEq {
         let _ = p.advance()
     } else {
         fail .ParseError { line: p.peek().line, col: p.peek().col, message: "expected '=' or ':=' in export statement" }
     }
-    let val = p.parse_statement_expr()?
-    Stmt.ExportStmt { name: name.text, value: val, line: kw.line, col: kw.col }
+    let raw_val = p.parse_statement_expr()?
+    let val = if is_secret_export {
+        Expr.Call { name: "secret".clone(), args: [CallArg.Positional(raw_val.clone())], builtin_only: false }
+    } else {
+        raw_val.clone()
+    }
+    Stmt.ExportStmt { name: export_name.clone(), value: val, line: kw.line, col: kw.col }
 }
 
 priv fn Parser.parse_unset(mut p: Parser) -> Stmt fails { VshError } {

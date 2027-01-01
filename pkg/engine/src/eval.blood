@@ -22,6 +22,17 @@ pub struct RunOptions {
     pub timeout_ms: i64 = 0i64,
     pub allowed_modules: Option<Vec<str>> = .None,
     pub denied_modules: Vec<str> = [],
+    /// When `false`, `unprotect(...)` calls from script code fail with
+    /// `sandbox: unprotect is disabled` (see `--no-unprotect`). The
+    /// `with-secrets` / `secret-env-allow` machinery may still decrypt
+    /// internally to hand plaintext to an authorized child process.
+    pub allow_unprotect: bool = true,
+    /// Per-command secret-env allowlist for embedders:
+    /// `{ command basename: [env var names...] }`. Commands listed here
+    /// automatically receive decrypted `vsh:enc:v1:...` values for the
+    /// named variables on spawn, with output redaction. Mutated at
+    /// runtime by `secret-env-allow` / `secret-env-revoke`.
+    pub secret_env_allow: Map<str, Vec<str>> = Map.new(),
 }
 
 pub fn RunOptions.default() -> RunOptions {
@@ -47,6 +58,8 @@ pub fn RunOptions.default() -> RunOptions {
         timeout_ms: 0i64,
         allowed_modules: .None,
         denied_modules: [],
+        allow_unprotect: true,
+        secret_env_allow: Map.new(),
     }
 }
 
@@ -216,6 +229,11 @@ pub struct Evaluator {
     priv allowed_modules: Option<Vec<str>>,
     priv denied_modules: Vec<str>,
     priv defer_frames: Vec<Vec<Value>>,
+    priv allow_unprotect: bool,
+    priv secret_env_allow: Map<str, Vec<str>>,
+    priv active_secret_env: Vec<(str, str)>,
+    priv active_redactions: Vec<str>,
+    priv secret_buffer_marks: Vec<(u64, u64)>,
     priv on_exit_handlers: Vec<Value>,
     priv call_stack: Vec<str>,
     priv current_line: u64,
@@ -398,6 +416,11 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         allowed_modules: opts.allowed_modules.clone(),
         denied_modules: opts.denied_modules.clone(),
         defer_frames: [],
+        allow_unprotect: opts.allow_unprotect,
+        secret_env_allow: opts.secret_env_allow.clone(),
+        active_secret_env: [],
+        active_redactions: [],
+        secret_buffer_marks: [],
         on_exit_handlers: [],
         call_stack: [],
         current_line: 0u64,
@@ -633,10 +656,19 @@ priv fn Evaluator.current_color_mode(ev: Evaluator) -> str {
     detect_color_mode(ev.env_vars, ev.ansi_color_override, is_win)
 }
 
+/// Replaces every active `with-secrets` secret (length >= 4,
+/// longest-first) in `s` with `"*******"`. No-op when no secrets are
+/// active.
+priv fn Evaluator.scrub_active_secrets(ev: Evaluator, s: str) -> str {
+    if ev.active_redactions.is_empty() { return s.clone() }
+    scrub_secret_text(s.clone(), ev.active_redactions.clone())
+}
+
 priv fn Evaluator.emit_out(mut ev: Evaluator, s: str) needs { std.sys.Stdio } {
-    ev.stdout_buf.push_str(s)
+    let shown = ev.scrub_active_secrets(s.clone())
+    ev.stdout_buf.push_str(shown.clone())
     if ev.stream_stdout && ev.capture_depth == 0u64 {
-        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(shown.clone()))? } catch { std.sys.IoError { .. } => () }
     }
 }
 
@@ -731,7 +763,7 @@ fn Evaluator.lookup_var(ev: Evaluator, name: str) -> Value {
         }
     }
     if ev.env_vars.lookup(name) is .Some(ev_val) {
-        return Value.Str(ev_val)
+        return masked_env_value(ev_val.clone())
     }
     if ev.funcs.contains(name) {
         return Value.FnRef(name.clone())
@@ -1184,8 +1216,23 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     }
                 },
                 .EnvField(key) => {
-                    match val {
-                        .Str(s) => { ev.env_vars.insert(key.clone(), s.clone()) },
+                    match val.clone() {
+                        .Str(s) => {
+                            match protected_to_secret_env_value(val.clone()) {
+                                .Some(stored) => { ev.env_vars.insert(key.clone(), stored.clone()) },
+                                .None => { ev.env_vars.insert(key.clone(), s.clone()) },
+                            }
+                        },
+                        .Secret { .. } => {
+                            let stored = ev.secret_env_store_value(val.clone(), .None)?
+                            ev.env_vars.insert(key.clone(), stored.clone())
+                        },
+                        .Binary(b) => {
+                            match protected_to_secret_env_value(val.clone()) {
+                                .Some(stored) => { ev.env_vars.insert(key.clone(), stored.clone()) },
+                                .None => fail .RuntimeError { code: 1i64, message: "environment variable '${key}' must be a string, got ${Value.type_name(val)}", trace: [] },
+                            }
+                        },
                         _ => fail .RuntimeError { code: 1i64, message: "environment variable '${key}' must be a string, got ${Value.type_name(val)}", trace: [] },
                     }
                 },
@@ -1230,8 +1277,23 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         },
         .ExportStmt { name, value, .. } => {
             let val = ev.eval_expr(value, .None)?
-            match val {
-                .Str(s) => { ev.env_vars.insert(name.clone(), s.clone()) },
+            match val.clone() {
+                .Str(s) => {
+                    match protected_to_secret_env_value(val.clone()) {
+                        .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                        .None => { ev.env_vars.insert(name.clone(), s.clone()) },
+                    }
+                },
+                .Secret { .. } => {
+                    let stored = ev.secret_env_store_value(val.clone(), .None)?
+                    ev.env_vars.insert(name.clone(), stored.clone())
+                },
+                .Binary(b) => {
+                    match protected_to_secret_env_value(val.clone()) {
+                        .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                        .None => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
+                    }
+                },
                 _ => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
             }
             .Normal(Value.Void)
@@ -1683,7 +1745,7 @@ fn Evaluator.eval_expr(mut ev: Evaluator, expr: Expr, piped_in: Option<Value>) -
         .Ident(name) => ev.lookup_var(name),
         .DollarIdent(name) => ev.lookup_var(name),
         .EnvField(key) => {
-            if ev.env_vars.lookup(key) is .Some(v) { Value.Str(v) } else { Value.Undefined }
+            if ev.env_vars.lookup(key) is .Some(v) { masked_env_value(v.clone()) } else { Value.Undefined }
         },
         .RootPath(segs) => Value.traverse(ev.root_val.clone(), segs),
         .FieldAccess { target, field } => {
@@ -2194,7 +2256,11 @@ priv fn Evaluator.eval_bash_env_interp(mut ev: Evaluator, inner: str) -> str nee
         i += 1u64
     }
     let name = inner[0u64..i].clone()
-    let existing = ev.env_vars.lookup(name)
+    let existing_raw = ev.env_vars.lookup(name)
+    let existing: Option<str> = match existing_raw.clone() {
+        .Some(v) => Option.Some(masked_env_list_value(v.clone())),
+        .None => Option.None,
+    }
     if i >= len {
         return existing ?? ""
     }
@@ -2308,7 +2374,7 @@ priv fn Evaluator.eval_bracket_interp(mut ev: Evaluator, inner: str) -> str fail
         let head = segs[0].clone()
         let base = if head == "env" && segs.len() >= 2u64 {
             let ek = segs[1].clone()
-            if ev.env_vars.lookup(ek) is .Some(v) { Value.Str(v) } else { Value.Undefined }
+            if ev.env_vars.lookup(ek) is .Some(v) { masked_env_value(v.clone()) } else { Value.Undefined }
         } else {
             ev.lookup_var(head)
         }
@@ -2368,7 +2434,7 @@ priv fn Evaluator.resolve_interp_path(ev: Evaluator, path: str) -> Value {
     let head = parts[0].clone()
     if head == "env" && parts.len() >= 2u64 {
         let key = parts[1].clone()
-        return if ev.env_vars.lookup(key) is .Some(v) { Value.Str(v) } else { Value.Str("") }
+        return if ev.env_vars.lookup(key) is .Some(v) { masked_env_value(v.clone()) } else { Value.Str("") }
     }
     let cur = ev.lookup_var(head)
     if parts.len() > 1u64 {
@@ -2771,10 +2837,16 @@ priv fn Evaluator.do_protect(ev: Evaluator, target: Value, key_opt: Option<Value
 /// string/binary (backwards compatible), VSHP envelopes (binary,
 /// `"vshp1:..."` strings, or raw base64 of a VSHP blob) decrypt and
 /// authenticate, and any other value passes through unchanged.
-priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    if !ev.allow_unprotect {
+        fail .RuntimeError { code: 1i64, message: "sandbox: unprotect is disabled", trace: [] }
+    }
     match target.clone() {
         .Secret { bytes, is_string } => {
-            if is_string {
+            let as_text = std.text.from_utf8_lossy(bytes.clone())
+            if is_string && is_encrypted_env_value(as_text.clone()) {
+                ev.decrypt_secret_env_stored(as_text.clone(), key_opt.clone())?
+            } else if is_string {
                 Value.Str(std.text.from_utf8_lossy(bytes))
             } else {
                 Value.Binary(bytes)
@@ -2782,7 +2854,9 @@ priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Val
         },
         .Binary(blob) => ev.protect_decrypt_to_value(blob.clone(), key_opt.clone())?,
         .Str(s) => {
-            if s.starts_with("vshp1:") {
+            if is_encrypted_env_value(s.clone()) {
+                ev.decrypt_secret_env_stored(s.clone(), key_opt.clone())?
+            } else if s.starts_with("vshp1:") {
                 let encoded = s[6u64..s.len()].clone()
                 let blob = match base64_decode(encoded) {
                     .Some(b) => b,
@@ -2805,6 +2879,266 @@ priv fn Evaluator.do_unprotect(ev: Evaluator, target: Value, key_opt: Option<Val
         },
         other => other,
     }
+}
+
+/// Decrypts an encrypted-env storage string (`"vsh:enc:v1:<base64>"`)
+/// to its plaintext value. This is the internal machinery path used by
+/// `with-secrets` and `secret-env-allow`; it deliberately bypasses the
+/// `allow_unprotect` gate that guards the user-facing `unprotect`
+/// builtin, so an authorized child process can receive the plaintext
+/// even in a `--no-unprotect` session. Plain (non-encrypted) stored
+/// values pass through unchanged.
+pub fn Evaluator.decrypt_secret_env_stored(ev: Evaluator, stored: str, key_opt: Option<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    if !is_encrypted_env_value(stored.clone()) {
+        return Value.Str(stored.clone())
+    }
+    let encoded = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
+    let blob = match base64_decode(encoded.clone()) {
+        .Some(b) => b,
+        .None => fail .RuntimeError { code: 1i64, message: "unprotect: invalid base64 in encrypted environment value", trace: [] },
+    }
+    ev.protect_decrypt_to_value(blob.clone(), key_opt.clone())?
+}
+
+/// Converts a value being stored into an environment variable through
+/// the secret-aware path (`env-set-secret`, `export NAME = secret(...)`,
+/// `$env.NAME = secret(...)`): already-protected values are normalized
+/// to the `vsh:enc:v1:` storage form without re-encrypting, and any
+/// other value is encrypted with `protect` (optional `--key`) and
+/// stored in that form.
+pub fn Evaluator.secret_env_store_value(ev: Evaluator, v: Value, key_opt: Option<Value>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    match protected_to_secret_env_value(v.clone()) {
+        .Some(stored) => stored.clone(),
+        .None => {
+            let protected = ev.do_protect(v.clone(), key_opt.clone(), .None, .None, .None)?
+            match protected_to_secret_env_value(protected.clone()) {
+                .Some(stored) => stored.clone(),
+                .None => fail .RuntimeError { code: 1i64, message: "env-set-secret: could not encrypt value", trace: [] },
+            }
+        },
+    }
+}
+
+/// Converts a value being stored via plain `env-set` into its storage
+/// string: `secret` values and already-protected values
+/// (`"vshp1:..."`, `vsh:enc:v1:...`, VSHP binary) are stored encrypted
+/// (normalized to `vsh:enc:v1:` form); every other value stores as its
+/// plain text form, exactly as before.
+pub fn Evaluator.env_value_to_store(ev: Evaluator, v: Value, key_opt: Option<Value>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    match v.clone() {
+        .Secret { .. } => ev.secret_env_store_value(v.clone(), key_opt.clone())?,
+        .Str(_) => {
+            match protected_to_secret_env_value(v.clone()) {
+                .Some(stored) => stored.clone(),
+                .None => Value.to_text(v.clone()),
+            }
+        },
+        .Binary(_) => {
+            match protected_to_secret_env_value(v.clone()) {
+                .Some(stored) => stored.clone(),
+                .None => Value.to_text(v.clone()),
+            }
+        },
+        other => Value.to_text(other.clone()),
+    }
+}
+
+/// Resolves the plaintext for one named secret: the process
+/// environment wins (encrypted values are decrypted, plain values are
+/// used as-is), then a `Value.Secret` variable in scope unwraps to its
+/// plaintext. Fails clearly when the variable does not exist or
+/// decryption fails.
+priv fn Evaluator.resolve_secret_env(ev: Evaluator, name: str, key_opt: Option<Value>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    if !is_valid_env_name(name.clone()) {
+        fail .RuntimeError { code: 1i64, message: "with-secrets: invalid environment variable name '${name}'", trace: [] }
+    }
+    match ev.env_vars.lookup(name.clone()) {
+        .Some(stored) => {
+            let plain = ev.decrypt_secret_env_stored(stored.clone(), key_opt.clone())?
+            return Value.to_text(plain.clone())
+        },
+        .None => (),
+    }
+    match ev.lookup_var(name.clone()) {
+        .Secret { bytes, .. } => return std.text.from_utf8_lossy(bytes.clone()),
+        .Str(s) => {
+            let plain = ev.decrypt_secret_env_stored(s.clone(), key_opt.clone())?
+            return Value.to_text(plain.clone())
+        },
+        .Undefined => fail .RuntimeError { code: 1i64, message: "with-secrets: environment variable '${name}' is not set", trace: [] },
+        other => return Value.to_text(other.clone()),
+    }
+}
+
+/// Resolves every named secret first (so a failure leaves no partial
+/// state), then pushes them onto `active_secret_env` /
+/// `active_redactions`. Returns how many entries were pushed, for
+/// [`Evaluator.deactivate_secrets`].
+priv fn Evaluator.activate_secrets(mut ev: Evaluator, names: Vec<str>, key_opt: Option<Value>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    let pairs: Vec<(str, str)> = []
+    for n in names.clone() {
+        let plain = ev.resolve_secret_env(n.clone(), key_opt.clone())?
+        pairs.push((n.clone(), plain.clone()))
+    }
+    for p in pairs.clone() {
+        ev.active_secret_env.push(p.clone())
+        ev.active_redactions.push(p.1.clone())
+    }
+    // Remember where buffered output stood at activation so
+    // deactivation only scrubs output produced while active (never
+    // retroactively rewriting earlier transcript lines).
+    ev.secret_buffer_marks.push((ev.stdout_buf.len(), ev.stderr_buf.len()))
+    pairs.len()
+}
+
+/// Pops `count` secrets pushed by [`Evaluator.activate_secrets`],
+/// wipes their plaintexts from the evaluator stacks, and scrubs any
+/// buffered stdout/stderr produced while they were active (covers
+/// output paths that bypass `emit_out`).
+priv fn Evaluator.deactivate_secrets(mut ev: Evaluator, count: u64) {
+    let popped: Vec<str> = []
+    let i = 0u64
+    while i < count {
+        let red: str = try { ev.active_redactions.pop()? } catch { NotFound { .. } => "" }
+        popped.push(red.clone())
+        let _pair: (str, str) = try { ev.active_secret_env.pop()? } catch { NotFound { .. } => ("".clone(), "".clone()) }
+        let _ = _pair
+        i += 1u64
+    }
+    let mark: (u64, u64) = try { ev.secret_buffer_marks.pop()? } catch { NotFound { .. } => (0u64, 0u64) }
+    if !popped.is_empty() {
+        let out_now = ev.stdout_buf.to_str() catch { std.Malformed { .. } => "" }
+        if out_now.len() > mark.0 {
+            let segment = out_now[mark.0..out_now.len()].clone()
+            let scrubbed_segment = scrub_secret_text(segment.clone(), popped.clone())
+            let prefix = out_now[0u64..mark.0].clone()
+            ev.stdout_buf.clear()
+            ev.stdout_buf.push_str("${prefix}${scrubbed_segment}")
+        }
+        let err_now = ev.stderr_buf.to_str() catch { std.Malformed { .. } => "" }
+        if err_now.len() > mark.1 {
+            let err_segment = err_now[mark.1..err_now.len()].clone()
+            let scrubbed_err_segment = scrub_secret_text(err_segment.clone(), popped.clone())
+            let err_prefix = err_now[0u64..mark.1].clone()
+            ev.stderr_buf.clear()
+            ev.stderr_buf.push_str("${err_prefix}${scrubbed_err_segment}")
+        }
+    }
+}
+
+/// Runs a `with-secrets` block: resolves the named secrets, activates
+/// them (child processes receive the decrypted values and all output
+/// is redacted) for the block's duration, and always deactivates them
+/// afterwards — including on error or return unwind. In
+/// `--no-unprotect` mode the block form is refused.
+priv fn Evaluator.with_secrets_block(mut ev: Evaluator, names: Vec<str>, key_opt: Option<Value>, blk: Value) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    if names.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "with-secrets requires at least one secret environment variable name", trace: [] }
+    }
+    if !ev.allow_unprotect {
+        fail .RuntimeError { code: 1i64, message: "sandbox: unprotect is disabled", trace: [] }
+    }
+    let blk = match coerce_to_block(blk.clone()) {
+        .Some(b) => b.clone(),
+        .None => fail .RuntimeError { code: 1i64, message: "with-secrets requires a block (try: with-secrets NAME... { ... } or with-secrets NAME... -- <command>)", trace: [] },
+    }
+    let pushed = ev.activate_secrets(names.clone(), key_opt.clone())?
+    let saved_depth = ev.scopes.len()
+    let result_val = Value.Void
+    let err_opt: Option<VshError> = try {
+        result_val = ev.invoke_block_value(blk.clone(), [])?
+        Option.None
+    } catch {
+        VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+        VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+        VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+        VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+        VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
+    }
+    while ev.scopes.len() > saved_depth {
+        ev.pop_scope()
+    }
+    ev.deactivate_secrets(pushed.clone())
+    if err_opt is .Some(e) {
+        fail e
+    }
+    result_val.clone()
+}
+
+/// Returns the decrypted plaintexts of every `vsh:enc:v1:...` variable
+/// allowlisted for `cmd`, plus the active `with-secrets` redactions —
+/// the full redaction set to scrub over this command's output.
+priv fn Evaluator.spawn_redactions_for(ev: Evaluator, cmd: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    let out: Vec<str> = []
+    for r in ev.active_redactions.clone() {
+        out.push(r.clone())
+    }
+    let vars = secret_env_allow_for(ev.secret_env_allow.clone(), cmd.clone())
+    for name in vars.clone() {
+        match ev.env_vars.lookup(name.clone()) {
+            .Some(stored) => {
+                if is_encrypted_env_value(stored.clone()) {
+                    let plain = ev.decrypt_secret_env_stored(stored.clone(), .None)?
+                    out.push(Value.to_text(plain.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Implements `secret-env-allow`, `secret-env-revoke`, and
+/// `secret-env-list` over `ev.secret_env_allow`. Command names are
+/// matched by basename (see [`secret_env_cmd_basename`]).
+priv fn Evaluator.eval_secret_env_allow_op(mut ev: Evaluator, name: str, vals: Vec<Value>) -> Value fails { VshError } {
+    if name == "secret-env-list" {
+        return secret_env_allow_to_record(ev.secret_env_allow.clone())
+    }
+    let cmd_raw = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "" }
+    let cmd = secret_env_cmd_basename(cmd_raw.clone())
+    if cmd.is_empty() {
+        fail .RuntimeError { code: 1i64, message: "${name} requires a command name", trace: [] }
+    }
+    if name == "secret-env-allow" {
+        if vals.len() < 2u64 {
+            fail .RuntimeError { code: 1i64, message: "secret-env-allow requires a command and at least one environment variable name", trace: [] }
+        }
+        let cur = ev.secret_env_allow.lookup(cmd.clone()) ?? []
+        let updated = cur.clone()
+        for i in 1..vals.len() {
+            let var_name = Value.to_text(vals[i].clone())
+            if !var_name.is_empty() {
+                updated = secret_env_var_list_add(updated.clone(), var_name.clone())
+            }
+        }
+        ev.secret_env_allow.insert(cmd.clone(), updated.clone())
+        return Value.Bool(true)
+    }
+    // secret-env-revoke: drop the named vars, or the whole entry.
+    if vals.len() < 2u64 {
+        let _removed = ev.secret_env_allow.remove(cmd.clone())
+        return Value.Bool(true)
+    }
+    let cur = ev.secret_env_allow.lookup(cmd.clone()) ?? []
+    let kept: Vec<str> = []
+    for v in cur.clone() {
+        let drop_it = false
+        for i in 1..vals.len() {
+            if Value.to_text(vals[i].clone()) == v.clone() {
+                drop_it = true
+            }
+        }
+        if !drop_it {
+            kept.push(v.clone())
+        }
+    }
+    if kept.is_empty() {
+        let _removed2 = ev.secret_env_allow.remove(cmd.clone())
+    } else {
+        ev.secret_env_allow.insert(cmd.clone(), kept.clone())
+    }
+    Value.Bool(true)
 }
 
 fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
@@ -2871,6 +3205,67 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             fail e
         }
         return result_val
+    }
+    if name == "with-secrets" {
+        let names: Vec<str> = []
+        let blk_opt: Option<Value> = .None
+        let key_opt: Option<Value> = .None
+        for a in args {
+            match a {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    match v.clone() {
+                        .List(xs) => {
+                            for x in xs {
+                                names.push(Value.to_text(x.clone()))
+                            }
+                        },
+                        .ClosureVal { .. } => { blk_opt = .Some(v.clone()) },
+                        .FnRef(_) => { blk_opt = .Some(v.clone()) },
+                        .Record(_) => {
+                            match coerce_to_block(v.clone()) {
+                                .Some(b) => { blk_opt = .Some(b.clone()) },
+                                .None => fail .RuntimeError { code: 1i64, message: "with-secrets requires (names, block)", trace: [] },
+                            }
+                        },
+                        other => names.push(Value.to_text(other.clone())),
+                    }
+                },
+                .Named { name: k, value: e } => {
+                    let v = ev.eval_expr(e, .None)?
+                    let key_name = if k.starts_with("--") { k[2u64..k.len()].clone() } else { k.clone() }
+                    if key_name == "key" {
+                        key_opt = .Some(v.clone())
+                    } else if key_name == "names" {
+                        match v.clone() {
+                            .List(xs) => {
+                                for x in xs {
+                                    names.push(Value.to_text(x.clone()))
+                                }
+                            },
+                            other => names.push(Value.to_text(other.clone())),
+                        }
+                    } else {
+                        blk_opt = .Some(v.clone())
+                    }
+                },
+            }
+        }
+        let blk = match blk_opt.clone() {
+            .Some(b) => b.clone(),
+            .None => fail .RuntimeError { code: 1i64, message: "with-secrets requires a block argument (try: with-secrets([\"NAME\"], { ... }) or with-secrets NAME... { ... })", trace: [] },
+        }
+        return ev.with_secrets_block(names.clone(), key_opt.clone(), blk.clone())?
+    }
+    if name == "secret-env-allow" || name == "secret-env-revoke" || name == "secret-env-list" {
+        let vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { value, .. } => vals.push(ev.eval_expr(value, .None)?),
+            }
+        }
+        return ev.eval_secret_env_allow_op(name.clone(), vals.clone())?
     }
     if name == "pwd" || name == "cwd" {
         return Value.Str(ev.cwd.clone())
@@ -4223,15 +4618,16 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             }
             parts.push(Value.to_text(v))
         }
-        let joined = std.text.join(parts, " ")
+        let joined_raw = std.text.join(parts, " ")
+        let joined = ev.scrub_active_secrets(joined_raw.clone())
         if name == "eprint" || name == "eprintln" {
-            ev.stderr_buf.push_str(joined)
+            ev.stderr_buf.push_str(joined.clone())
             if name == "eprintln" { ev.stderr_buf.push_str("\n") }
         } else {
-            ev.emit_out(joined)
+            ev.emit_out(joined.clone())
             if name == "println" { ev.emit_out("\n") }
         }
-        return Value.Str(joined)
+        return Value.Str(joined.clone())
     }
 
     // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, std/desktop, global start/open, and on-exit (call + piped forms)
@@ -4614,6 +5010,115 @@ priv fn Evaluator.eval_command(
         piped_in.clone()
     }
 
+    // 0.75. `with-secrets` (block and `--` command forms). Parses the
+    // header positionally: secret names (and an optional `--key <k>`)
+    // up to either a trailing block or a `--` separator followed by the
+    // command to run under the activated secrets.
+    if !builtin_only && eff_name == "with-secrets" {
+        let secret_names: Vec<str> = []
+        let ws_key_opt: Option<Value> = .None
+        let ws_block: Option<Value> = .None
+        let ws_tail: Vec<CmdArg> = []
+        let ws_command_mode = false
+        let ws_ai = 0u64
+        while ws_ai < eff_args.len() {
+            let ws_arg = eff_args[ws_ai].clone()
+            if ws_command_mode {
+                ws_tail.push(ws_arg.clone())
+                ws_ai += 1u64
+                continue
+            }
+            match ws_arg.clone() {
+                .Positional(e) => {
+                    let v = ev.eval_expr(e, .None)?
+                    match v.clone() {
+                        .ClosureVal { .. } => { ws_block = .Some(v.clone()) },
+                        .FnRef(_) => { ws_block = .Some(v.clone()) },
+                        .Str(s) if s == "--" => { ws_command_mode = true },
+                        _ => {
+                            match coerce_to_block(v.clone()) {
+                                .Some(b) if ws_block.is_none() && secret_names.is_empty() => { ws_block = .Some(b.clone()) },
+                                _ => secret_names.push(Value.to_text(v.clone())),
+                            }
+                        },
+                    }
+                },
+                .LongOpt { name: oname, value } => {
+                    if oname == "key" {
+                        if value is .Some(ve) {
+                            ws_key_opt = .Some(ev.eval_expr(ve, .None)?)
+                        } else if ws_ai + 1u64 < eff_args.len() {
+                            if eff_args[ws_ai + 1u64].clone() is .Positional(ne) {
+                                ws_ai += 1u64
+                                ws_key_opt = .Some(ev.eval_expr(ne, .None)?)
+                            } else {
+                                fail .RuntimeError { code: 1i64, message: "with-secrets: --key requires a value", trace: [] }
+                            }
+                        } else {
+                            fail .RuntimeError { code: 1i64, message: "with-secrets: --key requires a value", trace: [] }
+                        }
+                    } else if oname.is_empty() {
+                        ws_command_mode = true
+                    } else {
+                        fail .RuntimeError { code: 1i64, message: "with-secrets: unknown option '--${oname}' (supported: --key <k>, -- <command>)", trace: [] }
+                    }
+                },
+                .ShortFlag { flag, .. } => {
+                    fail .RuntimeError { code: 1i64, message: "with-secrets: unknown flag '-${flag}' (supported: --key <k>, -- <command>)", trace: [] }
+                },
+            }
+            ws_ai += 1u64
+        }
+        if secret_names.is_empty() {
+            fail .RuntimeError { code: 1i64, message: "with-secrets requires at least one secret environment variable name", trace: [] }
+        }
+        if ws_command_mode {
+            if ws_tail.is_empty() {
+                fail .RuntimeError { code: 1i64, message: "with-secrets: '--' requires a command to run", trace: [] }
+            }
+            let ws_cmd_name = match ws_tail[0u64].clone() {
+                .Positional(ce) => Value.to_text(ev.eval_expr(ce, .None)?),
+                _ => fail .RuntimeError { code: 1i64, message: "with-secrets: '--' must be followed by a command name", trace: [] },
+            }
+            if !ev.allow_unprotect && !secret_env_cmd_allowed_for(ev.secret_env_allow.clone(), ws_cmd_name.clone(), secret_names.clone()) {
+                fail .RuntimeError { code: 1i64, message: "sandbox: unprotect is disabled", trace: [] }
+            }
+            let ws_rest: Vec<CmdArg> = []
+            for ti in 1..ws_tail.len() {
+                ws_rest.push(ws_tail[ti].clone())
+            }
+            let inner_expr = Expr.Command { env_overrides: [], name: ws_cmd_name.clone(), args: ws_rest.clone(), redirects: [], builtin_only: false }
+            let pushed_ws = ev.activate_secrets(secret_names.clone(), ws_key_opt.clone())?
+            let saved_depth_ws = ev.scopes.len()
+            let ws_result = Value.Void
+            let ws_err: Option<VshError> = try {
+                ws_result = ev.eval_expr(inner_expr, piped_in.clone())?
+                Option.None
+            } catch {
+                VshError.LexError { line, col, message } => Option.Some(VshError.LexError { line: line, col: col, message: message }),
+                VshError.ParseError { line, col, message } => Option.Some(VshError.ParseError { line: line, col: col, message: message }),
+                VshError.CheckError { line, col, message } => Option.Some(VshError.CheckError { line: line, col: col, message: message }),
+                VshError.RuntimeError { code, message, trace } => Option.Some(VshError.RuntimeError { code: code, message: message, trace: trace }),
+                VshError.ExitSignal { code } => Option.Some(VshError.ExitSignal { code: code }),
+            }
+            while ev.scopes.len() > saved_depth_ws {
+                ev.pop_scope()
+            }
+            ev.deactivate_secrets(pushed_ws.clone())
+            if ws_err is .Some(we) {
+                fail we
+            }
+            return ev.apply_output_redirects(ws_result.clone(), redirects)?
+        }
+        match ws_block.clone() {
+            .Some(wb) => {
+                let block_result = ev.with_secrets_block(secret_names.clone(), ws_key_opt.clone(), wb.clone())?
+                return ev.apply_output_redirects(block_result.clone(), redirects)?
+            },
+            .None => fail .RuntimeError { code: 1i64, message: "with-secrets requires a block or '-- <command>' (try: with-secrets NAME... { ... } or with-secrets NAME... -- <command>)", trace: [] },
+        }
+    }
+
     // 1. User-defined function or callable StyleFn variable in scope (skipped when invoked as `builtin:<name>`)
     if !builtin_only {
         if ev.lookup_var(eff_name) is .StyleFn { prefix } {
@@ -4759,12 +5264,27 @@ priv fn Evaluator.eval_command(
                             timeout_ms: ev.timeout_ms,
                             allowed_modules: ev.allowed_modules.clone(),
                             denied_modules: ev.denied_modules.clone(),
+                            allow_unprotect: ev.allow_unprotect,
+                            secret_env_allow: ev.secret_env_allow.clone(),
                         }
                         let child_ev = Evaluator.new(child_opts)
+                        let child_allow_vars = secret_env_allow_for(ev.secret_env_allow.clone(), exec_target.clone())
                         let ekeys = ev.env_vars.keys_view()
                         for k in ekeys {
                             if ev.env_vars.lookup(k) is .Some(v) {
-                                child_ev.env_vars.insert(k.clone(), v.clone())
+                                if is_encrypted_env_value(v.clone()) {
+                                    match secret_env_pair_lookup(ev.active_secret_env.clone(), k.clone()) {
+                                        .Some(plain) => { child_ev.env_vars.insert(k.clone(), plain.clone()) },
+                                        .None => {
+                                            if secret_env_var_list_contains(child_allow_vars.clone(), k.clone()) {
+                                                let plain_val = ev.decrypt_secret_env_stored(v.clone(), .None)?
+                                                child_ev.env_vars.insert(k.clone(), Value.to_text(plain_val.clone()))
+                                            }
+                                        },
+                                    }
+                                } else {
+                                    child_ev.env_vars.insert(k.clone(), v.clone())
+                                }
                             }
                         }
                         for ov in env_overrides {
@@ -4777,8 +5297,11 @@ priv fn Evaluator.eval_command(
                         check_program(stmts)?
                         let child_out = eval_stmts_with_evaluator(stmts, mut child_ev)?
                         ev.set_last_code(child_out.code.to_i64())
-                        if !child_out.stderr.is_empty() {
-                            ev.stderr_buf.push_str(child_out.stderr)
+                        let child_redactions = ev.spawn_redactions_for(exec_target.clone())?
+                        let child_stdout = scrub_secret_text(child_out.stdout.clone(), child_redactions.clone())
+                        let child_stderr = scrub_secret_text(child_out.stderr.clone(), child_redactions.clone())
+                        if !child_stderr.is_empty() {
+                            ev.stderr_buf.push_str(child_stderr.clone())
                         }
                         let has_out_redir = false
                         for r in redirects {
@@ -4786,10 +5309,10 @@ priv fn Evaluator.eval_command(
                                 has_out_redir = true
                             }
                         }
-                        if !has_out_redir && !child_out.stdout.is_empty() {
-                            ev.emit_out(child_out.stdout)
+                        if !has_out_redir && !child_stdout.is_empty() {
+                            ev.emit_out(child_stdout.clone())
                         }
-                        return ev.apply_output_redirects(Value.Str(child_out.stdout), redirects)?
+                        return ev.apply_output_redirects(Value.Str(child_stdout.clone()), redirects)?
                     }
                     shebang_info = .Some((actual_interp, interp_args, script_path))
                 }
@@ -4814,6 +5337,7 @@ priv fn Evaluator.eval_command(
         }
     }
 
+    let spawn_redactions = ev.spawn_redactions_for(exec_target.clone())?
     let ext_out: Option<neotales.exec.Output> = ev.run_external_command(spawn_bin, spawn_args, env_overrides.clone(), stdin_bytes.clone(), retry_shebang)?
     if ext_out is .None && retry_shebang {
         if shebang_info is .Some(sb) {
@@ -4827,12 +5351,12 @@ priv fn Evaluator.eval_command(
 
     if ext_out is .Some(out) {
         ev.set_last_code(out.code.to_i64())
-        let out_text = out.text()
-        let err_text = out.error_text()
+        let out_text = scrub_secret_text(out.text().clone(), spawn_redactions.clone())
+        let err_text = scrub_secret_text(out.error_text().clone(), spawn_redactions.clone())
         if !err_text.is_empty() {
-            ev.stderr_buf.push_str(err_text)
+            ev.stderr_buf.push_str(err_text.clone())
         }
-        return ev.apply_output_redirects(Value.Str(out_text), redirects)?
+        return ev.apply_output_redirects(Value.Str(out_text.clone()), redirects)?
     }
 
     // 4. Optional POSIX fallbacks (off by default on Unix, on by default on Windows)
@@ -4854,7 +5378,7 @@ fn Evaluator.run_external_command(
     env_overrides: Vec<(str, str)>,
     stdin_bytes: Option<Vec<u8>>,
     allow_spawn_fallback: bool,
-) -> Option<neotales.exec.Output> needs { std.sys.Process } fails { VshError } {
+) -> Option<neotales.exec.Output> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if ev.no_exec {
         fail .RuntimeError { code: 1i64, message: "sandbox: external command execution is disabled", trace: [] }
     }
@@ -4870,14 +5394,44 @@ fn Evaluator.run_external_command(
     if ev.timeout_ms > 0i64 {
         cmd = cmd.timeout_ms(ev.timeout_ms.to_u64())
     }
+    // Encrypted env vars are default-closed for child processes: the
+    // ciphertext is omitted entirely unless the variable is active
+    // under `with-secrets` or allowlisted for this command via
+    // `secret-env-allow`, in which case the decrypted plaintext is
+    // passed instead.
+    let allow_vars = secret_env_allow_for(ev.secret_env_allow.clone(), bin.clone())
     let ekeys = ev.env_vars.keys_view()
     for k in ekeys {
         if ev.env_vars.lookup(k) is .Some(v) {
-            cmd = cmd.env(k, v)
+            if is_encrypted_env_value(v.clone()) {
+                match secret_env_pair_lookup(ev.active_secret_env.clone(), k.clone()) {
+                    .Some(plain) => { cmd = cmd.env(k, plain) },
+                    .None => {
+                        if secret_env_var_list_contains(allow_vars.clone(), k.clone()) {
+                            let plain_val = ev.decrypt_secret_env_stored(v.clone(), .None)?
+                            cmd = cmd.env(k, Value.to_text(plain_val.clone()))
+                        }
+                    },
+                }
+            } else {
+                cmd = cmd.env(k, v)
+            }
         }
     }
     for ov in env_overrides {
-        cmd = cmd.env(ov.0, ov.1)
+        if is_encrypted_env_value(ov.1.clone()) {
+            match secret_env_pair_lookup(ev.active_secret_env.clone(), ov.0.clone()) {
+                .Some(plain) => { cmd = cmd.env(ov.0, plain) },
+                .None => {
+                    if secret_env_var_list_contains(allow_vars.clone(), ov.0.clone()) {
+                        let plain_val = ev.decrypt_secret_env_stored(ov.1.clone(), .None)?
+                        cmd = cmd.env(ov.0, Value.to_text(plain_val.clone()))
+                    }
+                },
+            }
+        } else {
+            cmd = cmd.env(ov.0, ov.1)
+        }
     }
     if !ev.cwd.is_empty() && ev.cwd != "." {
         cmd = cmd.cwd(ev.cwd)
@@ -5199,41 +5753,60 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
         return .Some(Value.Void)
     }
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
-        let text = if !args.is_empty() {
+        let text_raw = if !args.is_empty() {
             std.text.join(args, " ")
         } else if piped_in is .Some(pv) {
             Value.to_text(pv)
         } else { "" }
+        let text = ev.scrub_active_secrets(text_raw.clone())
         if name == "eprint" || name == "eprintln" {
-            ev.stderr_buf.push_str(text)
+            ev.stderr_buf.push_str(text.clone())
             if name == "eprintln" { ev.stderr_buf.push_str("\n") }
         } else {
-            ev.emit_out(text)
+            ev.emit_out(text.clone())
             if name == "println" { ev.emit_out("\n") }
         }
-        return .Some(Value.Str(text))
+        return .Some(Value.Str(text.clone()))
     }
     .None
 }
 
-priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { VshError } {
+priv fn Evaluator.try_posix_fallback(mut ev: Evaluator, name: str, args: Vec<str>, piped_in: Option<Value>) -> Option<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let stdin_bytes: Vec<u8> = match piped_in {
         .Some(v) => std.bytes.of_str(Value.to_text(v)),
         .None => [],
+    }
+    // Default-closed like real spawns: encrypted env values reach the
+    // in-process POSIX fallback only as decrypted plaintext while the
+    // variable is active under `with-secrets`; otherwise omitted.
+    let filtered_env: Map<str, str> = Map.new()
+    let fkeys = ev.env_vars.keys_view()
+    for k in fkeys {
+        if ev.env_vars.lookup(k) is .Some(v) {
+            if is_encrypted_env_value(v.clone()) {
+                match secret_env_pair_lookup(ev.active_secret_env.clone(), k.clone()) {
+                    .Some(plain) => { filtered_env.insert(k.clone(), plain.clone()) },
+                    .None => (),
+                }
+            } else {
+                filtered_env.insert(k.clone(), v.clone())
+            }
+        }
     }
     let ctx = vaelshell.posix.PosixContext {
         cwd: ev.cwd.clone(),
         stdin: stdin_bytes,
         path_env: ev.env_vars.lookup("PATH") ?? "",
-        env_vars: ev.env_vars.clone(),
+        env_vars: filtered_env.clone(),
     }
     if vaelshell.posix.dispatch(ctx, name, args) is .Some(out) {
         ev.set_last_code(out.code.to_i64())
-        let out_txt = out.text()
-        let err_txt = out.error_text()
-        if !out_txt.is_empty() { ev.emit_out(out_txt) }
-        if !err_txt.is_empty() { ev.stderr_buf.push_str(err_txt) }
-        return .Some(Value.Str(out_txt))
+        let fb_redactions = ev.spawn_redactions_for(name.clone())?
+        let out_txt = scrub_secret_text(out.text().clone(), fb_redactions.clone())
+        let err_txt = scrub_secret_text(out.error_text().clone(), fb_redactions.clone())
+        if !out_txt.is_empty() { ev.emit_out(out_txt.clone()) }
+        if !err_txt.is_empty() { ev.stderr_buf.push_str(err_txt.clone()) }
+        return .Some(Value.Str(out_txt.clone()))
     }
     .None
 }
@@ -5550,6 +6123,10 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "clear-all"
         || name == "protect"
         || name == "unprotect"
+        || name == "with-secrets"
+        || name == "secret-env-allow"
+        || name == "secret-env-revoke"
+        || name == "secret-env-list"
         || name == "encode-base64"
         || name == "decode-base64"
         || name == "encode-hex"
@@ -5897,6 +6474,26 @@ priv fn Evaluator.try_value_pipeline_builtin(
             s_ai += 1u64
         }
         return .Some(ev.eval_start_op(name.clone(), s_vals, piped_in.clone(), s_opts)?)
+    }
+
+    if name == "secret-env-allow" || name == "secret-env-revoke" || name == "secret-env-list" {
+        let se_vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => se_vals.push(ev.eval_expr(e, .None)?),
+                .LongOpt { value, .. } => {
+                    if value is .Some(ve) {
+                        se_vals.push(ev.eval_expr(ve, .None)?)
+                    }
+                },
+                .ShortFlag { value, .. } => {
+                    if value is .Some(ve) {
+                        se_vals.push(ev.eval_expr(ve, .None)?)
+                    }
+                },
+            }
+        }
+        return .Some(ev.eval_secret_env_allow_op(name.clone(), se_vals.clone())?)
     }
 
     // P2 collection builtins, std/fs, std/regex, std/http, std/env, std/checksum, std/archive, std/process, std/net, std/schedule, std/desktop, and on-exit (command/pipeline forms)

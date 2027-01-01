@@ -58,6 +58,7 @@ pub shareable extern service WinEnvBroadcast {
 pub fn is_env_builtin(name: str) -> bool {
     name == "env-get" || name == "env-set" || name == "env-delete"
         || name == "env-unset" || name == "env-list" || name == "env-backend"
+        || name == "env-set-secret"
 }
 
 priv fn env_fail(op: str, message: str) -> VshError {
@@ -801,10 +802,13 @@ pub fn env_win_broadcast() -> () needs { WinEnvBroadcast } {
 // --- Dispatch -------------------------------------------------------------------
 
 /// Evaluates a `std/env` function (`env-get`, `env-set`, `env-delete`,
-/// `env-unset`, `env-list`, `env-backend`) in call or command/pipeline
-/// form. `--scope` defaults to `process` (in-memory only); `user` and
-/// `machine` persist to the OS store described by `env-backend`.
-pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Process, neotales.win.reg.RegStore, WinEnvBroadcast } fails { VshError } {
+/// `env-unset`, `env-list`, `env-backend`, `env-set-secret`) in call or
+/// command/pipeline form. `--scope` defaults to `process` (in-memory
+/// only); `user` and `machine` persist to the OS store described by
+/// `env-backend`. Encrypted (`vsh:enc:v1:...`) values are masked on
+/// read: `env-get` returns a `Value.Secret`, `env-list` shows
+/// `"*******"`.
+pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let scope = env_resolve_scope(name.clone(), opts.clone())?
     let file_override = env_opt_str(opts.clone(), "file") ?? ""
     let info = env_backend_info(ev, scope.clone(), file_override.clone())
@@ -831,7 +835,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
             }
             let keys = sort_strings(key_vec.clone())
             for k in keys.clone() {
-                m.insert(k.clone(), Value.Str(ev.env_vars.lookup(k.clone()) ?? ""))
+                m.insert(k.clone(), Value.Str(masked_env_list_value(ev.env_vars.lookup(k.clone()) ?? "")))
             }
             return Value.Record(m)
         }
@@ -853,7 +857,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
                     let m: Map<str, Value> = Map.new()
                     for row in rows.clone() {
                         if !row.0.is_empty() {
-                            m.insert(row.0.clone(), Value.Str(env_reg_text(row.1.clone())))
+                            m.insert(row.0.clone(), Value.Str(masked_env_list_value(env_reg_text(row.1.clone()))))
                         }
                     }
                     return Value.Record(m)
@@ -865,7 +869,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
         let pairs = if info.kind == "plist" { parse_env_plist(text.clone()) } else { parse_env_file(text.clone()) }
         let m: Map<str, Value> = Map.new()
         for pair in pairs.clone() {
-            m.insert(pair.0.clone(), Value.Str(pair.1.clone()))
+            m.insert(pair.0.clone(), Value.Str(masked_env_list_value(pair.1.clone())))
         }
         return Value.Record(m)
     }
@@ -879,7 +883,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
     if name == "env-get" {
         if info.kind == "process" {
             match ev.env_vars.lookup(var_name.clone()) {
-                .Some(v) => return Value.Str(v.clone()),
+                .Some(v) => return masked_env_value(v.clone()),
                 .None => return Value.Null,
             }
         }
@@ -892,7 +896,7 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
                 e => .Err(e),
             }
             match got {
-                .Ok(v) => return Value.Str(env_reg_text(v)),
+                .Ok(v) => return masked_env_value(env_reg_text(v)),
                 .Err(.NotFound) => return Value.Null,
                 .Err(e) => fail env_reg_fail(name.clone(), scope.clone(), e),
             }
@@ -901,22 +905,36 @@ pub fn Evaluator.eval_env_op(mut ev: Evaluator, name: str, vals: Vec<Value>, pip
         let text = env_read_text(info.target.clone())
         let found = if info.kind == "plist" { env_plist_get(text.clone(), var_name.clone()) } else { env_file_get(text.clone(), var_name.clone()) }
         match found {
-            .Some(v) => return Value.Str(v.clone()),
+            .Some(v) => return masked_env_value(v.clone()),
             .None => return Value.Null,
         }
     }
 
-    if name == "env-set" {
+    if name == "env-set" || name == "env-set-secret" {
         let value_present = if piped_in.is_some() { !vals.is_empty() } else { vals.len() >= 2u64 }
         if !value_present {
-            fail env_fail(name.clone(), "env-set requires a name and a value")
+            fail env_fail(name.clone(), "${name} requires a name and a value")
         }
-        let raw_value = if piped_in.is_some() && vals.len() == 1u64 {
-            Value.to_text(vals[0u64].clone())
+        let raw_value_val: Value = if piped_in.is_some() && vals.len() == 1u64 {
+            vals[0u64].clone()
         } else {
-            Value.to_text(vals[1u64].clone())
+            vals[1u64].clone()
         }
-        let value = env_check_value(name.clone(), raw_value.clone(), line_based)?
+        // Optional `--key <k>` (custom protect key material), for both
+        // `env-set` (only used when the value is secret/protected) and
+        // `env-set-secret` (always encrypts with it).
+        let env_key_opt: Option<Value> = .None
+        for o in opts.clone() {
+            if o.0 == "key" {
+                env_key_opt = .Some(o.1.clone())
+            }
+        }
+        let stored_value = if name == "env-set-secret" {
+            ev.secret_env_store_value(raw_value_val.clone(), env_key_opt.clone())?
+        } else {
+            ev.env_value_to_store(raw_value_val.clone(), env_key_opt.clone())?
+        }
+        let value = env_check_value(name.clone(), stored_value.clone(), line_based)?
         env_require_supported(name.clone(), info.clone())?
         let desc = "env-set ${var_name} (scope=${scope}, target=${info.target})"
         if info.kind == "process" {

@@ -1598,7 +1598,7 @@ priv fn sched_windows_error(op: str, e: neotales.win.scheduler.SchedulerError) -
 /// `parse_cron` parser and translated per backend (see the file
 /// header); mutations honor `--dry-run`, `--readonly-fs`,
 /// `--allow-dir` (file targets), and `--no-exec`.
-pub fn Evaluator.eval_schedule_op(mut ev: Evaluator, op: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Process, neotales.os.Sys, neotales.win.scheduler.TaskScheduler } fails { VshError } {
+pub fn Evaluator.eval_schedule_op(mut ev: Evaluator, op: str, vals: Vec<Value>, piped_in: Option<Value>, opts: Vec<(str, Value)>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let info = sched_resolve_backend(ev.clone(), op.clone(), opts.clone())?
 
     if op == "schedule-backend" {

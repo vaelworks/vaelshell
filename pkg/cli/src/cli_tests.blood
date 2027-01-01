@@ -353,3 +353,32 @@ test "cli --allow-module and --deny-module enforce module policy" {
         assert missing_deny == 2u8
     }
 }
+
+test "cli --no-unprotect blocks unprotect but allows secret-env-allow spawns" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let help_code = run_cli(["--help"])
+        assert help_code == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert help.contains("--no-unprotect")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let src = "import std/env\nenv-set-secret TOK \"cli-secret-value\"\nsecret-env-allow println TOK\nlet o = with-secrets TOK -- println \"via cli-secret-value\"\nprintln \"ret:$$o\"\ntry { unprotect($$env.TOK) } catch (err) { println \"blocked:$$(err.message)\" }\nprintln \"masked:$$env.TOK\"\n"
+        let code = run_cli(["--clean", "--no-unprotect", "-c", src.clone()])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert out.contains("via *******")
+        assert out.contains("ret:via *******")
+        assert out.contains("blocked:sandbox: unprotect is disabled")
+        assert out.contains("masked:*******")
+        assert !out.contains("cli-secret-value")
+
+        // Without the allowlist entry, the -- command form is refused.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let src2 = "import std/env\nenv-set-secret TOK \"cli-secret-value\"\nlet o = with-secrets TOK -- println \"via cli-secret-value\"\n"
+        let code2 = run_cli(["--clean", "--no-unprotect", "-c", src2.clone()])
+        assert code2 != 0u8
+        let err2 = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err2.contains("sandbox: unprotect is disabled")
+    }
+}
