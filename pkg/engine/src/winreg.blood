@@ -146,37 +146,180 @@ pub fn parse_reg_query_output(stdout: str) -> Value {
     Value.Record(out)
 }
 
-/// Normalizes a registry key path by replacing every forward slash (`/`)
-/// with a backslash (`\`), so `HKCU/Environment`, `HKCU\Environment`, and
-/// mixed-separator paths such as `HKEY_LOCAL_MACHINE/SOFTWARE\MyApp` all
-/// denote the same key.
-pub fn reg_normalize_key(key: str) -> str {
+/// Uppercases ASCII letters in `s` (for hive and registry type comparison).
+priv fn reg_upper(s: str) -> str {
     let buf = std.bytes.Bytes.new()
-    for i in 0..key.len() {
-        let b = key.byte(i)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Returns the uppercase canonical hive name when `prefix` is exactly one
+/// of the ten known hives (`HKLM`, `HKEY_LOCAL_MACHINE`, `HKCU`,
+/// `HKEY_CURRENT_USER`, `HKCR`, `HKEY_CLASSES_ROOT`, `HKU`, `HKEY_USERS`,
+/// `HKCC`, `HKEY_CURRENT_CONFIG`), matched ASCII case-insensitively;
+/// otherwise `.None`.
+priv fn reg_canonical_hive(prefix: str) -> Option<str> {
+    let up = reg_upper(prefix)
+    if up == "HKLM" || up == "HKEY_LOCAL_MACHINE"
+        || up == "HKCU" || up == "HKEY_CURRENT_USER"
+        || up == "HKCR" || up == "HKEY_CLASSES_ROOT"
+        || up == "HKU" || up == "HKEY_USERS"
+        || up == "HKCC" || up == "HKEY_CURRENT_CONFIG" {
+        return .Some(up)
+    }
+    .None
+}
+
+/// Replaces every forward slash (`/`) in `s` with a backslash (`\`).
+priv fn reg_slashes_to_backslashes(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
         if b == 47u8 {
             buf.push_byte(92u8)
         } else {
             buf.push_byte(b)
         }
     }
-    buf.to_str() catch { std.Malformed { .. } => key.clone() }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalizes a registry key path by replacing every forward slash (`/`)
+/// with a backslash (`\`), so `HKCU/Environment`, `HKCU\Environment`, and
+/// mixed-separator paths such as `HKEY_LOCAL_MACHINE/SOFTWARE\MyApp` all
+/// denote the same key. URL/PowerShell-style hive prefixes are also
+/// accepted for every known hive (matched case-insensitively and
+/// canonicalized to uppercase): all leading `/`/`\` characters right
+/// after the `:` are collapsed, so `HKCU://Environment`,
+/// `HKCU:///Environment`, `HKCU:/Environment`, and `HKCU:\Environment`
+/// all normalize to `HKCU\Environment`. A prefix before `:` that is not
+/// a known hive (e.g. `http://example.com`) is left to the plain
+/// slash conversion, so validation can reject it.
+pub fn reg_normalize_key(key: str) -> str {
+    let colon_idx: Option<u64> = .None
+    for i in 0..key.len() {
+        if colon_idx.is_none() && key.byte(i) == 58u8 {
+            colon_idx = .Some(i)
+        }
+    }
+    if colon_idx is .Some(ci) {
+        if reg_canonical_hive(key[0u64..ci].clone()) is .Some(hive) {
+            let start = ci + 1u64
+            while start < key.len() && (key.byte(start) == 47u8 || key.byte(start) == 92u8) {
+                start += 1u64
+            }
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(hive)
+            buf.push_byte(92u8)
+            buf.push_str(reg_slashes_to_backslashes(key[start..key.len()].clone()))
+            let out: str = buf.to_str() catch { std.Malformed { .. } => key.clone() }
+            return out
+        }
+    }
+    let sep_idx: Option<u64> = .None
+    for i in 0..key.len() {
+        if sep_idx.is_none() && (key.byte(i) == 47u8 || key.byte(i) == 92u8) {
+            sep_idx = .Some(i)
+        }
+    }
+    if sep_idx is .Some(si) {
+        if reg_canonical_hive(key[0u64..si].clone()) is .Some(hive) {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(hive)
+            buf.push_str(reg_slashes_to_backslashes(key[si..key.len()].clone()))
+            let out: str = buf.to_str() catch { std.Malformed { .. } => key.clone() }
+            return out
+        }
+    } else if reg_canonical_hive(key.clone()) is .Some(hive) {
+        return hive
+    }
+    reg_slashes_to_backslashes(key.clone())
 }
 
 /// Returns `true` when `key` is a safe local registry key path for `reg.exe`:
-/// non-empty and, after forward-slash normalization, not starting with `/`,
-/// `-`, or `\` (the latter two would be parsed as switches or a UNC
-/// remote-registry path by `reg.exe`).
+/// non-empty and, after trimming, not starting with `/`, `-`, or `\`
+/// (the latter two would be parsed as switches or a UNC remote-registry
+/// path by `reg.exe`), with no NUL byte and no `..` path segment. A
+/// colon in the first segment is only accepted as a URI-style hive
+/// prefix with a known hive and a non-empty subkey, so
+/// `http://example.com`, `foo://bar`, and bare `HKCU://` are rejected.
+/// Hive/empty-subkey validity (`HKCU`, `HKCU\`, unknown hives) is
+/// enforced downstream by hive splitting, as before, so that off-Windows
+/// platform errors keep their previous precedence.
 pub fn is_valid_reg_key(key: str) -> bool {
-    let k = reg_normalize_key(key.trim())
+    let t = key.trim()
+    if t.is_empty() {
+        return false
+    }
+    if has_nul_byte(t.clone()) {
+        return false
+    }
+    if t.starts_with("/") || t.starts_with("-") || t.starts_with("\\") {
+        return false
+    }
+    let k = reg_normalize_key(t.clone())
     if k.is_empty() {
         return false
     }
     if k.starts_with("/") || k.starts_with("-") || k.starts_with("\\") {
         return false
     }
-    if has_nul_byte(k) {
+    if has_nul_byte(k.clone()) {
         return false
+    }
+    // Colon before the first separator is a hive prefix position: only a
+    // known hive with a non-empty remainder is acceptable there.
+    let colon_idx: Option<u64> = .None
+    let first_sep_idx: Option<u64> = .None
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if colon_idx.is_none() && b == 58u8 {
+            colon_idx = .Some(i)
+        }
+        if first_sep_idx.is_none() && (b == 47u8 || b == 92u8) {
+            first_sep_idx = .Some(i)
+        }
+    }
+    if colon_idx is .Some(ci) {
+        let colon_before_sep = match first_sep_idx {
+            .Some(si) => ci < si,
+            .None => true,
+        }
+        if colon_before_sep {
+            if reg_canonical_hive(t[0u64..ci].clone()) is .None {
+                return false
+            }
+            let start = ci + 1u64
+            while start < t.len() && (t.byte(start) == 47u8 || t.byte(start) == 92u8) {
+                start += 1u64
+            }
+            if start >= t.len() {
+                return false
+            }
+        }
+    }
+    // Reject any '..' segment (on either separator).
+    let seg_start = 0u64
+    let j = 0u64
+    while j <= t.len() {
+        let is_sep = false
+        if j < t.len() && (t.byte(j) == 47u8 || t.byte(j) == 92u8) {
+            is_sep = true
+        }
+        if j == t.len() || is_sep {
+            if t[seg_start..j].clone() == ".." {
+                return false
+            }
+            seg_start = j + 1u64
+        }
+        j += 1u64
     }
     true
 }
@@ -205,26 +348,37 @@ pub fn is_valid_reg_type(reg_type: str) -> bool {
 }
 
 
-/// Uppercases ASCII letters in `s` (for registry type comparison).
-priv fn reg_upper(s: str) -> str {
-    let buf = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 97u8 && b <= 122u8 {
-            buf.push_byte(b - 32u8)
-        } else {
-            buf.push_byte(b)
-        }
-    }
-    buf.to_str() catch { std.Malformed { .. } => "" }
-}
-
 /// Splits a registry key path into its hive and subkey at the first
-/// backslash (after forward-slash normalization), accepting both long
-/// (`HKEY_LOCAL_MACHINE\...`) and short (`HKLM\...`) hive names. Returns
-/// `.None` when no known hive prefixes the path.
+/// backslash (after normalization, including URI-style hive prefixes),
+/// accepting both long (`HKEY_LOCAL_MACHINE\...`) and short (`HKLM\...`)
+/// hive names. Returns `.None` when no known hive prefixes the path
+/// with a non-empty subkey (bare `HKCU` / `HKCU\`, unknown hives, and
+/// paths rejected by `is_valid_reg_key` such as `..` segments).
 priv fn reg_split_key(key: str) -> Option<(neotales.win.reg.Hive, str)> {
     let k = reg_normalize_key(key.trim())
+    if !is_valid_reg_key(k.clone()) {
+        return .None
+    }
+    let first_sep_idx: Option<u64> = .None
+    for i in 0..k.len() {
+        if first_sep_idx.is_none() && k.byte(i) == 92u8 {
+            first_sep_idx = .Some(i)
+        }
+    }
+    if first_sep_idx is .None {
+        return .None
+    }
+    let sub_has_content = false
+    if first_sep_idx is .Some(si) {
+        for i in (si + 1u64)..k.len() {
+            if k.byte(i) != 92u8 {
+                sub_has_content = true
+            }
+        }
+    }
+    if !sub_has_content {
+        return .None
+    }
     if k.starts_with("HKEY_LOCAL_MACHINE\\") {
         return .Some((.Hklm, k[19u64..k.len()].clone()))
     }
@@ -323,10 +477,12 @@ priv fn reg_fail(op: str, e: neotales.win.reg.RegError) -> VshError {
 /// `winreg-delete`, `winreg-exists`, `winreg-list`, `winreg-keys`,
 /// `winreg-values`; the legacy `reg-*` spellings are accepted as aliases
 /// via `canonical_builtin_name`) by delegating to
-/// `neotales.win.reg.RegStore`. The key path is normalized (`/` -> `\`)
-/// before validation and hive splitting, so both `HKCU/Environment` and
-/// `HKCU\Environment` work identically. Input validation (safe local key
-/// path and the `reg.exe /t` type allowlist) is unchanged and runs before
+/// `neotales.win.reg.RegStore`. The key path is normalized (`/` -> `\`,
+/// including URI-style hive prefixes such as `HKCU://Environment` and
+/// `HKCU:///Environment`) before validation and hive splitting, so
+/// `HKCU/Environment`, `HKCU\Environment`, and `HKCU://Environment` work
+/// identically. Input validation (safe local key
+/// path and the `reg.exe /t` type allowlist) runs before
 /// the Windows platform check.
 pub fn eval_winreg_op(
     op: str,

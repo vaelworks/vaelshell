@@ -704,13 +704,13 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     }
     if name == "winreg-get" || name == "reg-get" {
         return [
-            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)"),
             builtin_param_record("name", "string", ["n"], false, -1i64, true, "value name to read (--name; positional value name also accepted)"),
         ]
     }
     if name == "winreg-set" || name == "reg-set" {
         return [
-            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)"),
             builtin_param_record("name", "string", ["n"], false, -1i64, true, "value name to write (--name; positional value name also accepted)"),
             builtin_param_record("value", "any", ["v"], false, -1i64, true, "value to write (--value; positional value also accepted)"),
             builtin_param_record("type", "string", ["t"], false, -1i64, true, "registry type (REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_DWORD, REG_QWORD, REG_BINARY, REG_NONE; inferred from the value when omitted)"),
@@ -718,24 +718,24 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     }
     if name == "winreg-delete" || name == "reg-delete" {
         return [
-            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)"),
             builtin_param_record("name", "string", ["n"], false, -1i64, true, "value name to delete (--name; omit to delete the whole key tree)"),
         ]
     }
     if name == "winreg-exists" || name == "reg-exists" {
         return [
-            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)"),
+            builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)"),
             builtin_param_record("name", "string", ["n"], false, -1i64, true, "optional value name to test for (--name)"),
         ]
     }
     if name == "winreg-list" || name == "reg-list" {
-        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)")]
+        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)")]
     }
     if name == "winreg-keys" || name == "reg-keys" {
-        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)")]
+        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)")]
     }
     if name == "winreg-values" || name == "reg-values" {
-        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path ('/' or '\\' separators accepted, e.g. HKCU/Environment; piped input binds here)")]
+        return [builtin_param_record("key", "string", [], true, 0i64, false, "registry key path (HKCU/Environment, HKCU://Environment, HKCU:///Environment, or HKCU\\Environment; piped input binds here)")]
     }
     if name == "progress-bar" {
         return [
@@ -1552,7 +1552,7 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "docopt-parse" { return .Some("docopt-parse <text> — Parse Docopt help text into { commands, usages, options, subcommands } (Usage: patterns, Options: flags with descriptions, subcommand paths, <placeholders>).") }
     if name == "register-docopt-completer" { return .Some("register-docopt-completer <cmd> <docopt-text> [--resolvers <record>] — Parse Docopt text and register a live completer for <cmd>; --resolvers maps <placeholder> names to dynamic candidate closures. Returns true.") }
     if name == "complete-line" { return .Some("complete-line <line> [--cursor <n>] — Return completion candidates (records with text/description/kind) for a command line.") }
-    if name == "winreg-get" { return .Some("winreg-get <key> [--name <n>] — Read a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>, e.g. HKCU/Environment; legacy alias: reg-get).") }
+    if name == "winreg-get" { return .Some("winreg-get <key> [--name <n>] — Read a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators and URI-style hive prefixes accepted in <key>, e.g. HKCU/Environment, HKCU://Environment, HKCU:///Environment, HKCU\\Environment; legacy alias: reg-get).") }
     if name == "winreg-set" { return .Some("winreg-set <key> [--name <n>] [--value <v>] [--type <t>] — Write a Windows registry value (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-set).") }
     if name == "winreg-delete" { return .Some("winreg-delete <key> [--name <n>] — Delete a Windows registry value, or the whole key tree when --name is omitted (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-delete).") }
     if name == "winreg-exists" { return .Some("winreg-exists <key> [--name <n>] — True when a Windows registry key (or named value) exists (std/winreg or win/registry; Windows only; '/' or '\\' separators accepted in <key>; legacy alias: reg-exists).") }

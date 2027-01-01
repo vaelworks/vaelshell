@@ -2330,6 +2330,30 @@ test "winreg-* canonical names, forward-slash keys, and reg-* legacy aliases" {
         assert is_valid_reg_key("HKCU\\Environment")
         assert !is_valid_reg_key("/remote")
 
+        // URL/PowerShell-style hive prefixes: leading separators after
+        // ':' collapse, hive canonicalized to uppercase, '/' -> '\'.
+        assert reg_normalize_key("HKCU://Environment") == "HKCU\\Environment"
+        assert reg_normalize_key("HKCU:///Environment") == "HKCU\\Environment"
+        assert reg_normalize_key("HKCU:/Environment") == "HKCU\\Environment"
+        assert reg_normalize_key("HKCU:\\Environment") == "HKCU\\Environment"
+        assert reg_normalize_key("HKLM://SOFTWARE/Microsoft/Windows") == "HKLM\\SOFTWARE\\Microsoft\\Windows"
+        assert reg_normalize_key("HKEY_CURRENT_USER:///Software/Test") == "HKEY_CURRENT_USER\\Software\\Test"
+        assert reg_normalize_key("hkcu://Environment") == "HKCU\\Environment"
+        assert reg_normalize_key("hkey_current_user:///Software/Test") == "HKEY_CURRENT_USER\\Software\\Test"
+        assert is_valid_reg_key("HKCU://Environment")
+        assert is_valid_reg_key("HKCU:///Environment")
+        assert is_valid_reg_key("HKCU:/Environment")
+        assert is_valid_reg_key("HKCU:\\Environment")
+        assert is_valid_reg_key("HKLM://SOFTWARE/Microsoft/Windows")
+        assert is_valid_reg_key("HKEY_CURRENT_USER:///Software/Test")
+        assert !is_valid_reg_key("http://example.com")
+        assert !is_valid_reg_key("foo://bar")
+        assert !is_valid_reg_key("HKCU://")
+        assert !is_valid_reg_key("HKCU:/")
+        assert !is_valid_reg_key("//host/share")
+        assert !is_valid_reg_key("../evil")
+        assert !is_valid_reg_key("HKCU\\..\\evil")
+
         // Canonical-name mapping: reg-* -> winreg-*, winreg-* passes through.
         assert canonical_builtin_name("reg-get") == "winreg-get"
         assert canonical_builtin_name("reg-set") == "winreg-set"
@@ -2389,6 +2413,9 @@ println "LF:$(length $lf)|$(length $lg)"
             assert Value.to_text(eval_winreg_op("winreg-get", [Value.Str("HKCU\\Environment/Sub")], .Some("Leaf"), .None, .None)?) == "leafval"
             assert (match eval_winreg_op("winreg-exists", [Value.Str("HKCU/Environment")], .Some("PATH"), .None, .None)? { .Bool(b) => b, _ => false })
             assert (match eval_winreg_op("winreg-exists", [Value.Str("HKCU/Environment")], .None, .None, .None)? { .Bool(b) => b, _ => false })
+            // URI-style hive prefix denotes the same key.
+            let _s_uri = eval_winreg_op("winreg-set", [Value.Str("HKCU:///Environment")], .Some("URI"), .None, .Some(Value.Str("urival")))?
+            assert Value.to_text(eval_winreg_op("winreg-get", [Value.Str("HKCU://Environment")], .Some("URI"), .None, .None)?) == "urival"
 
             // winreg-keys / winreg-values / winreg-list over the slash key.
             let keys_v = eval_winreg_op("winreg-keys", [Value.Str("HKCU/Environment")], .None, .None, .None)?
@@ -2447,6 +2474,15 @@ println "E2E:$a|$b|$(winreg-exists "HKCU/Environment" --name "E2E")"
                 _ => false,
             }
             assert plat
+            // A URI-style key is valid too, so it reaches the platform guard.
+            let plat_uri = try {
+                let _r = eval_winreg_op("winreg-get", [Value.Str("HKCU://Environment")], .Some("PATH"), .None, .None)?
+                false
+            } catch {
+                VshError.RuntimeError { message, .. } => message.contains("only supported on Windows"),
+                _ => false,
+            }
+            assert plat_uri
             let plat_legacy = try {
                 let _r = eval_winreg_op("reg-get", [Value.Str("HKEY_LOCAL_MACHINE/SOFTWARE/Test")], .Some("V"), .None, .None)?
                 false
