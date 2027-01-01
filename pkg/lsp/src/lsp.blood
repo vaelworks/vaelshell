@@ -66,11 +66,18 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
 
     if method == "initialize" {
         let root_uri = rec_str(params.clone(), "rootUri")
-        let root_path = rec_str(params, "rootPath")
+        let root_path = rec_str(params.clone(), "rootPath")
         if !root_uri.is_empty() {
             srv.workspace_root = .Some(uri_to_fs_path(root_uri))
         } else if !root_path.is_empty() {
             srv.workspace_root = .Some(root_path)
+        } else if rec_get(params, "workspaceFolders") is .Some(.List(folders)) {
+            if !folders.is_empty() {
+                let folder_uri = rec_str(folders[0u64].clone(), "uri")
+                if !folder_uri.is_empty() {
+                    srv.workspace_root = .Some(uri_to_fs_path(folder_uri))
+                }
+            }
         }
         let id = id_opt ?? vaelshell.engine.Value.Null
         return [make_response(id, build_initialize_result())]
@@ -144,10 +151,13 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
 
     if method == "textDocument/completion" {
         let id = id_opt ?? vaelshell.engine.Value.Null
+        let pos = rec_get(params.clone(), "position") ?? vaelshell.engine.Value.Null
+        let line = rec_i64(pos.clone(), "line") ?? 0i64
+        let ch = rec_i64(pos, "character") ?? 0i64
         let td = rec_get(params, "textDocument") ?? vaelshell.engine.Value.Null
         let uri = rec_str(td, "uri")
         let doc_src = srv.docs.lookup(uri.clone()) ?? ""
-        let items = build_completion_items(doc_src, uri, srv.host_packs.clone())
+        let items = build_completion_items(doc_src, line, ch, uri, srv.host_packs.clone())
         return [make_response(id, vaelshell.engine.Value.List(items))]
     }
 
@@ -485,14 +495,22 @@ priv fn publish_diagnostics_for_source(uri: str, text: str, packs: Vec<HostPack>
 }
 
 priv fn make_completion_item(label: str, kind: i64, detail: str) -> vaelshell.engine.Value {
+    make_completion_item_full(label, kind, detail, "")
+}
+
+/// Like `make_completion_item`, plus a `documentation` field when non-empty.
+priv fn make_completion_item_full(label: str, kind: i64, detail: str, doc: str) -> vaelshell.engine.Value {
     let m: Map<str, vaelshell.engine.Value> = Map.new()
     m.insert("label", vaelshell.engine.Value.Str(label.clone()))
     m.insert("kind", vaelshell.engine.Value.Long(kind))
     m.insert("detail", vaelshell.engine.Value.Str(detail.clone()))
+    if !doc.is_empty() {
+        m.insert("documentation", vaelshell.engine.Value.Str(doc.clone()))
+    }
     vaelshell.engine.Value.Record(m)
 }
 
-priv fn build_completion_items(doc_src: str, uri: str, packs: Vec<HostPack>) -> Vec<vaelshell.engine.Value> {
+priv fn build_completion_items(doc_src: str, line: i64, character: i64, uri: str, packs: Vec<HostPack>) -> Vec<vaelshell.engine.Value> {
     let items: Vec<vaelshell.engine.Value> = []
 
     let keywords = [
@@ -539,7 +557,22 @@ priv fn build_completion_items(doc_src: str, uri: str, packs: Vec<HostPack>) -> 
     let active_packs = matching_host_packs(packs, uri)
     for pack in active_packs {
         for g in pack.globals {
-            items.push(make_completion_item("$$${g}", 6i64, "host global (${pack.app})"))
+            let spec = find_global_spec(pack.global_specs.clone(), g.clone())
+            let detail = match spec {
+                .Some(s) => {
+                    if s.type_name.is_empty() {
+                        "host global (${pack.app})"
+                    } else {
+                        "${s.type_name} — host global (${pack.app})"
+                    }
+                },
+                .None => "host global (${pack.app})",
+            }
+            let doc = match spec {
+                .Some(s2) => s2.doc.clone(),
+                .None => "",
+            }
+            items.push(make_completion_item_full("$$${g}", 6i64, detail, doc))
         }
         for (mod_name, stub_src) in pack.virtual_modules.entries() {
             items.push(make_completion_item(mod_name.clone(), 9i64, "host module (${pack.app})"))
@@ -548,9 +581,155 @@ priv fn build_completion_items(doc_src: str, uri: str, packs: Vec<HostPack>) -> 
                 collect_fn_completions(stmt, mut items)
             }
         }
+        for (mod_name, fns) in pack.virtual_module_fns.entries() {
+            if !pack.virtual_modules.contains(mod_name.clone()) {
+                items.push(make_completion_item(mod_name.clone(), 9i64, "host module (${pack.app})"))
+            }
+            for f in fns {
+                let detail = if f.signature.is_empty() { "host function (${pack.app})" } else { f.signature.clone() }
+                items.push(make_completion_item_full(f.name.clone(), 3i64, detail, f.doc.clone()))
+            }
+        }
+        // Dotted host-global chains: `$ctx.` / `$ctx.vars.` (with an
+        // optional partial identifier) complete the resolved node's fields.
+        let (chain, partial, is_dotted) = dotted_chain_prefix(doc_src.clone(), line, character)
+        if is_dotted {
+            match resolve_global_chain(pack.global_specs.clone(), chain.clone()) {
+                .Some(node) => {
+                    for field in node.fields {
+                        if partial.is_empty() || ascii_lower(field.name.clone()).starts_with(ascii_lower(partial.clone())) {
+                            items.push(make_completion_item_full(field.name.clone(), 5i64, field.type_name.clone(), field.doc.clone()))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
     }
 
     items
+}
+
+/// Finds a typed global spec by name in `specs`, if present.
+priv fn find_global_spec(specs: Vec<HostGlobal>, name: str) -> Option<HostGlobal> {
+    for s in specs {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves a dotted chain (`["ctx", "vars"]` for `$ctx.vars`) against typed
+/// `global_specs`: the first segment names a global, later segments walk
+/// nested `fields`. Returns `None` when any segment is unknown.
+priv fn resolve_global_chain(specs: Vec<HostGlobal>, chain: Vec<str>) -> Option<HostGlobal> {
+    if chain.is_empty() {
+        return .None
+    }
+    let cur_opt: Option<HostGlobal> = find_global_spec(specs, chain[0u64].clone())
+    let idx: u64 = 1u64
+    while idx < chain.len() {
+        let cur = match cur_opt {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        cur_opt = find_global_spec(cur.fields.clone(), chain[idx].clone())
+        idx += 1u64
+    }
+    cur_opt
+}
+
+/// Returns the source line at `line_idx` (0-based), without a trailing CR.
+priv fn line_at(src: str, line_idx: i64) -> str {
+    if line_idx < 0i64 {
+        return ""
+    }
+    let lines = src.split("\n")
+    let li = line_idx.to_u64()
+    if li >= lines.len() {
+        return ""
+    }
+    let raw_line = lines[li]
+    if raw_line.ends_with("\r") {
+        raw_line[0u64..(raw_line.len() - 1u64)].clone()
+    } else {
+        raw_line.clone()
+    }
+}
+
+priv fn is_chain_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 36u8
+        || b == 46u8
+}
+
+/// Analyses the `$global.chain` token immediately before the cursor on its
+/// line. Returns `(resolved_chain, partial, is_dotted)`: `partial` is the
+/// identifier fragment being typed after the last dot ("" when the cursor
+/// sits right after a dot), and `is_dotted` is true when a dot follows the
+/// global name. A bare `$ctx` (no dot) is not dotted.
+priv fn dotted_chain_prefix(doc_src: str, line: i64, character: i64) -> (Vec<str>, str, bool) {
+    let text_line = line_at(doc_src, line)
+    if text_line.is_empty() || character < 0i64 {
+        return ([], "", false)
+    }
+    let pos = character.to_u64()
+    if pos > text_line.len() {
+        pos = text_line.len()
+    }
+    let start = pos
+    while start > 0u64 && is_chain_byte(text_line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    // The token may be glued to a preceding word (`x$ctx.`); start at its '$'.
+    let dollar_opt: Option<u64> = .None
+    for i in start..pos {
+        if text_line.byte(i) == 36u8 {
+            dollar_opt = .Some(i)
+            break
+        }
+    }
+    let dollar = match dollar_opt {
+        .Some(d) => d,
+        .None => return ([], "", false),
+    }
+    start = dollar
+    if start >= pos {
+        return ([], "", false)
+    }
+    let token = text_line[start..pos].clone()
+    let body = token[1u64..token.len()].clone()
+    if body.is_empty() {
+        return ([], "", false)
+    }
+    let segments = body.split(".")
+    if token.ends_with(".") {
+        // `$ctx.` / `$ctx.vars.`: empty trailing segment is the partial.
+        let chain: Vec<str> = []
+        for seg in segments {
+            if !seg.is_empty() {
+                chain.push(seg.clone())
+            }
+        }
+        return (chain, "", chain.len() >= 1u64)
+    }
+    if segments.len() < 2u64 {
+        return ([], "", false)
+    }
+    let chain: Vec<str> = []
+    let partial = ""
+    for i in 0..segments.len() {
+        if i + 1u64 == segments.len() {
+            partial = segments[i].clone()
+        } else {
+            chain.push(segments[i].clone())
+        }
+    }
+    (chain, partial, true)
 }
 
 priv fn collect_fn_completions(stmt: vaelshell.engine.Stmt, mut items: Vec<vaelshell.engine.Value>) {
@@ -575,6 +754,11 @@ priv fn collect_fn_completions(stmt: vaelshell.engine.Stmt, mut items: Vec<vaels
 }
 
 priv fn build_hover_result(doc_src: str, line: i64, character: i64, uri: str, packs: Vec<HostPack>) -> vaelshell.engine.Value {
+    let active_packs = matching_host_packs(packs.clone(), uri.clone())
+    if global_hover_markdown(doc_src.clone(), line, character, active_packs.clone()) is .Some(md) {
+        return make_markdown_hover(md)
+    }
+
     let word = extract_word_at(doc_src, line, character)
     if word.is_empty() {
         return vaelshell.engine.Value.Null
@@ -587,13 +771,24 @@ priv fn build_hover_result(doc_src: str, line: i64, character: i64, uri: str, pa
         }
     }
 
-    let active_packs = matching_host_packs(packs, uri)
     for pack in active_packs {
         for (_, stub_src) in pack.virtual_modules.entries() {
             let stub_stmts = parse_silently(stub_src.clone())
             for stmt in stub_stmts {
                 if find_fn_hover_markdown(stmt, word.clone()) is .Some(md) {
                     return make_markdown_hover(md)
+                }
+            }
+        }
+        for (_, fns) in pack.virtual_module_fns.entries() {
+            for f in fns {
+                if f.name == word {
+                    let sig_line = if f.signature.is_empty() { f.name.clone() } else { f.signature.clone() }
+                    let parts: Vec<str> = ["```vsh\n${sig_line}\n```"]
+                    if !f.doc.is_empty() {
+                        parts.push(f.doc.clone())
+                    }
+                    return make_markdown_hover(std.text.join(parts, "\n\n"))
                 }
             }
         }
@@ -604,6 +799,119 @@ priv fn build_hover_result(doc_src: str, line: i64, character: i64, uri: str, pa
     }
 
     vaelshell.engine.Value.Null
+}
+
+/// Markdown hover for a dotted host-global expression under the cursor
+/// (`$ctx`, `$ctx.vars`, `$ctx.vars.version`): resolves the chain segment
+/// under the cursor through the active packs' `global_specs`.
+priv fn global_hover_markdown(doc_src: str, line: i64, character: i64, packs: Vec<HostPack>) -> Option<str> {
+    let text_line = line_at(doc_src, line)
+    if text_line.is_empty() || character < 0i64 {
+        return .None
+    }
+    let n = text_line.len()
+    let pos = character.to_u64()
+    if pos >= n {
+        pos = n - 1u64
+    }
+    if !is_chain_byte(text_line.byte(pos)) {
+        if pos > 0u64 && is_chain_byte(text_line.byte(pos - 1u64)) {
+            pos -= 1u64
+        } else {
+            return .None
+        }
+    }
+    let start = pos
+    while start > 0u64 && is_chain_byte(text_line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    let end = pos + 1u64
+    while end < n && is_chain_byte(text_line.byte(end)) {
+        end += 1u64
+    }
+    // The chain must start at a '$' (possibly after a glued preceding word).
+    let dollar_opt: Option<u64> = .None
+    for i in start..end {
+        if text_line.byte(i) == 36u8 {
+            dollar_opt = .Some(i)
+            break
+        }
+    }
+    let dollar = match dollar_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    start = dollar
+    if start + 1u64 >= end {
+        return .None
+    }
+    let body = text_line[(start + 1u64)..end].clone()
+    let segments = body.split(".")
+    // Which segment is under the cursor? Segment k spans
+    // [start+1+offset_k, start+1+offset_k+len_k]; a cursor exactly at a
+    // segment end belongs to that segment (hovering just right of a word).
+    let cursor = character.to_u64()
+    let seg_starts: Vec<u64> = []
+    let offset: u64 = start + 1u64
+    for seg in segments.clone() {
+        seg_starts.push(offset)
+        offset += seg.len() + 1u64
+    }
+    let hovered: Option<u64> = .None
+    for i in 0..segments.len() {
+        let seg = segments[i].clone()
+        let seg_start = seg_starts[i]
+        let seg_end = seg_start + seg.len()
+        if (cursor >= seg_start && cursor <= seg_end) || (i == 0u64 && cursor == start) {
+            hovered = .Some(i)
+            break
+        }
+    }
+    let hovered_idx = match hovered {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let chain: Vec<str> = []
+    for i in 0..=hovered_idx {
+        let seg = segments[i].clone()
+        if seg.is_empty() {
+            return .None
+        }
+        chain.push(seg)
+    }
+    for pack in packs {
+        match resolve_global_chain(pack.global_specs.clone(), chain.clone()) {
+            .Some(node) => {
+                let path = std.text.join(chain.clone(), ".")
+                let parts: Vec<str> = []
+                let header = "**$$${path}**"
+                if !node.type_name.is_empty() {
+                    header = "${header} — `${node.type_name}`"
+                }
+                parts.push(header)
+                if !node.doc.is_empty() {
+                    parts.push(node.doc.clone())
+                }
+                if !node.fields.is_empty() {
+                    let bullets: Vec<str> = []
+                    for field in node.fields {
+                        let bullet = "- `${field.name}`"
+                        if !field.type_name.is_empty() {
+                            bullet = "${bullet}: `${field.type_name}`"
+                        }
+                        if !field.doc.is_empty() {
+                            bullet = "${bullet} — ${field.doc}"
+                        }
+                        bullets.push(bullet)
+                    }
+                    parts.push("**Fields:**\n${std.text.join(bullets, "\n")}")
+                }
+                return .Some(std.text.join(parts, "\n\n"))
+            },
+            .None => (),
+        }
+    }
+    .None
 }
 
 priv fn make_markdown_hover(md: str) -> vaelshell.engine.Value {

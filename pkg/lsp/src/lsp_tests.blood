@@ -203,3 +203,215 @@ test "discover_host_packs loads workspace .vael/lsp-hosts and rejects stub trave
         assert ok is .Ok(true)
     }
 }
+
+test "host pack files support brace expansion and glob wildcards" {
+    let pack_json = r#"{"schema_version":1,"app":"vaelget","files":["vpkg.{vsh,vash}","scripts/{install,uninstall}.{vsh,vash}","*.vash","**/hooks/*.vsh","{vaelenv,.vaelenv}.{vsh,vash}","hook-?.vsh"],"globals":["ctx"],"virtual_modules":{}}"#
+    let pack = match parse_host_pack_inline(pack_json) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    // Brace expansion, basename patterns (no '/').
+    assert pack.matches_uri("file:///repo/vpkg.vsh")
+    assert pack.matches_uri("file:///repo/sub/vpkg.vash")
+    assert pack.matches_uri("file:///REPO/VPKG.VSH")
+    assert !pack.matches_uri("file:///repo/other.vsh")
+    assert pack.matches_uri("file:///repo/vaelenv.vash")
+    assert pack.matches_uri("file:///repo/.vaelenv.vsh")
+    assert pack.matches_uri("file:///repo/deep/thing.vash")
+    assert pack.matches_uri("file:///repo/hook-a.vsh")
+    assert !pack.matches_uri("file:///repo/hook-ab.vsh")
+    // Patterns with '/': full path or any '/'-aligned suffix.
+    assert pack.matches_uri("file:///repo/scripts/install.vash")
+    assert pack.matches_uri("file:///repo/pkg/scripts/uninstall.vsh")
+    assert !pack.matches_uri("file:///repo/myscripts/install.vsh")
+    assert pack.matches_uri("file:///repo/hooks/pre.vsh")
+    assert pack.matches_uri("file:///repo/a/b/hooks/pre.vsh")
+    assert !pack.matches_uri("file:///repo/hooks/sub/pre.vsh")
+    // Expansion fan-out and the 64-pattern cap.
+    assert expand_braces("vpkg.{vsh,vash}").len() == 2u64
+    assert expand_braces("scripts/{install,uninstall}.{vsh,vash}").len() == 4u64
+    assert expand_braces("{vaelenv,.vaelenv}.{vsh,vash}").len() == 4u64
+    let pat = "{"
+    for i in 0..100u64 {
+        if i > 0u64 {
+            pat.push(",")
+        }
+        pat.push("a${i}")
+    }
+    pat.push("}")
+    assert expand_braces(pat).len() == MAX_BRACE_EXPANSION
+}
+
+test "typed globals object map drives diagnostics, dot completions, and hover" {
+    let pack_json = r#"{"schema_version":1,"app":"vaelget","files":["vpkg.{vsh,vash}"],"globals":{"ctx":{"type":"VaelgetContext","doc":"Vaelget manifest context","fields":{"os":"str","vars":{"type":"record","doc":"Manifest variables","fields":{"version":{"type":"str","doc":"Package version"}}}}}},"virtual_modules":{}}"#
+    let pack = match parse_host_pack_inline(pack_json) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert pack.globals.len() == 1u64
+    assert pack.globals[0u64] == "ctx"
+    assert pack.global_specs.len() == 1u64
+    let spec = pack.global_specs[0u64].clone()
+    assert spec.name == "ctx"
+    assert spec.type_name == "VaelgetContext"
+    assert spec.doc == "Vaelget manifest context"
+    assert spec.fields.len() == 2u64
+    assert spec.fields[0u64].name == "os"
+    assert spec.fields[0u64].type_name == "str"
+    assert spec.fields[1u64].name == "vars"
+    assert spec.fields[1u64].type_name == "record"
+    assert spec.fields[1u64].doc == "Manifest variables"
+    assert spec.fields[1u64].fields[0u64].name == "version"
+    assert spec.fields[1u64].fields[0u64].type_name == "str"
+    assert spec.fields[1u64].fields[0u64].doc == "Package version"
+
+    assert pack.matches_uri("file:///repo/vpkg.vsh")
+
+    // Diagnostics: $ctx comes from the typed globals map.
+    let srv2 = LspServer.new()
+    srv2.register_host_pack(pack.clone())
+    let diag_out = srv2.handle_message(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh","text":"let v = $ctx.vars.version\n"}}}"#)
+    assert diag_out.len() == 1u64
+    assert diag_out[0u64].contains("\"diagnostics\":[]")
+
+    // Completions: $ctx. -> os/vars; $ctx.vars. -> version; $ctx.v -> vars only.
+    let _ = srv2.handle_message(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///repo/vpkg.vash","text":"let b = $ctx.\nlet c = $ctx.vars.\nlet d = $ctx.v\n"}}}"#)
+    let comp1 = srv2.handle_message(r#"{"jsonrpc":"2.0","id":20,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///repo/vpkg.vash"},"position":{"line":0,"character":13}}}"#)
+    assert comp1[0u64].contains("\"label\":\"vars\"")
+    assert comp1[0u64].contains("\"label\":\"os\"")
+    assert comp1[0u64].contains("\"kind\":5")
+    assert comp1[0u64].contains("\"detail\":\"record\"")
+    assert comp1[0u64].contains("VaelgetContext")
+    let comp2 = srv2.handle_message(r#"{"jsonrpc":"2.0","id":21,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///repo/vpkg.vash"},"position":{"line":1,"character":18}}}"#)
+    assert comp2[0u64].contains("\"label\":\"version\"")
+    assert comp2[0u64].contains("\"detail\":\"str\"")
+    assert comp2[0u64].contains("Package version")
+    let comp3 = srv2.handle_message(r#"{"jsonrpc":"2.0","id":22,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///repo/vpkg.vash"},"position":{"line":2,"character":14}}}"#)
+    assert comp3[0u64].contains("\"label\":\"vars\"")
+    assert !comp3[0u64].contains("\"label\":\"os\"")
+
+    // Hover on ctx (char 10), vars (char 14), version (char 20) in $ctx.vars.version.
+    let hov_ctx = srv2.handle_message(r#"{"jsonrpc":"2.0","id":23,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":0,"character":10}}}"#)
+    assert hov_ctx[0u64].contains("VaelgetContext")
+    assert hov_ctx[0u64].contains("Vaelget manifest context")
+    assert hov_ctx[0u64].contains("Manifest variables")
+    let hov_vars = srv2.handle_message(r#"{"jsonrpc":"2.0","id":24,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":0,"character":14}}}"#)
+    assert hov_vars[0u64].contains("record")
+    assert hov_vars[0u64].contains("Manifest variables")
+    assert hov_vars[0u64].contains("version")
+    let hov_ver = srv2.handle_message(r#"{"jsonrpc":"2.0","id":25,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":0,"character":20}}}"#)
+    assert hov_ver[0u64].contains("Package version")
+    assert hov_ver[0u64].contains("ctx.vars.version")
+}
+
+test "typed globals list-object and shorthand map shapes parse" {
+    let list_json = r#"{"app":"flow","files":["flow.vsh"],"globals":[{"name":"flow","type":"FlowContext","doc":"Flow ctx","fields":[{"name":"id","type":"str","doc":"Flow id"}]}],"virtual_modules":{}}"#
+    let pack = match parse_host_pack_inline(list_json) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert pack.globals.len() == 1u64
+    assert pack.globals[0u64] == "flow"
+    assert pack.global_specs[0u64].type_name == "FlowContext"
+    assert pack.global_specs[0u64].fields[0u64].name == "id"
+    assert pack.global_specs[0u64].fields[0u64].doc == "Flow id"
+
+    let map_json = r#"{"app":"vaelget","files":["vpkg.vsh"],"globals":{"ctx":"VaelgetContext"},"virtual_modules":{}}"#
+    let pack2 = match parse_host_pack_inline(map_json) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert pack2.globals[0u64] == "ctx"
+    assert pack2.global_specs[0u64].name == "ctx"
+    assert pack2.global_specs[0u64].type_name == "VaelgetContext"
+}
+
+test "load_host_pack_file parses typed globals and declarative functions from disk" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vsh-lsp-host-typed-")?
+        let root = td.path()
+        let ok = try {
+            std.sys.Fs.make_dir_all(root.clone())?
+            std.sys.Fs.write(
+                "${root}/vsh-host.json",
+                std.bytes.of_str(r#"{"app":"vaelget","files":["vpkg.vsh"],"globals":{"ctx":{"type":"VaelgetContext","doc":"Ctx doc","fields":{"vars":{"type":"record","doc":"Manifest variables","fields":{"version":{"type":"str","doc":"Package version"}}}}}},"virtual_modules":{"vaelget/config":{"functions":[{"name":"define-config","signature":"(cfg: record) -> record","doc":"Defines it."}]}}}"#),
+            )?
+            match load_host_pack_file("${root}/vsh-host.json".clone()) {
+                .Some(p) => {
+                    p.globals.len() == 1u64 && p.global_specs[0u64].fields[0u64].fields[0u64].doc == "Package version" && p.virtual_module_fns.lookup("vaelget/config").is_some()
+                },
+                .None => false,
+            }
+        }
+        td.close_quiet()
+        assert ok is .Ok(true)
+    }
+}
+
+test "declarative virtual_modules functions complete and hover without a stub file" {
+    let pack_json = r#"{"schema_version":1,"app":"vaelget","files":["vpkg.vsh"],"globals":[],"virtual_modules":{"vaelget/config":{"doc":"Vaelget config module","functions":[{"name":"define-config","signature":"(cfg: record) -> record","doc":"Defines a Vaelget package manifest."}]}}}"#
+    let pack = match parse_host_pack_inline(pack_json) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    match pack.virtual_module_fns.lookup("vaelget/config") {
+        .Some(fns) => {
+            assert fns.len() == 1u64
+            assert fns[0u64].name == "define-config"
+            assert fns[0u64].signature == "(cfg: record) -> record"
+            assert fns[0u64].doc == "Defines a Vaelget package manifest."
+        },
+        .None => {
+            assert false
+            return
+        },
+    }
+
+    let srv = LspServer.new()
+    srv.register_host_pack(pack)
+    let _ = srv.handle_message(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh","text":"define-config({})\n"}}}"#)
+    let comp_out = srv.handle_message(r#"{"jsonrpc":"2.0","id":30,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":0,"character":0}}}"#)
+    assert comp_out[0u64].contains("\"label\":\"vaelget/config\"")
+    assert comp_out[0u64].contains("\"label\":\"define-config\"")
+    assert comp_out[0u64].contains("\"kind\":3")
+    assert comp_out[0u64].contains("(cfg: record) -> record")
+    assert comp_out[0u64].contains("Defines a Vaelget package manifest.")
+    let hov_out = srv.handle_message(r#"{"jsonrpc":"2.0","id":31,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":0,"character":3}}}"#)
+    assert hov_out[0u64].contains("(cfg: record) -> record")
+    assert hov_out[0u64].contains("Defines a Vaelget package manifest.")
+}
+
+test "initialize falls back to workspaceFolders when rootUri/rootPath are absent" {
+    let srv = LspServer.new()
+    let out = srv.handle_message(r#"{"jsonrpc":"2.0","id":40,"method":"initialize","params":{"workspaceFolders":[{"uri":"file:///repo/ws","name":"ws"}]}}"#)
+    assert out.len() == 1u64
+    let ws_ok = match srv.workspace_root.clone() {
+        .Some(p) => p == "/repo/ws",
+        .None => false,
+    }
+    assert ws_ok
+
+    // rootUri still wins over workspaceFolders.
+    let srv2 = LspServer.new()
+    let _ = srv2.handle_message(r#"{"jsonrpc":"2.0","id":41,"method":"initialize","params":{"rootUri":"file:///repo/root","workspaceFolders":[{"uri":"file:///repo/ws","name":"ws"}]}}"#)
+    let root_ok = match srv2.workspace_root.clone() {
+        .Some(p) => p == "/repo/root",
+        .None => false,
+    }
+    assert root_ok
+}

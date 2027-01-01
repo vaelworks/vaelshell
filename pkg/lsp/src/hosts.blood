@@ -1,5 +1,25 @@
 namespace vaelshell.lsp
 
+/// A typed host-pack global (or one of its nested fields): a name plus an
+/// optional type name, documentation string, and child fields for record-like
+/// types. The legacy string-list form of `"globals"` yields specs with only
+/// `name` populated.
+pub struct HostGlobal {
+    pub name: str,
+    pub type_name: str,
+    pub doc: str,
+    pub fields: Vec<HostGlobal>,
+}
+
+/// A function declared inline in a host pack's `virtual_modules` metadata
+/// (without a `.vsh` stub file): a name, an optional signature string such
+/// as `"(cfg: record) -> record"`, and optional documentation.
+pub struct HostFn {
+    pub name: str,
+    pub signature: str,
+    pub doc: str,
+}
+
 /// A host-application LSP pack (`vsh-host.json`) declaring ambient globals,
 /// activation file patterns, and virtual module `.vsh` stubs for embedders
 /// such as `vaelget`, `vaelhearth`, or `vaelflow`.
@@ -7,27 +27,193 @@ pub struct HostPack {
     pub app: str,
     pub files: Vec<str>,
     pub globals: Vec<str>,
+    pub global_specs: Vec<HostGlobal>,
     pub virtual_modules: Map<str, str>,
+    pub virtual_module_fns: Map<str, Vec<HostFn>>,
 }
+
+/// Maximum number of patterns a single `files` entry may brace-expand to;
+/// malformed or huge brace lists are truncated at this cap.
+pub const MAX_BRACE_EXPANSION: u64 = 64u64
 
 /// Returns `true` when `uri` matches this host pack's `files` list
 /// (or always `true` when `files` is empty).
+///
+/// Matching is ASCII case-insensitive with `/` normalized. Each pattern is
+/// brace-expanded first (`{a,b,c}`, possibly several groups). An expanded
+/// pattern with no `/` matches against the URI path's basename; a pattern
+/// with `/` matches the full normalized path or any `/`-aligned suffix.
+/// Wildcards: `*` (any chars except `/`), `**` (across `/`), `?` (one char
+/// except `/`).
 pub fn HostPack.matches_uri(pack: HostPack, uri: str) -> bool {
     if pack.files.is_empty() {
         return true
     }
     let norm = normalize_uri_path(uri)
     let lower_norm = ascii_lower(norm)
+    let base = basename_of(lower_norm.clone())
     for pat in pack.files {
         let p = ascii_lower(normalize_slashes(pat))
         if p.is_empty() {
             continue
         }
-        if lower_norm == p || lower_norm.ends_with("/${p}") {
-            return true
+        for exp in expand_braces(p) {
+            if exp.is_empty() {
+                continue
+            }
+            if exp.contains("/") {
+                if glob_match(exp.clone(), lower_norm.clone()) {
+                    return true
+                }
+                // Any '/'-aligned suffix: try match from just after each '/'.
+                for i in 0..lower_norm.len() {
+                    if lower_norm.byte(i) == 47u8 && i + 1u64 < lower_norm.len() {
+                        let suffix = lower_norm[(i + 1u64)..lower_norm.len()].clone()
+                        if glob_match(exp.clone(), suffix) {
+                            return true
+                        }
+                    }
+                }
+            } else if glob_match(exp, base.clone()) {
+                return true
+            }
         }
     }
     false
+}
+
+priv fn basename_of(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(idx) => path[(idx + 1u64)..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+/// Expands `{a,b,c}` brace groups (several groups per pattern, nested groups
+/// included) into concrete patterns, capped at [[MAX_BRACE_EXPANSION]] so a
+/// malformed brace list cannot explode memory. Unmatched braces are literal.
+pub fn expand_braces(pattern: str) -> Vec<str> {
+    let open_opt: Option<u64> = .None
+    let depth: u64 = 0u64
+    let close_opt: Option<u64> = .None
+    let seen_open = false
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == 123u8 {
+            if !seen_open {
+                open_opt = .Some(i)
+                seen_open = true
+            }
+            depth += 1u64
+        } else if b == 125u8 && seen_open {
+            depth -= 1u64
+            if depth == 0u64 {
+                close_opt = .Some(i)
+                break
+            }
+        }
+    }
+    let open = match open_opt {
+        .Some(v) => v,
+        .None => return [pattern.clone()],
+    }
+    let close = match close_opt {
+        .Some(v) => v,
+        .None => return [pattern.clone()],
+    }
+    let prefix = pattern[0u64..open].clone()
+    let inside = pattern[(open + 1u64)..close].clone()
+    let suffix = pattern[(close + 1u64)..pattern.len()].clone()
+    let out: Vec<str> = []
+    for alt in split_brace_alternatives(inside) {
+        let combined = "${prefix}${alt}${suffix}"
+        for expanded in expand_braces(combined) {
+            out.push(expanded.clone())
+            if out.len() >= MAX_BRACE_EXPANSION {
+                return out
+            }
+        }
+    }
+    if out.is_empty() { [pattern.clone()] } else { out }
+}
+
+priv fn split_brace_alternatives(inside: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..inside.len() {
+        let b = inside.byte(i)
+        if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 && depth > 0u64 {
+            depth -= 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            out.push(inside[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(inside[start..inside.len()].clone())
+    out
+}
+
+/// Glob-matches `pattern` against `text` (both already lowercased and
+/// `/`-normalized by the caller): `*` matches 0+ chars except `/`, `**`
+/// matches across `/` (so `**/foo` also matches `foo`), `?` matches one
+/// char except `/`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    glob_match_at(pattern, 0u64, text, 0u64)
+}
+
+priv fn glob_match_at(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let plen = pat.len()
+    let tlen = text.len()
+    if pi >= plen {
+        return ti >= tlen
+    }
+    let pc = pat.byte(pi)
+    if pc == 42u8 {
+        // '*'
+        if pi + 1u64 < plen && pat.byte(pi + 1u64) == 42u8 {
+            // '**': consume any chars including '/'. A following '/' may be
+            // skipped entirely so `**/foo` matches plain `foo`.
+            let rest_pi = pi + 2u64
+            if rest_pi < plen && pat.byte(rest_pi) == 47u8 {
+                rest_pi += 1u64
+            }
+            for k in ti..=tlen {
+                if glob_match_at(pat.clone(), rest_pi, text.clone(), k) {
+                    return true
+                }
+            }
+            return false
+        }
+        for k in ti..=tlen {
+            if glob_match_at(pat.clone(), pi + 1u64, text.clone(), k) {
+                return true
+            }
+            if k < tlen && text.byte(k) == 47u8 {
+                return false
+            }
+        }
+        return false
+    }
+    if pc == 63u8 {
+        // '?'
+        if ti >= tlen || text.byte(ti) == 47u8 {
+            return false
+        }
+        return glob_match_at(pat, pi + 1u64, text, ti + 1u64)
+    }
+    if ti >= tlen || text.byte(ti) != pc {
+        return false
+    }
+    glob_match_at(pat, pi + 1u64, text, ti + 1u64)
 }
 
 /// Filters `packs` to those active for `uri`.
@@ -45,7 +231,9 @@ pub fn matching_host_packs(packs: Vec<HostPack>, uri: str) -> Vec<HostPack> {
 ///
 /// Each entry in `"virtual_modules"` may be either:
 /// - a relative path to a `.vsh` stub file (resolved under `base_dir` when provided), or
-/// - an object `{ "source": "<inline vsh>" }` / `{ "path": "<rel path>" }`.
+/// - an object `{ "source": "<inline vsh>" }` / `{ "path": "<rel path>" }`, or
+/// - an object `{ "doc": "...", "functions": [{ "name", "signature", "doc" }] }`
+///   declaring functions inline with no stub file.
 pub fn parse_host_pack_inline(json_text: str) -> Option<HostPack> {
     let val_opt: Option<vaelshell.engine.Value> = try {
         Option.Some(vaelshell.engine.parse_json_value(json_text)?)
@@ -60,19 +248,39 @@ pub fn parse_host_pack_inline(json_text: str) -> Option<HostPack> {
         .Some(v) => v,
         .None => return .None,
     }
+    host_pack_from_value(val)
+}
+
+/// Shared JSON-value -> `HostPack` parsing for `parse_host_pack_inline` and
+/// `load_host_pack_file`, so the two loaders cannot drift. Handles `app`,
+/// `files`, every `"globals"` shape, and the `source`/`functions` forms of
+/// `"virtual_modules"`. Relative stub paths (`"mod": "x.vsh"` and
+/// `{ "path": "x.vsh" }`) are left for the file loader, which alone can
+/// read them from disk.
+priv fn host_pack_from_value(val: vaelshell.engine.Value) -> Option<HostPack> {
     let app = rec_str(val.clone(), "app")
     if app.is_empty() {
         return .None
     }
     let files = extract_str_list(rec_get(val.clone(), "files"))
-    let globals = extract_str_list(rec_get(val.clone(), "globals"))
+    let (globals, global_specs) = parse_globals_section(rec_get(val.clone(), "globals"))
     let vmods: Map<str, str> = Map.new()
+    let vmod_fns: Map<str, Vec<HostFn>> = Map.new()
     if rec_get(val, "virtual_modules") is .Some(.Record(m)) {
         for (mod_name, entry) in m.entries() {
             match entry {
                 .Record(em) => {
                     if em.lookup("source") is .Some(.Str(src)) {
                         vmods.insert(mod_name.clone(), src.clone())
+                    }
+                    let fns = parse_virtual_module_fns(entry.clone())
+                    if !fns.is_empty() {
+                        vmod_fns.insert(mod_name.clone(), fns)
+                        if !vmods.contains(mod_name.clone()) {
+                            // Declarative-only module: register an empty stub
+                            // source so the module itself completes/hovers.
+                            vmods.insert(mod_name.clone(), "")
+                        }
                     }
                 },
                 _ => (),
@@ -83,8 +291,183 @@ pub fn parse_host_pack_inline(json_text: str) -> Option<HostPack> {
         app: app,
         files: files,
         globals: globals,
+        global_specs: global_specs,
         virtual_modules: vmods,
+        virtual_module_fns: vmod_fns,
     })
+}
+
+priv fn rec_type_name(m: Map<str, vaelshell.engine.Value>) -> str {
+    let t = match m.lookup("type") {
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+    if !t.is_empty() {
+        return t
+    }
+    match m.lookup("type_name") {
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn rec_doc(m: Map<str, vaelshell.engine.Value>) -> str {
+    let d = match m.lookup("doc") {
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+    if !d.is_empty() {
+        return d
+    }
+    match m.lookup("description") {
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+}
+
+/// Parses a `"fields"` value into nested field specs. Supports an object
+/// map `{ "field": "type" | { "type", "doc", "fields" } }` and a list
+/// `[{ "name", "type", "doc", "fields" }]` (string entries name the field).
+priv fn parse_global_fields(fields_opt: Option<vaelshell.engine.Value>) -> Vec<HostGlobal> {
+    let out: Vec<HostGlobal> = []
+    match fields_opt {
+        .Some(.Record(m)) => {
+            for (fname, fentry) in m.entries() {
+                if fname.is_empty() {
+                    continue
+                }
+                match fentry {
+                    .Str(t) => out.push(HostGlobal { name: fname.clone(), type_name: t.clone(), doc: "", fields: [] }),
+                    .Record(em) => {
+                        out.push(HostGlobal {
+                            name: fname.clone(),
+                            type_name: rec_type_name(em.clone()),
+                            doc: rec_doc(em.clone()),
+                            fields: parse_global_fields(rec_get(vaelshell.engine.Value.Record(em.clone()), "fields")),
+                        })
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Some(.List(xs)) => {
+            for x in xs {
+                match x {
+                    .Str(s) => {
+                        if !s.is_empty() {
+                            out.push(HostGlobal { name: s.clone(), type_name: "", doc: "", fields: [] })
+                        }
+                    },
+                    .Record(em) => {
+                        let fname = rec_str(vaelshell.engine.Value.Record(em.clone()), "name")
+                        if !fname.is_empty() {
+                            out.push(HostGlobal {
+                                name: fname,
+                                type_name: rec_type_name(em.clone()),
+                                doc: rec_doc(em.clone()),
+                                fields: parse_global_fields(rec_get(vaelshell.engine.Value.Record(em.clone()), "fields")),
+                            })
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Parses every `"globals"` shape into `(names, specs)`: a legacy string
+/// list `["ctx"]`, an object list `[{"name": "ctx", "type": ..., "fields": ...}]`,
+/// or an object map keyed by global name (`{"ctx": "Type" | {...}}`).
+priv fn parse_globals_section(globals_opt: Option<vaelshell.engine.Value>) -> (Vec<str>, Vec<HostGlobal>) {
+    let names: Vec<str> = []
+    let specs: Vec<HostGlobal> = []
+    match globals_opt {
+        .Some(.List(xs)) => {
+            for x in xs {
+                match x {
+                    .Str(s) => {
+                        if !s.is_empty() {
+                            names.push(s.clone())
+                            specs.push(HostGlobal { name: s.clone(), type_name: "", doc: "", fields: [] })
+                        }
+                    },
+                    .Record(em) => {
+                        let gname = rec_str(vaelshell.engine.Value.Record(em.clone()), "name")
+                        if !gname.is_empty() {
+                            names.push(gname.clone())
+                            specs.push(HostGlobal {
+                                name: gname,
+                                type_name: rec_type_name(em.clone()),
+                                doc: rec_doc(em.clone()),
+                                fields: parse_global_fields(rec_get(vaelshell.engine.Value.Record(em.clone()), "fields")),
+                            })
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Some(.Record(m)) => {
+            for (gname, gentry) in m.entries() {
+                if gname.is_empty() {
+                    continue
+                }
+                match gentry {
+                    .Str(t) => {
+                        names.push(gname.clone())
+                        specs.push(HostGlobal { name: gname.clone(), type_name: t.clone(), doc: "", fields: [] })
+                    },
+                    .Record(em) => {
+                        names.push(gname.clone())
+                        specs.push(HostGlobal {
+                            name: gname.clone(),
+                            type_name: rec_type_name(em.clone()),
+                            doc: rec_doc(em.clone()),
+                            fields: parse_global_fields(rec_get(vaelshell.engine.Value.Record(em.clone()), "fields")),
+                        })
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    (names, specs)
+}
+
+/// Parses a virtual-module entry's declarative `"functions"` array; each
+/// item is `{ "name", "signature", "doc" }` (bare strings name the function).
+priv fn parse_virtual_module_fns(entry: vaelshell.engine.Value) -> Vec<HostFn> {
+    let out: Vec<HostFn> = []
+    if rec_get(entry.clone(), "functions") is .Some(.List(xs)) {
+        for x in xs {
+            match x {
+                .Str(s) => {
+                    if !s.is_empty() {
+                        out.push(HostFn { name: s.clone(), signature: "", doc: "" })
+                    }
+                },
+                .Record(em) => {
+                    let fname = rec_str(vaelshell.engine.Value.Record(em.clone()), "name")
+                    if fname.is_empty() {
+                        continue
+                    }
+                    let sig_text = rec_str(vaelshell.engine.Value.Record(em.clone()), "signature")
+                    let sig = if sig_text.is_empty() {
+                        rec_str(vaelshell.engine.Value.Record(em.clone()), "sig")
+                    } else {
+                        sig_text
+                    }
+                    out.push(HostFn { name: fname, signature: sig, doc: rec_doc(em) })
+                },
+                _ => (),
+            }
+        }
+    }
+    out
 }
 
 /// Loads a `vsh-host.json` file from disk, resolving relative `.vsh` stub paths
@@ -107,14 +490,13 @@ pub fn load_host_pack_file(manifest_path: str) -> Option<HostPack> needs { std.s
         .Some(v) => v,
         .None => return .None,
     }
-    let app = rec_str(val.clone(), "app")
-    if app.is_empty() {
-        return .None
+    // Shared parsing (app/files/globals/virtual-module sources+functions);
+    // only relative stub paths need this loader's filesystem access.
+    let pack = match host_pack_from_value(val.clone()) {
+        .Some(p) => p,
+        .None => return .None,
     }
-    let files = extract_str_list(rec_get(val.clone(), "files"))
-    let globals = extract_str_list(rec_get(val.clone(), "globals"))
     let base_dir = parent_dir_of(manifest_path)
-    let vmods: Map<str, str> = Map.new()
 
     if rec_get(val, "virtual_modules") is .Some(.Record(m)) {
         for (mod_name, entry) in m.entries() {
@@ -123,19 +505,17 @@ pub fn load_host_pack_file(manifest_path: str) -> Option<HostPack> needs { std.s
                     if is_safe_rel_stub_path(rel_path.clone()) {
                         let full = join_path(base_dir.clone(), rel_path)
                         match try std.sys.Fs.read(full) {
-                            .Ok(stub_bytes) => vmods.insert(mod_name.clone(), std.text.from_utf8_lossy(stub_bytes)),
+                            .Ok(stub_bytes) => pack.virtual_modules.insert(mod_name.clone(), std.text.from_utf8_lossy(stub_bytes)),
                             .Err(_) => (),
                         }
                     }
                 },
                 .Record(em) => {
-                    if em.lookup("source") is .Some(.Str(src)) {
-                        vmods.insert(mod_name.clone(), src.clone())
-                    } else if em.lookup("path") is .Some(.Str(rel_path)) {
+                    if em.lookup("path") is .Some(.Str(rel_path)) && em.lookup("source").is_none() {
                         if is_safe_rel_stub_path(rel_path.clone()) {
                             let full = join_path(base_dir.clone(), rel_path)
                             match try std.sys.Fs.read(full) {
-                                .Ok(stub_bytes) => vmods.insert(mod_name.clone(), std.text.from_utf8_lossy(stub_bytes)),
+                                .Ok(stub_bytes) => pack.virtual_modules.insert(mod_name.clone(), std.text.from_utf8_lossy(stub_bytes)),
                                 .Err(_) => (),
                             }
                         }
@@ -146,12 +526,7 @@ pub fn load_host_pack_file(manifest_path: str) -> Option<HostPack> needs { std.s
         }
     }
 
-    .Some(HostPack {
-        app: app,
-        files: files,
-        globals: globals,
-        virtual_modules: vmods,
-    })
+    .Some(pack)
 }
 
 /// Discovers `vsh-host.json` packs from user-wide XDG data (`~/.local/share/vael/lsp-hosts/*/vsh-host.json`)
