@@ -1,0 +1,299 @@
+namespace vaelshell.lsp
+
+/// A host-application LSP pack (`vsh-host.json`) declaring ambient globals,
+/// activation file patterns, and virtual module `.vsh` stubs for embedders
+/// such as `vaelget`, `vaelhearth`, or `vaelflow`.
+pub struct HostPack {
+    pub app: str,
+    pub files: Vec<str>,
+    pub globals: Vec<str>,
+    pub virtual_modules: Map<str, str>,
+}
+
+/// Returns `true` when `uri` matches this host pack's `files` list
+/// (or always `true` when `files` is empty).
+pub fn HostPack.matches_uri(pack: HostPack, uri: str) -> bool {
+    if pack.files.is_empty() {
+        return true
+    }
+    let norm = normalize_uri_path(uri)
+    let lower_norm = ascii_lower(norm)
+    for pat in pack.files {
+        let p = ascii_lower(normalize_slashes(pat))
+        if p.is_empty() {
+            continue
+        }
+        if lower_norm == p || lower_norm.ends_with("/${p}") {
+            return true
+        }
+    }
+    false
+}
+
+/// Filters `packs` to those active for `uri`.
+pub fn matching_host_packs(packs: Vec<HostPack>, uri: str) -> Vec<HostPack> {
+    let out: Vec<HostPack> = []
+    for pack in packs {
+        if pack.matches_uri(uri.clone()) {
+            out.push(pack.clone())
+        }
+    }
+    out
+}
+
+/// Parses a `vsh-host.json` document into a `HostPack`.
+///
+/// Each entry in `"virtual_modules"` may be either:
+/// - a relative path to a `.vsh` stub file (resolved under `base_dir` when provided), or
+/// - an object `{ "source": "<inline vsh>" }` / `{ "path": "<rel path>" }`.
+pub fn parse_host_pack_inline(json_text: str) -> Option<HostPack> {
+    let val_opt: Option<vaelshell.engine.Value> = try {
+        Option.Some(vaelshell.engine.parse_json_value(json_text)?)
+    } catch {
+        vaelshell.engine.VshError.LexError { .. } => Option.None,
+        vaelshell.engine.VshError.ParseError { .. } => Option.None,
+        vaelshell.engine.VshError.CheckError { .. } => Option.None,
+        vaelshell.engine.VshError.RuntimeError { .. } => Option.None,
+        vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+    }
+    let val = match val_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let app = rec_str(val.clone(), "app")
+    if app.is_empty() {
+        return .None
+    }
+    let files = extract_str_list(rec_get(val.clone(), "files"))
+    let globals = extract_str_list(rec_get(val.clone(), "globals"))
+    let vmods: Map<str, str> = Map.new()
+    if rec_get(val, "virtual_modules") is .Some(.Record(m)) {
+        for (mod_name, entry) in m.entries() {
+            match entry {
+                .Record(em) => {
+                    if em.lookup("source") is .Some(.Str(src)) {
+                        vmods.insert(mod_name.clone(), src.clone())
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    .Some(HostPack {
+        app: app,
+        files: files,
+        globals: globals,
+        virtual_modules: vmods,
+    })
+}
+
+/// Loads a `vsh-host.json` file from disk, resolving relative `.vsh` stub paths
+/// under the file's parent directory (rejecting `..` traversal and absolute paths).
+pub fn load_host_pack_file(manifest_path: str) -> Option<HostPack> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(manifest_path.clone()) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let json_text = std.text.from_utf8_lossy(bytes)
+    let val_opt: Option<vaelshell.engine.Value> = try {
+        Option.Some(vaelshell.engine.parse_json_value(json_text)?)
+    } catch {
+        vaelshell.engine.VshError.LexError { .. } => Option.None,
+        vaelshell.engine.VshError.ParseError { .. } => Option.None,
+        vaelshell.engine.VshError.CheckError { .. } => Option.None,
+        vaelshell.engine.VshError.RuntimeError { .. } => Option.None,
+        vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+    }
+    let val = match val_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let app = rec_str(val.clone(), "app")
+    if app.is_empty() {
+        return .None
+    }
+    let files = extract_str_list(rec_get(val.clone(), "files"))
+    let globals = extract_str_list(rec_get(val.clone(), "globals"))
+    let base_dir = parent_dir_of(manifest_path)
+    let vmods: Map<str, str> = Map.new()
+
+    if rec_get(val, "virtual_modules") is .Some(.Record(m)) {
+        for (mod_name, entry) in m.entries() {
+            match entry {
+                .Str(rel_path) => {
+                    if is_safe_rel_stub_path(rel_path.clone()) {
+                        let full = join_path(base_dir.clone(), rel_path)
+                        match try std.sys.Fs.read(full) {
+                            .Ok(stub_bytes) => vmods.insert(mod_name.clone(), std.text.from_utf8_lossy(stub_bytes)),
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .Record(em) => {
+                    if em.lookup("source") is .Some(.Str(src)) {
+                        vmods.insert(mod_name.clone(), src.clone())
+                    } else if em.lookup("path") is .Some(.Str(rel_path)) {
+                        if is_safe_rel_stub_path(rel_path.clone()) {
+                            let full = join_path(base_dir.clone(), rel_path)
+                            match try std.sys.Fs.read(full) {
+                                .Ok(stub_bytes) => vmods.insert(mod_name.clone(), std.text.from_utf8_lossy(stub_bytes)),
+                                .Err(_) => (),
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    .Some(HostPack {
+        app: app,
+        files: files,
+        globals: globals,
+        virtual_modules: vmods,
+    })
+}
+
+/// Discovers `vsh-host.json` packs from user-wide XDG data (`~/.local/share/vael/lsp-hosts/*/vsh-host.json`)
+/// and optional workspace-local `<workspace>/.vael/lsp-hosts/*/vsh-host.json` (workspace overrides user-wide
+/// packs with the same `app` name).
+pub fn discover_host_packs(workspace_root: Option<str>) -> Vec<HostPack> needs { std.sys.Env, std.sys.Fs } {
+    let by_app: Map<str, HostPack> = Map.new()
+
+    if user_lsp_hosts_dir() is .Some(user_dir) {
+        scan_host_packs_dir(user_dir, mut by_app)
+    }
+
+    if workspace_root is .Some(ws) {
+        if !ws.is_empty() {
+            let ws_dir = join_path(join_path(ws, ".vael"), "lsp-hosts")
+            scan_host_packs_dir(ws_dir, mut by_app)
+        }
+    }
+
+    let out: Vec<HostPack> = []
+    for (_, pack) in by_app.entries() {
+        out.push(pack.clone())
+    }
+    out
+}
+
+priv fn scan_host_packs_dir(dir: str, mut by_app: Map<str, HostPack>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir.clone()) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for ent in entries {
+        let name = ent.name
+        if name.is_empty() || name.starts_with(".") {
+            continue
+        }
+        let manifest = join_path(join_path(dir.clone(), name), "vsh-host.json")
+        if load_host_pack_file(manifest) is .Some(pack) {
+            by_app.insert(pack.app.clone(), pack)
+        }
+    }
+}
+
+priv fn user_lsp_hosts_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(join_path(join_path(xdg, "vael"), "lsp-hosts"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(join_path(join_path(join_path(join_path(home, ".local"), "share"), "vael"), "lsp-hosts"))
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        if !local_app.is_empty() {
+            return .Some(join_path(join_path(local_app, "vael"), "lsp-hosts"))
+        }
+    }
+    .None
+}
+
+priv fn extract_str_list(v_opt: Option<vaelshell.engine.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v_opt is .Some(.List(xs)) {
+        for x in xs {
+            if x is .Str(s) {
+                if !s.is_empty() {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_safe_rel_stub_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") || rel.contains(":") {
+        return false
+    }
+    let norm = normalize_slashes(rel)
+    for seg in norm.split("/") {
+        if seg == ".." || seg == "." || seg.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_slashes(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn uri_to_fs_path(uri: str) -> str {
+    let s = uri.clone()
+    if s.starts_with("file:///") {
+        // On Windows URIs look like file:///C:/foo -> C:/foo; on Unix file:///foo -> /foo.
+        let rest = s[8u64..s.len()].clone()
+        if rest.len() >= 2u64 && rest.byte(1u64) == 58u8 {
+            return rest
+        }
+        return "/${rest}"
+    }
+    if s.starts_with("file://") {
+        return s[7u64..s.len()].clone()
+    }
+    s
+}
+
+priv fn normalize_uri_path(uri: str) -> str {
+    normalize_slashes(uri_to_fs_path(uri))
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let norm = normalize_slashes(path)
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) if idx > 0u64 => norm[0u64..idx].clone(),
+        .Some(_) => "/",
+        .None => ".",
+    }
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    if a.is_empty() || a == "." {
+        return b.clone()
+    }
+    if a.ends_with("/") || a.ends_with("\\") {
+        return "${a}${b}"
+    }
+    "${a}/${b}"
+}

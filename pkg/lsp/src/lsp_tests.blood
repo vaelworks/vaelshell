@@ -131,3 +131,75 @@ test "shutdown and exit lifecycle" {
     assert ex.is_empty()
     assert srv.exited
 }
+
+test "host pack provides ambient globals, virtual module completions, and stub hover" {
+    let pack_json = r#"{"schema_version":1,"app":"vaelget","files":["vpkg.vsh","scripts/install.vsh"],"globals":["ctx"],"virtual_modules":{"vaelget/config":{"source":"@help(\"Defines a Vaelget package manifest.\")\nexport fn define-config(cfg) {\n  $cfg\n}\n"}}}"#
+    let pack = match parse_host_pack_inline(pack_json) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert pack.matches_uri("file:///repo/vpkg.vsh")
+    assert pack.matches_uri("file:///repo/scripts/install.vsh")
+    assert !pack.matches_uri("file:///repo/other.vsh")
+
+    let srv = LspServer.new()
+    srv.register_host_pack(pack)
+
+    // didOpen on vpkg.vsh referencing $ctx produces zero diagnostics.
+    let doc = "import \"vaelget/config\"\ndefine-config({ version: $$ctx.vars.version })\n"
+    let td: Map<str, vaelshell.engine.Value> = Map.new()
+    td.insert("uri", vaelshell.engine.Value.Str("file:///repo/vpkg.vsh"))
+    td.insert("text", vaelshell.engine.Value.Str(doc))
+    let open_params: Map<str, vaelshell.engine.Value> = Map.new()
+    open_params.insert("textDocument", vaelshell.engine.Value.Record(td))
+    let open_req: Map<str, vaelshell.engine.Value> = Map.new()
+    open_req.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    open_req.insert("method", vaelshell.engine.Value.Str("textDocument/didOpen"))
+    open_req.insert("params", vaelshell.engine.Value.Record(open_params))
+    let diag_out = srv.handle_message(vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(open_req)))
+    assert diag_out.len() == 1u64
+    assert diag_out[0u64].contains("\"diagnostics\":[]")
+
+    // Completion on vpkg.vsh includes host module, ambient global, and stub function.
+    let comp_out = srv.handle_message(r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":1,"character":0}}}"#)
+    assert comp_out.len() == 1u64
+    assert comp_out[0u64].contains("\"label\":\"vaelget/config\"")
+    assert comp_out[0u64].contains("\"label\":\"$$ctx\"")
+    assert comp_out[0u64].contains("\"label\":\"define-config\"")
+
+    // Hover on define-config returns stub @help markdown.
+    let hov_out = srv.handle_message(r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///repo/vpkg.vsh"},"position":{"line":1,"character":3}}}"#)
+    assert hov_out.len() == 1u64
+    assert hov_out[0u64].contains("Defines a Vaelget package manifest.")
+    assert hov_out[0u64].contains("fn define-config(")
+}
+
+test "discover_host_packs loads workspace .vael/lsp-hosts and rejects stub traversal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vsh-lsp-host-")?
+        let root = td.path()
+        let ok = try {
+            let host_dir = "${root}/.vael/lsp-hosts/vaelget"
+            let stubs_dir = "${host_dir}/stubs"
+            std.sys.Fs.make_dir_all(stubs_dir.clone())?
+            std.sys.Fs.write("${stubs_dir}/config.vsh", std.bytes.of_str("@help(\"Config helper\")\nexport fn define-config(x) { $$x }\n"))?
+            std.sys.Fs.write(
+                "${host_dir}/vsh-host.json",
+                std.bytes.of_str(r#"{"schema_version":1,"app":"vaelget","files":["vpkg.vsh"],"globals":["ctx"],"virtual_modules":{"vaelget/config":"stubs/config.vsh","evil/escape":"../secret.vsh"}}"#),
+            )?
+            let packs = discover_host_packs(.Some(root.clone()))
+            let found: Option<HostPack> = .None
+            for p in packs {
+                if p.app == "vaelget" {
+                    found = .Some(p.clone())
+                }
+            }
+            found is .Some(p) && p.virtual_modules.lookup("vaelget/config").is_some() && p.virtual_modules.lookup("evil/escape").is_none()
+        }
+        td.close_quiet()
+        assert ok is .Ok(true)
+    }
+}

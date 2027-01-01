@@ -3,6 +3,8 @@ namespace vaelshell.lsp
 /// In-memory LSP JSON-RPC 2.0 server state for VaelShell (`vsh lsp`).
 pub struct LspServer {
     pub docs: Map<str, str>,
+    pub host_packs: Vec<HostPack>,
+    pub workspace_root: Option<str>,
     pub shutdown_requested: bool,
     pub exited: bool,
 }
@@ -11,9 +13,28 @@ pub struct LspServer {
 pub fn LspServer.new() -> LspServer {
     LspServer {
         docs: Map.new(),
+        host_packs: [],
+        workspace_root: .None,
         shutdown_requested: false,
         exited: false,
     }
+}
+
+/// Registers an in-memory host pack (replaces any existing pack with the same `app` name).
+pub fn LspServer.register_host_pack(mut srv: LspServer, pack: HostPack) {
+    let next: Vec<HostPack> = []
+    for existing in srv.host_packs {
+        if existing.app != pack.app {
+            next.push(existing.clone())
+        }
+    }
+    next.push(pack.clone())
+    srv.host_packs = next
+}
+
+/// Discovers and loads `vsh-host.json` packs from XDG user data and the current workspace root.
+pub fn LspServer.load_host_packs(mut srv: LspServer) needs { std.sys.Env, std.sys.Fs } {
+    srv.host_packs = discover_host_packs(srv.workspace_root.clone())
 }
 
 /// Wraps a JSON-RPC payload with an LSP `Content-Length` header frame.
@@ -44,6 +65,13 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
     let params = rec_get(msg.clone(), "params") ?? vaelshell.engine.Value.Null
 
     if method == "initialize" {
+        let root_uri = rec_str(params.clone(), "rootUri")
+        let root_path = rec_str(params, "rootPath")
+        if !root_uri.is_empty() {
+            srv.workspace_root = .Some(uri_to_fs_path(root_uri))
+        } else if !root_path.is_empty() {
+            srv.workspace_root = .Some(root_path)
+        }
         let id = id_opt ?? vaelshell.engine.Value.Null
         return [make_response(id, build_initialize_result())]
     }
@@ -69,7 +97,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
         let text = rec_str(td, "text")
         if !uri.is_empty() {
             srv.docs.insert(uri.clone(), text.clone())
-            return [publish_diagnostics_for_source(uri, text)]
+            return [publish_diagnostics_for_source(uri, text, srv.host_packs.clone())]
         }
         return []
     }
@@ -82,7 +110,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
             let new_text = extract_last_change_text(changes)
             if new_text is .Some(text) {
                 srv.docs.insert(uri.clone(), text.clone())
-                return [publish_diagnostics_for_source(uri, text)]
+                return [publish_diagnostics_for_source(uri, text, srv.host_packs.clone())]
             }
         }
         return []
@@ -99,7 +127,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
                 },
                 _ => srv.docs.lookup(uri.clone()) ?? "",
             }
-            return [publish_diagnostics_for_source(uri, text)]
+            return [publish_diagnostics_for_source(uri, text, srv.host_packs.clone())]
         }
         return []
     }
@@ -118,8 +146,8 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
         let id = id_opt ?? vaelshell.engine.Value.Null
         let td = rec_get(params, "textDocument") ?? vaelshell.engine.Value.Null
         let uri = rec_str(td, "uri")
-        let doc_src = srv.docs.lookup(uri) ?? ""
-        let items = build_completion_items(doc_src)
+        let doc_src = srv.docs.lookup(uri.clone()) ?? ""
+        let items = build_completion_items(doc_src, uri, srv.host_packs.clone())
         return [make_response(id, vaelshell.engine.Value.List(items))]
     }
 
@@ -130,8 +158,8 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
         let pos = rec_get(params, "position") ?? vaelshell.engine.Value.Null
         let line = rec_i64(pos.clone(), "line") ?? 0i64
         let ch = rec_i64(pos, "character") ?? 0i64
-        let doc_src = srv.docs.lookup(uri) ?? ""
-        let hover_val = build_hover_result(doc_src, line, ch)
+        let doc_src = srv.docs.lookup(uri.clone()) ?? ""
+        let hover_val = build_hover_result(doc_src, line, ch, uri, srv.host_packs.clone())
         return [make_response(id, hover_val)]
     }
 
@@ -153,8 +181,10 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
 }
 
 /// Runs the VaelShell Language Server over `std.sys.Stdio` (`Content-Length` framed JSON-RPC 2.0).
-pub fn run_lsp_stdio() -> u8 needs { std.sys.Stdio } {
+pub fn run_lsp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let srv = LspServer.new()
+    srv.load_host_packs()
+    let prev_ws: Option<str> = .None
     let pending: Vec<u8> = []
 
     while !srv.exited {
@@ -186,6 +216,10 @@ pub fn run_lsp_stdio() -> u8 needs { std.sys.Stdio } {
 
                         let body = std.text.from_utf8_lossy(body_bytes)
                         let responses = srv.handle_message(body)
+                        if srv.workspace_root != prev_ws {
+                            prev_ws = srv.workspace_root.clone()
+                            srv.load_host_packs()
+                        }
                         for resp in responses {
                             let framed = frame_lsp_message(resp)
                             let _ = try {
@@ -408,10 +442,22 @@ priv fn publish_empty_diagnostics(uri: str) -> str {
     make_notification("textDocument/publishDiagnostics", vaelshell.engine.Value.Record(p))
 }
 
-priv fn publish_diagnostics_for_source(uri: str, text: str) -> str {
+priv fn publish_diagnostics_for_source(uri: str, text: str, packs: Vec<HostPack>) -> str {
     let diags: Vec<vaelshell.engine.Value> = []
+    let active_packs = matching_host_packs(packs, uri.clone())
+    let extra_vars: Vec<str> = []
+    for pack in active_packs {
+        for g in pack.globals {
+            extra_vars.push(g.clone())
+        }
+    }
     let err_opt: Option<(u64, u64, str)> = try {
-        vaelshell.engine.check_source(text)?
+        if extra_vars.is_empty() {
+            vaelshell.engine.check_source(text)?
+        } else {
+            let stmts = vaelshell.engine.parse_program(text)?
+            vaelshell.engine.check_program_with_vars(stmts, extra_vars)?
+        }
         Option.None
     } catch {
         vaelshell.engine.VshError.LexError { line, col, message } => Option.Some((line, col, message)),
@@ -446,7 +492,7 @@ priv fn make_completion_item(label: str, kind: i64, detail: str) -> vaelshell.en
     vaelshell.engine.Value.Record(m)
 }
 
-priv fn build_completion_items(doc_src: str) -> Vec<vaelshell.engine.Value> {
+priv fn build_completion_items(doc_src: str, uri: str, packs: Vec<HostPack>) -> Vec<vaelshell.engine.Value> {
     let items: Vec<vaelshell.engine.Value> = []
 
     let keywords = [
@@ -490,6 +536,20 @@ priv fn build_completion_items(doc_src: str) -> Vec<vaelshell.engine.Value> {
         collect_fn_completions(stmt, mut items)
     }
 
+    let active_packs = matching_host_packs(packs, uri)
+    for pack in active_packs {
+        for g in pack.globals {
+            items.push(make_completion_item("$$${g}", 6i64, "host global (${pack.app})"))
+        }
+        for (mod_name, stub_src) in pack.virtual_modules.entries() {
+            items.push(make_completion_item(mod_name.clone(), 9i64, "host module (${pack.app})"))
+            let stub_stmts = parse_silently(stub_src.clone())
+            for stmt in stub_stmts {
+                collect_fn_completions(stmt, mut items)
+            }
+        }
+    }
+
     items
 }
 
@@ -514,7 +574,7 @@ priv fn collect_fn_completions(stmt: vaelshell.engine.Stmt, mut items: Vec<vaels
     }
 }
 
-priv fn build_hover_result(doc_src: str, line: i64, character: i64) -> vaelshell.engine.Value {
+priv fn build_hover_result(doc_src: str, line: i64, character: i64, uri: str, packs: Vec<HostPack>) -> vaelshell.engine.Value {
     let word = extract_word_at(doc_src, line, character)
     if word.is_empty() {
         return vaelshell.engine.Value.Null
@@ -524,6 +584,18 @@ priv fn build_hover_result(doc_src: str, line: i64, character: i64) -> vaelshell
     for stmt in stmts {
         if find_fn_hover_markdown(stmt, word.clone()) is .Some(md) {
             return make_markdown_hover(md)
+        }
+    }
+
+    let active_packs = matching_host_packs(packs, uri)
+    for pack in active_packs {
+        for (_, stub_src) in pack.virtual_modules.entries() {
+            let stub_stmts = parse_silently(stub_src.clone())
+            for stmt in stub_stmts {
+                if find_fn_hover_markdown(stmt, word.clone()) is .Some(md) {
+                    return make_markdown_hover(md)
+                }
+            }
         }
     }
 
