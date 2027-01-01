@@ -6545,3 +6545,56 @@ test "scrub_all_secrets and automatic exit scrubbing wipe secrets (normal and er
         assert final_cleared
     }
 }
+
+test "embedder hooks: deny_env, env_override, max_steps, initial_vars, virtual_modules, json" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // 1. deny_env isolates host env; env_override supplies only explicit vars.
+        let env_map: Map<str, str> = Map.new()
+        env_map.insert("CUSTOM_VAR", "hello-embed")
+        let opts_override = test_opts().with_deny_env(true).with_env_override(env_map)
+        let out_env = eval_source("println \"$$env.CUSTOM_VAR|$$env.PATH\"\n", opts_override)?
+        assert out_env.stdout == "hello-embed|\n"
+
+        // 2. max_steps deterministically aborts runaway loops.
+        let opts_steps = test_opts().with_max_steps(25u64)
+        let hit_budget = try {
+            eval_source("while (true) { let x = 1 }\n", opts_steps)?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("step budget exceeded"),
+            _ => false,
+        }
+        assert hit_budget
+
+        // 3. initial_vars + virtual_modules + allowed_modules + value_to_json_value.
+        let ctx_map: Map<str, Value> = Map.new()
+        ctx_map.insert("package_id", Value.Str("acme/demo"))
+        ctx_map.insert("os", Value.Str("linux"))
+        let vmod_src = "export fn make-rec(id: string) {\n  return { id: id, ok: true }\n}\n"
+        let opts_embed = test_opts()
+            .with_deny_env(true)
+            .with_max_steps(500u64)
+            .with_initial_var("ctx", Value.Record(ctx_map))
+            .with_virtual_module("vaelget/test", vmod_src)
+            .allow_only_modules(["vaelget/test"])
+        let out_embed = eval_source("import \"vaelget/test\"\nmake-rec($$ctx.package_id)\n", opts_embed)?
+        let jv = value_to_json_value(out_embed.value.clone())?
+        let roundtrip = json_value_to_vsh(jv)
+        let encoded = stringify_json_value(roundtrip)
+        assert encoded.contains("\"id\":\"acme/demo\"")
+        assert encoded.contains("\"ok\":true")
+
+        // 4. virtual_modules still obey allowed_modules (fail-closed).
+        let opts_blocked = test_opts()
+            .with_virtual_module("vaelget/test", vmod_src)
+            .allow_only_modules(["std/json"])
+        let blocked = try {
+            eval_source("import \"vaelget/test\"\n", opts_blocked)?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert blocked
+    }
+}

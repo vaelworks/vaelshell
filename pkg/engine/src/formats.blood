@@ -9,6 +9,19 @@ pub fn parse_json_value(text: str) -> Value fails { VshError } {
     json_to_vsh(jv)
 }
 
+/// Converts a `std.json.Value` directly into a VaelShell [`Value`].
+pub fn json_value_to_vsh(jv: std.json.Value) -> Value {
+    json_to_vsh(jv)
+}
+
+/// Converts a VaelShell [`Value`] into a `std.json.Value` for host embedders.
+pub fn value_to_json_value(v: Value) -> std.json.Value fails { VshError } {
+    let encoded = stringify_json_value(v)
+    std.json.Value.parse(encoded) catch {
+        std.json.Bad { .. } => fail .RuntimeError { code: 1i64, message: "failed to convert Value to JSON", trace: [] },
+    }
+}
+
 priv fn json_to_vsh(jv: std.json.Value) -> Value {
     if jv.is_null() { return Value.Null }
     if jv.as_bool() is .Some(b) { return Value.Bool(b) }

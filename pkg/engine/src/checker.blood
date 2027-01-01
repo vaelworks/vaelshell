@@ -16,6 +16,12 @@ priv struct Checker {
 
 /// Runs static / load-time checks on a parsed VaelShell program (`vsh check`).
 pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
+    check_program_with_vars(stmts, [])?
+}
+
+/// Runs static / load-time checks with additional host-injected constant names
+/// (e.g. from `RunOptions.initial_vars`).
+pub fn check_program_with_vars(stmts: Vec<Stmt>, extra_vars: Vec<str>) fails { VshError } {
     let c = Checker {
         scopes: [Map.new()],
         loop_depth: 0u64,
@@ -30,6 +36,9 @@ pub fn check_program(stmts: Vec<Stmt>) fails { VshError } {
     c.define_var("host", VarInfo { kind: .Const, assigned: true, type_hint: .None })
     c.define_var("globals", VarInfo { kind: .Const, assigned: true, type_hint: .None })
     c.define_var("builtin", VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    for extra in extra_vars {
+        c.define_var(extra.clone(), VarInfo { kind: .Const, assigned: true, type_hint: .None })
+    }
     // Pre-register top-level functions so mutual calls are known
     for s in stmts {
         match s {

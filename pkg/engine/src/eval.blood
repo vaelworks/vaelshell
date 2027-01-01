@@ -20,6 +20,11 @@ pub struct RunOptions {
     pub no_exec: bool = false,
     pub dry_run: bool = false,
     pub timeout_ms: i64 = 0i64,
+    pub max_steps: u64 = 0u64,
+    pub deny_env: bool = false,
+    pub env_override: Option<Map<str, str>> = .None,
+    pub initial_vars: Map<str, Value> = Map.new(),
+    pub virtual_modules: Map<str, str> = Map.new(),
     pub allowed_modules: Option<Vec<str>> = .None,
     pub denied_modules: Vec<str> = [],
     /// When `false`, `unprotect(...)` calls from script code fail with
@@ -56,6 +61,11 @@ pub fn RunOptions.default() -> RunOptions {
         no_exec: false,
         dry_run: false,
         timeout_ms: 0i64,
+        max_steps: 0u64,
+        deny_env: false,
+        env_override: .None,
+        initial_vars: Map.new(),
+        virtual_modules: Map.new(),
         allowed_modules: .None,
         denied_modules: [],
         allow_unprotect: true,
@@ -77,6 +87,37 @@ pub fn RunOptions.deny_modules(move opts: RunOptions, list: Vec<str>) -> RunOpti
     for p in list.clone() {
         opts.denied_modules.push(p.clone())
     }
+    opts
+}
+
+/// Returns `opts` with `deny_env` configured. When `true` and `env_override`
+/// is `.None`, host environment variables are not inherited.
+pub fn RunOptions.with_deny_env(move opts: RunOptions, deny: bool) -> RunOptions {
+    opts.deny_env = deny
+    opts
+}
+
+/// Returns `opts` with an explicit replacement environment map.
+pub fn RunOptions.with_env_override(move opts: RunOptions, env: Map<str, str>) -> RunOptions {
+    opts.env_override = .Some(env.clone())
+    opts
+}
+
+/// Returns `opts` with a deterministic statement/loop step budget (`0` = unlimited).
+pub fn RunOptions.with_max_steps(move opts: RunOptions, max_steps: u64) -> RunOptions {
+    opts.max_steps = max_steps
+    opts
+}
+
+/// Returns `opts` with a read-only host-injected constant binding.
+pub fn RunOptions.with_initial_var(move opts: RunOptions, name: str, val: Value) -> RunOptions {
+    opts.initial_vars.insert(name.clone(), val.clone())
+    opts
+}
+
+/// Returns `opts` with a host-registered virtual VaelShell module.
+pub fn RunOptions.with_virtual_module(move opts: RunOptions, name: str, src: str) -> RunOptions {
+    opts.virtual_modules.insert(name.clone(), src.clone())
     opts
 }
 
@@ -226,6 +267,9 @@ pub struct Evaluator {
     pub no_exec: bool,
     priv dry_run: bool,
     pub timeout_ms: i64,
+    priv max_steps: u64,
+    priv step_count: u64,
+    priv virtual_modules: Map<str, str>,
     priv allowed_modules: Option<Vec<str>>,
     priv denied_modules: Vec<str>,
     priv defer_frames: Vec<Vec<Value>>,
@@ -246,7 +290,11 @@ pub struct Evaluator {
 /// evaluator (see [`Evaluator.scrub_all_secrets`]).
 pub fn eval_source(src: str, opts: RunOptions) -> RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let stmts = parse_program(src)?
-    check_program(stmts)?
+    let extra_vars: Vec<str> = []
+    for k in opts.initial_vars.keys_view() {
+        extra_vars.push(k.clone())
+    }
+    check_program_with_vars(stmts, extra_vars)?
     eval_stmts_root(stmts, opts)?
 }
 
@@ -339,9 +387,23 @@ priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_p
 /// Creates a persistent `Evaluator` session for embedding or interactive REPL use.
 pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.Env } {
     let env_map: Map<str, str> = Map.new()
-    let pairs = neotales.os.env.vars_lossy()
-    for p in pairs {
-        env_map.insert(p.0.clone(), p.1.clone())
+    let isolated_env = opts.deny_env || opts.env_override.is_some()
+    match opts.env_override.clone() {
+        .Some(custom_env) => {
+            for k in custom_env.keys_view() {
+                if custom_env.lookup(k.clone()) is .Some(v) {
+                    env_map.insert(k.clone(), v.clone())
+                }
+            }
+        },
+        .None => {
+            if !opts.deny_env {
+                let pairs = neotales.os.env.vars_lossy()
+                for p in pairs {
+                    env_map.insert(p.0.clone(), p.1.clone())
+                }
+            }
+        },
     }
     let initial_cwd = if !opts.cwd.is_empty() {
         opts.cwd.clone()
@@ -353,7 +415,11 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
     env_map.insert("LAST_EXIT_CODE", "0")
     let hname = env_map.lookup("HOSTNAME")
         ?? env_map.lookup("COMPUTERNAME")
-        ?? (std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "localhost", std.Malformed { .. } => "localhost" }).trim()
+        ?? if isolated_env {
+            "localhost"
+        } else {
+            (std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "localhost", std.Malformed { .. } => "localhost" }).trim()
+        }
     let sargs: Vec<Value> = []
     for a in opts.script_args {
         sargs.push(Value.Str(a.clone()))
@@ -416,6 +482,9 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         no_exec: opts.no_exec,
         dry_run: opts.dry_run,
         timeout_ms: opts.timeout_ms,
+        max_steps: opts.max_steps,
+        step_count: 0u64,
+        virtual_modules: opts.virtual_modules.clone(),
         allowed_modules: opts.allowed_modules.clone(),
         denied_modules: opts.denied_modules.clone(),
         defer_frames: [],
@@ -441,6 +510,11 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
     ev.define_slot("IS_INTERACTIVE", Slot { kind: .Let, type_hint: .Some(.Named("bool")), value: Value.Bool(ev.is_interactive && !ev.non_interactive), assigned: true })
     ev.define_slot("SCRIPT_FILE", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(sfile), assigned: true })
     ev.define_slot("SCRIPT_DIR", Slot { kind: .Let, type_hint: .Some(.Named("string")), value: Value.Str(sdir), assigned: true })
+    for k in opts.initial_vars.keys_view() {
+        if opts.initial_vars.lookup(k.clone()) is .Some(v) {
+            ev.define_slot(k.clone(), Slot { kind: .Const, type_hint: .None, value: v.clone(), assigned: true })
+        }
+    }
     ev.sync_globals_slot()
     ev
 }
@@ -1509,7 +1583,21 @@ priv fn stmt_line(stmt: Stmt) -> u64 {
     }
 }
 
+priv fn Evaluator.tick_step(mut ev: Evaluator) fails { VshError } {
+    if ev.max_steps > 0u64 {
+        ev.step_count += 1u64
+        if ev.step_count > ev.max_steps {
+            fail .RuntimeError {
+                code: 1i64,
+                message: "sandbox: execution step budget exceeded (${ev.max_steps} steps)",
+                trace: [],
+            }
+        }
+    }
+}
+
 priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    ev.tick_step()?
     ev.current_line = stmt_line(stmt)
     match stmt {
         .VarDecl { kind, name, type_hint, init, .. } => {
@@ -1833,6 +1921,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 let last_v = Value.Void
                 let cur = lo
                 while true {
+                    ev.tick_step()?
                     let in_bounds = if inclusive { cur <= hi } else { cur < hi }
                     if !in_bounds { break }
                     ev.push_scope()
@@ -1869,6 +1958,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 let idx = 0i64
                 let last_v = Value.Void
                 for item in items {
+                    ev.tick_step()?
                     ev.push_scope()
                     if index_var is .Some(iv) {
                         ev.define_slot(iv.clone(), Slot { kind: .Let, type_hint: .None, value: Value.Long(idx), assigned: true })
@@ -1892,6 +1982,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let last_v = Value.Void
             let guard = 0u64
             while true {
+                ev.tick_step()?
                 guard += 1u64
                 if guard > 100000u64 {
                     fail .RuntimeError { code: 1i64, message: "loop iteration limit exceeded (100000)", trace: [] }
@@ -1973,6 +2064,38 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
         },
         .ImportStmt { path, version, names, line: imp_line, .. } => {
             ev.check_module_permitted(path.clone())?
+            if ev.virtual_modules.lookup(path.clone()) is .Some(vsrc) {
+                let stmts = parse_program(vsrc)?
+                let prev_file = ev.lookup_var("SCRIPT_FILE")
+                let prev_dir = ev.lookup_var("SCRIPT_DIR")
+                ev.current_line = imp_line
+                ev.push_call_frame("")
+                ev.set_script_location("<virtual:${path}>")
+                let imp_fns: Vec<str> = []
+                let imp_vars: Vec<str> = []
+                let imp_err: Option<VshError> = try {
+                    let (fns2, vars2) = ev.import_module_stmts(stmts, [], [], names)?
+                    imp_fns = fns2
+                    imp_vars = vars2
+                    Option.None
+                } catch {
+                    e => Option.Some(ev.attach_trace(e)),
+                }
+                ev.pop_call_frame()
+                ev.restore_script_location(prev_file, prev_dir)
+                if imp_err is .Some(ie) {
+                    fail ie
+                }
+                ev.loaded_modules.insert(path.clone(), LoadedModule {
+                    name: path.clone(),
+                    version: version.clone(),
+                    kind: "virtual",
+                    path: "<virtual:${path}>",
+                    functions: imp_fns,
+                    vars: imp_vars,
+                })
+                return .Normal(Value.Void)
+            }
             if all_os_modules().contains(path.clone()) && path != "std/keychain" {
                 if !version.is_empty() && !semver_satisfies_range(engine_semver(), version)? {
                     fail .RuntimeError {
