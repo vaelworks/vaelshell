@@ -4,10 +4,10 @@ namespace vaelshell.engine
 //
 // Checksums delegate to `std.crypto` (md5/sha1/sha256/sha384/sha512/sha3-*
 // and shake) plus `std.hash` (blake2b/blake2s/blake3) — every digest
-// algorithm Blood 0.0.28 exposes. Archives use the native Blood `zip`,
+// algorithm Blood 0.0.29 exposes. Archives use the native Blood `zip`,
 // `tar`, and `xz` packages plus `std.compress` gzip/zstd, so they behave
 // identically on Linux (glibc and static musl), macOS, and Windows with no
-// external tools. The one exception is bzip2: Blood 0.0.28 ships no pure
+// external tools. The one exception is bzip2: Blood 0.0.29 ships no pure
 // bzip2 codec, so `.tar.bz2`/`.tbz2` delegates to an external `tar -cjf` /
 // `tar -xjf` (after the same in-process path-traversal inspection of the
 // entry list). `http-download` uses the native `http.Client` (over
@@ -616,7 +616,12 @@ priv fn ca_strip_components(path: str, strip: u64) -> Option<str> {
 }
 
 priv fn ca_parse_zip(op: str, data: Vec<u8>) -> Vec<CaEntry> fails { VshError } {
-    let arch_opt: Option<zip.Archive> = try { Option.Some(zip.Archive.from_bytes(data.clone())?) } catch {
+    // Blood 0.0.29's zip reader validates entry paths by default
+    // (`Options.validate_paths`); parse raw here (like `tar.Options.raw()`
+    // below) so this module's own per-entry traversal/link inspection in
+    // the extract path can reject unsafe entries with a precise message
+    // before anything is written.
+    let arch_opt: Option<zip.Archive> = try { Option.Some(zip.Archive.from_bytes_with(data.clone(), zip.Options { validate_paths: false })?) } catch {
         zip.Error.Truncated | zip.Error.Malformed | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => Option.None,
     }
     let arch = match arch_opt {

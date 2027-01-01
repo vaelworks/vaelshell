@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.29"
   BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
   ZIG_VERSION: "0.17.1"
   ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
@@ -40,7 +40,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang
           fi
           clang --version
-      - name: Install pinned Blood v0.0.28
+      - name: Install pinned Blood v0.0.29
         shell: bash
         run: |
           set -euo pipefail
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version | tee "$RUNNER_TEMP/blood-version.txt"
-          grep -Eq '^blood[[:space:]]+0\.0\.28([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.29([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
       - name: Fetch Blood packages
         shell: bash
         run: blood pkg fetch
@@ -119,7 +119,7 @@ jobs:
           fi
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
           "$ZIG_DIR/zig" version
-      - name: Install pinned Blood v0.0.28
+      - name: Install pinned Blood v0.0.29
         shell: bash
         run: |
           set -euo pipefail
@@ -134,9 +134,8 @@ jobs:
       - name: Fetch Blood packages
         shell: bash
         run: blood pkg fetch
-      # eng/build-target.sh routes vaelshell.cli.main by slug: AWS-LC
-      # (crypto.awslc + tls.awslc) for linux-amd64-gnu, and the Unaudited
-      # entrypoint (crypto.Unaudited + tls.Unaudited) for linux-amd64-musl.
+      # vaelshell.cli.main uses AWS-LC (neotales.crypto.awslc +
+      # neotales.tls.awslc) on every target, including linux-amd64-musl.
       - name: Cross-build vsh and vsh-e2e (${{ matrix.slug }})
         shell: bash
         run: |

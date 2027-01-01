@@ -1,9 +1,9 @@
 namespace vaelshell.cli_unaudited
 
 // Unaudited entrypoint: provides `crypto.Unaudited` + `tls.Unaudited`
-// (pure-Blood, early pre-alpha) for the three targets without AWS-LC
-// prebuilt archives in Blood 0.0.28 (linux-amd64-musl, linux-arm64-musl,
-// windows-arm64). `eng/build-target.sh` routes those targets here.
+// (pure-Blood, early pre-alpha). This remains a clean optional
+// unaudited entrypoint; the default `vaelshell.cli.main` now uses
+// AWS-LC on all targets (including musl and windows-arm64).
 pub fn main() -> u8 {
     provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), neotales.os.Sys, neotales.linux.libsecret.Sys, neotales.linux.libsecret.SecretStore.Live, neotales.os.keyring.Keyring.Auto, neotales.win.reg.Sys, neotales.win.reg.RegStore.Live, neotales.win.acl.Sys, neotales.win.acl.Acl.Live, neotales.win.scheduler.TaskScheduler.Live, neotales.win.accounts.Sys, neotales.win.accounts.AccountStore.Live, neotales.win.service.Sys, neotales.win.service.ServiceManager.Live, neotales.win.cred.Sys, neotales.win.cred.WinCredStore.Live, neotales.darwin.keychain.Sys, neotales.darwin.keychain.KeychainStore.Live, neotales.linux.mounts.Mounts.Live, neotales.darwin.launchd.Launchd.Live, vaelshell.engine.WinEnvBroadcast } {
         let args = std.os.args()

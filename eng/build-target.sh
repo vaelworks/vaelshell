@@ -16,7 +16,7 @@
 # are accepted as aliases.
 #
 # Native C FFI wiring: `blood build --emit ir` writes MANIFEST.txt with
-# (blood 0.0.28, verified against vaelshell.cli.main):
+# (blood 0.0.29, verified against vaelshell.cli.main):
 #   cflags: <flags for the .ll shards>
 #   native-cflags: <flags for the next native-src>   (repeated per source)
 #   native-src: native/pNNNN/c/<file>.c <size> <blake3>
@@ -26,9 +26,10 @@
 # Windows, keeping each source's own native-cflags) and links the objects
 # alongside the IR shard objects. `native-inc:` / `native-lib:` /
 # `native-cflag:` lines are also honored if a future manifest emits them.
-# AWS-LC archives (crypto.awslc/tls.awslc) are not listed in the 0.0.28
-# manifest; they are resolved from the Blood package cache (see
-# ARCHIVE_LIBS below) and linked when present for the target.
+# AWS-LC archives (neotales.crypto.awslc/neotales.tls.awslc) are not
+# listed in the 0.0.29 manifest; they are resolved from the Blood
+# package cache (see ARCHIVE_LIBS below) and linked when present for
+# the target.
 #
 # Usage:
 #   ./eng/build-target.sh <slug> <entry> <output-path>
@@ -110,23 +111,14 @@ case "$SLUG" in
 esac
 
 # Crypto/TLS backend routing: `vaelshell.cli.main` provides AWS-LC
-# (`crypto.awslc` + `tls.awslc`), whose prebuilt archives cover only
-# linux-amd64-gnu, linux-arm64-gnu, darwin-amd64, darwin-arm64 and
-# windows-amd64. The three targets without an AWS-LC archive
-# (linux-amd64-musl, linux-arm64-musl, windows-arm64) automatically build
-# the Unaudited entrypoint (`crypto.Unaudited` + `tls.Unaudited`, pure
-# Blood) instead.
+# (`neotales.crypto.awslc` + `neotales.tls.awslc`, pinned
+# `neotales/awslc` v5.19.0-1 static archives) on all eight targets,
+# including linux-amd64-musl, linux-arm64-musl and windows-arm64.
+# `vaelshell.cli_unaudited.main` remains a clean optional pure-Blood
+# unaudited entrypoint and is built only when explicitly requested.
 case "$ENTRY" in
   vaelshell.cli.main)
-    case "$SLUG" in
-      linux-amd64-musl|linux-arm64-musl|windows-arm64)
-        echo "==> [$SLUG] crypto/TLS backend: Unaudited (pure Blood; no AWS-LC prebuilt archive for this target) - building vaelshell.cli_unaudited.main instead of vaelshell.cli.main"
-        ENTRY="vaelshell.cli_unaudited.main"
-        ;;
-      *)
-        echo "==> [$SLUG] crypto/TLS backend: AWS-LC (crypto.awslc + tls.awslc) via $ENTRY"
-        ;;
-    esac
+    echo "==> [$SLUG] crypto/TLS backend: AWS-LC (neotales.crypto.awslc + neotales.tls.awslc) via $ENTRY"
     ;;
 esac
 
@@ -195,20 +187,28 @@ for inc in "${NATIVE_INCS[@]:-}"; do
   [ -n "$inc" ] && INC_FLAGS+=("-I$inc")
 done
 
-# AWS-LC static archives (`crypto.awslc` / `tls.awslc`): Blood 0.0.28's
-# emit-ir MANIFEST.txt does not list archive libs, but `blood build
-# --emit ir` extracts them into the package cache
+# AWS-LC static archives (`neotales.crypto.awslc` /
+# `neotales.tls.awslc`, pinned `neotales/awslc` v5.19.0-1): Blood
+# 0.0.29's emit-ir MANIFEST.txt does not list archive libs, but
+# `blood build --emit ir` extracts them into the package cache
 # ($BLOOD_PKG_CACHE/native/<archive-sha256>/lib/*.a|*.lib, keyed by the
 # sha256 in each package's Ffi.archives). Resolve the archive for this
-# target from the cached `crypto.awslc` package.blood (tls.awslc pins the
-# same archive file) and link its libs; empty for non-AWS-LC entries.
+# target from the cached `neotales.crypto.awslc` package.blood
+# (neotales.tls.awslc pins the same archive files) and link its libs;
+# empty for non-AWS-LC entries. The v0.0.7 `Ffi.archives` target names
+# mix spellings: GNU Linux uses `linux-x64`/`linux-arm64`, musl uses
+# the full triples `x86_64-unknown-linux-musl` /
+# `aarch64-unknown-linux-musl`, and Windows arm64 is `windows-arm64`.
 ARCHIVE_LIBS=()
 case "$TRIPLE" in
-  x86_64-unknown-linux-*) ARCHIVE_TARGET="linux-x64" ;;
-  aarch64-unknown-linux-*) ARCHIVE_TARGET="linux-arm64" ;;
+  x86_64-unknown-linux-musl) ARCHIVE_TARGET="x86_64-unknown-linux-musl" ;;
+  aarch64-unknown-linux-musl) ARCHIVE_TARGET="aarch64-unknown-linux-musl" ;;
+  x86_64-unknown-linux-gnu) ARCHIVE_TARGET="linux-x64" ;;
+  aarch64-unknown-linux-gnu) ARCHIVE_TARGET="linux-arm64" ;;
   x86_64-apple-darwin) ARCHIVE_TARGET="macos-x64" ;;
   aarch64-apple-darwin) ARCHIVE_TARGET="macos-arm64" ;;
   x86_64-pc-windows-msvc) ARCHIVE_TARGET="windows-x64" ;;
+  aarch64-pc-windows-msvc) ARCHIVE_TARGET="windows-arm64" ;;
   *) ARCHIVE_TARGET="" ;;
 esac
 if [ -n "$ARCHIVE_TARGET" ] && [ "$ENTRY" = "vaelshell.cli.main" ]; then
@@ -216,7 +216,7 @@ if [ -n "$ARCHIVE_TARGET" ] && [ "$ENTRY" = "vaelshell.cli.main" ]; then
   AW_SHIFT_BLOOD=""
   for cand in "$BLOOD_PKG_CACHE_DIR"/*/package.blood; do
     [ -f "$cand" ] || continue
-    if grep -q 'name: "crypto.awslc"' "$cand" 2>/dev/null; then
+    if grep -q 'name: "neotales.crypto.awslc"' "$cand" 2>/dev/null; then
       AW_SHIFT_BLOOD="$cand"
       break
     fi

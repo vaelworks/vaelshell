@@ -1,12 +1,13 @@
 namespace vaelshell.cli
 
-// AWS-LC entrypoint: provides `crypto.awslc` + `tls.awslc` (early, unaudited
-// bindings over pinned AWS-LC archives) for the five targets with prebuilt
-// archives (linux-amd64-gnu, linux-arm64-gnu, darwin-amd64, darwin-arm64,
-// windows-amd64). The musl / windows-arm64 targets use
-// `vaelshell.cli_unaudited.main` instead (see `eng/build-target.sh`).
+// AWS-LC entrypoint: provides `neotales.crypto.awslc` +
+// `neotales.tls.awslc` (early, unaudited bindings over pinned
+// `neotales/awslc` v5.19.0-1 static archives) for all eight release
+// targets, including the musl and windows-arm64 targets. A clean
+// optional pure-Blood unaudited entrypoint remains available as
+// `vaelshell.cli_unaudited.main`.
 pub fn main() -> u8 {
-    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), neotales.os.Sys, neotales.linux.libsecret.Sys, neotales.linux.libsecret.SecretStore.Live, neotales.os.keyring.Keyring.Auto, neotales.win.reg.Sys, neotales.win.reg.RegStore.Live, neotales.win.acl.Sys, neotales.win.acl.Acl.Live, neotales.win.scheduler.TaskScheduler.Live, neotales.win.accounts.Sys, neotales.win.accounts.AccountStore.Live, neotales.win.service.Sys, neotales.win.service.ServiceManager.Live, neotales.win.cred.Sys, neotales.win.cred.WinCredStore.Live, neotales.darwin.keychain.Sys, neotales.darwin.keychain.KeychainStore.Live, neotales.linux.mounts.Mounts.Live, neotales.darwin.launchd.Launchd.Live, vaelshell.engine.WinEnvBroadcast } {
+    provide { std.sys.Host, neotales.crypto.awslc.Sys, neotales.crypto.awslc.Live, neotales.tls.awslc.Sys, neotales.tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), neotales.os.Sys, neotales.linux.libsecret.Sys, neotales.linux.libsecret.SecretStore.Live, neotales.os.keyring.Keyring.Auto, neotales.win.reg.Sys, neotales.win.reg.RegStore.Live, neotales.win.acl.Sys, neotales.win.acl.Acl.Live, neotales.win.scheduler.TaskScheduler.Live, neotales.win.accounts.Sys, neotales.win.accounts.AccountStore.Live, neotales.win.service.Sys, neotales.win.service.ServiceManager.Live, neotales.win.cred.Sys, neotales.win.cred.WinCredStore.Live, neotales.darwin.keychain.Sys, neotales.darwin.keychain.KeychainStore.Live, neotales.linux.mounts.Mounts.Live, neotales.darwin.launchd.Launchd.Live, vaelshell.engine.WinEnvBroadcast } {
         let args = std.os.args()
         vaelshell.cli_core.run_cli(args)
     }

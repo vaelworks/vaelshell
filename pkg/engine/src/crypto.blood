@@ -1,14 +1,14 @@
 namespace vaelshell.engine
 
-// Backend note (Blood 0.0.28): hybrid design. HMAC-SHA256, PBKDF2-HMAC-SHA256
+// Backend note (Blood 0.0.29): hybrid design. HMAC-SHA256, PBKDF2-HMAC-SHA256
 // and AES-256-GCM route through the swappable `crypto.Crypto` service
 // (`crypto.Crypto.hmac_sha256`, `crypto.Crypto.pbkdf2_sha256_into`,
 // `crypto.Crypto.aes_gcm_seal_into`, `crypto.Crypto.aes_gcm_open_into`),
-// provided at the entrypoints by `crypto.awslc` (AWS-LC) for the five
-// glibc/macOS/Windows-x64 targets and by the pure-Blood `crypto.Unaudited`
-// layer for the musl and windows-arm64 targets that have no AWS-LC prebuilt
-// archive. SHA-256 digest and HKDF-SHA256 stay on `std.crypto`, because
-// `crypto.Crypto` exposes no digest or HKDF op in 0.0.28. Both backends are
+// provided at the entrypoints by `neotales.crypto.awslc` (AWS-LC) on
+// all eight targets (the pure-Blood `crypto.Unaudited` layer remains
+// available via the optional `vaelshell.cli_unaudited.main`
+// entrypoint). SHA-256 digest and HKDF-SHA256 stay on `std.crypto`, because
+// `crypto.Crypto` exposes no digest or HKDF op in 0.0.29. Both backends are
 // early pre-alpha and unaudited.
 /// Computes the raw 32-byte SHA-256 digest of `bytes` by delegating to
 /// `std.crypto.sha256`; used to fingerprint directory-scoped `.vshrc`
@@ -91,7 +91,7 @@ priv fn bytes_concat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
 /// failure (this wrapper stays infallible, as before).
 pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> needs { crypto.Crypto } {
     let mac: [u8; 32] = try { crypto.Crypto.hmac_sha256(key.clone(), data.clone())? } catch {
-        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => return [],
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKey | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => return [],
     }
     let out: Vec<u8> = []
     for i in 0..32u64 {
@@ -113,7 +113,7 @@ pub fn pbkdf2_hmac_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u32, dk_
     let rounds: u32 = if iterations == 0u32 { 1u32 } else { iterations }
     let out: Vec<u8> = Vec.zeroed_u8(dk_len)
     let derived = try { crypto.Crypto.pbkdf2_sha256_into(password.clone(), salt.clone(), rounds, mut out)?; true } catch {
-        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKey | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if derived {
         out
@@ -180,7 +180,7 @@ pub fn aes256_gcm_encrypt(key32: Vec<u8>, nonce12: Vec<u8>, aad: Vec<u8>, plaint
     let nonce = nonce12_array(nonce12.clone())
     let out: Vec<u8> = []
     let sealed = try { crypto.Crypto.aes_gcm_seal_into(key32.clone(), nonce, aad.clone(), plaintext.clone(), mut out)?; true } catch {
-        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKey | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if !sealed {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: encryption failed", trace: [] }
@@ -206,7 +206,7 @@ pub fn aes256_gcm_decrypt(key32: Vec<u8>, nonce12: Vec<u8>, aad: Vec<u8>, ct_and
     let nonce = nonce12_array(nonce12.clone())
     let out: Vec<u8> = []
     let opened = try { crypto.Crypto.aes_gcm_open_into(key32.clone(), nonce, aad.clone(), ct_and_tag.clone(), mut out)?; true } catch {
-        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKey | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if !opened {
         fail .RuntimeError { code: 1i64, message: "aes-256-gcm: authentication failed", trace: [] }
