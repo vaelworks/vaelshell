@@ -123,6 +123,12 @@ pub enum Stmt {
     },
     ExportStmt {
         name: str,
+        /// Whether this is `export encrypted secret NAME = <base64-VSHP>`:
+        /// the value is an already-encrypted VSHP envelope (raw base64,
+        /// `"vshp1:<base64>"`, or `"vsh:enc:v1:<base64>"`) that is
+        /// validated and stored without re-encrypting, instead of a
+        /// plaintext value to encrypt (`export secret`) or store as-is.
+        encrypted_secret: bool,
         value: Expr,
         line: u64,
         col: u64,

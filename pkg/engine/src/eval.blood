@@ -1275,26 +1275,37 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             }
             .Normal(Value.Void)
         },
-        .ExportStmt { name, value, .. } => {
+        .ExportStmt { name, value, encrypted_secret, .. } => {
             let val = ev.eval_expr(value, .None)?
-            match val.clone() {
-                .Str(s) => {
-                    match protected_to_secret_env_value(val.clone()) {
-                        .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
-                        .None => { ev.env_vars.insert(name.clone(), s.clone()) },
-                    }
-                },
-                .Secret { .. } => {
-                    let stored = ev.secret_env_store_value(val.clone(), .None)?
-                    ev.env_vars.insert(name.clone(), stored.clone())
-                },
-                .Binary(b) => {
-                    match protected_to_secret_env_value(val.clone()) {
-                        .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
-                        .None => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
-                    }
-                },
-                _ => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
+            if encrypted_secret {
+                // `export encrypted secret NAME = <expr>`: the value is
+                // already a VSHP envelope (raw base64, `vshp1:...`, or
+                // `vsh:enc:v1:...`); validate and store it normalized
+                // without re-encrypting.
+                match normalize_encrypted_secret_value(val.clone()) {
+                    .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                    .None => fail .RuntimeError { code: 1i64, message: "export encrypted secret: invalid encrypted secret (expected base64 VSHP envelope)", trace: [] },
+                }
+            } else {
+                match val.clone() {
+                    .Str(s) => {
+                        match protected_to_secret_env_value(val.clone()) {
+                            .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                            .None => { ev.env_vars.insert(name.clone(), s.clone()) },
+                        }
+                    },
+                    .Secret { .. } => {
+                        let stored = ev.secret_env_store_value(val.clone(), .None)?
+                        ev.env_vars.insert(name.clone(), stored.clone())
+                    },
+                    .Binary(b) => {
+                        match protected_to_secret_env_value(val.clone()) {
+                            .Some(stored) => { ev.env_vars.insert(name.clone(), stored.clone()) },
+                            .None => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
+                        }
+                    },
+                    _ => fail .RuntimeError { code: 1i64, message: "export '${name}' only accepts string values, got ${Value.type_name(val)}", trace: [] },
+                }
             }
             .Normal(Value.Void)
         },
@@ -2919,6 +2930,55 @@ pub fn Evaluator.secret_env_store_value(ev: Evaluator, v: Value, key_opt: Option
     }
 }
 
+/// Parses dotenv text into a flat record honoring the `# vsh:secret`
+/// and `# vsh:encrypted secret` comment directives (the `dotenv-parse`
+/// / `parse-dotenv` implementation): a directive applies to the next
+/// assignment only — ordinary comments in between leave it pending, a
+/// blank line clears it. `# vsh:secret` encrypts the plaintext value
+/// and yields a masked `Value.Secret` wrapping the ciphertext;
+/// `# vsh:encrypted secret` validates the already-encrypted VSHP
+/// envelope (raw base64 or `vsh:enc:v1:` form) and yields it masked
+/// without re-encrypting, failing clearly when malformed. Values
+/// already in `vsh:enc:v1:` form are masked the same way.
+pub fn Evaluator.parse_dotenv_with_directives(ev: Evaluator, text: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    let doc = neotales.dotenv.Document.parse(text)
+    let root: Map<str, Value> = Map.new()
+    let pending_directive = DotenvSecretDirective.Plain
+    for node in doc.nodes() {
+        match node {
+            neotales.dotenv.Node.Comment { text: ctext, .. } => {
+                match dotenv_secret_directive_of_comment(ctext.clone()) {
+                    .Some(d) => { pending_directive = d },
+                    .None => (),
+                }
+            },
+            neotales.dotenv.Node.Blank { .. } => {
+                pending_directive = DotenvSecretDirective.Plain
+            },
+            neotales.dotenv.Node.Variable(a) => {
+                match pending_directive {
+                    DotenvSecretDirective.Secret => {
+                        let stored = ev.secret_env_store_value(Value.Str(a.value.clone()), .None)?
+                        root.insert(a.key.clone(), masked_env_value(stored.clone()))
+                    },
+                    DotenvSecretDirective.EncryptedSecret => {
+                        match normalize_encrypted_secret_text(a.value.clone()) {
+                            .Some(stored) => { root.insert(a.key.clone(), masked_env_value(stored.clone())) },
+                            .None => fail .RuntimeError { code: 1i64, message: "dotenv: invalid encrypted secret for '${a.key}' (expected base64 VSHP envelope)", trace: [] },
+                        }
+                    },
+                    DotenvSecretDirective.Plain => {
+                        root.insert(a.key.clone(), masked_env_value(a.value.clone()))
+                    },
+                }
+                pending_directive = DotenvSecretDirective.Plain
+            },
+            neotales.dotenv.Node.Invalid(_) => (),
+        }
+    }
+    Value.Record(root)
+}
+
 /// Converts a value being stored via plain `env-set` into its storage
 /// string: `secret` values and already-protected values
 /// (`"vshp1:..."`, `vsh:enc:v1:...`, VSHP binary) are stored encrypted
@@ -3464,7 +3524,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         if fmt == "csv" || fmt == "tsv" {
             return parse_dsv_value(txt, csv_opts)?
         }
-        return eval_parse_format(fmt, txt)?
+        return eval_parse_format(ev, fmt, txt)?
     }
     if is_format_stringify_builtin(name.clone()) {
         let fmt = format_stringify_name_of(name.clone()) ?? ""
@@ -5741,14 +5801,49 @@ priv fn Evaluator.try_core_builtin(mut ev: Evaluator, name: str, args: Vec<str>,
     if name == "dotenv" {
         let file = if !args.is_empty() { args[0].clone() } else { ".env" }
         let resolved = resolve_path(ev.cwd, file)
+        ev.sandbox_check_read(resolved.clone())?
         let txt = std.sys.Fs.read_text(resolved) catch {
             std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "dotenv: cannot read '${resolved}'", trace: [] },
             std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "dotenv: invalid UTF-8 in '${resolved}'", trace: [] },
         }
+        // Walk the document nodes in order so the `# vsh:secret` and
+        // `# vsh:encrypted secret` comment directives apply to the
+        // next assignment: a directive stays pending across ordinary
+        // comments, a blank line clears it, and applying it (or any
+        // assignment) consumes it.
         let doc = neotales.dotenv.Document.parse(txt)
-        let entries = doc.entries()
-        for ent in entries {
-            ev.env_vars.insert(ent.0.clone(), ent.1.clone())
+        let pending_directive = DotenvSecretDirective.Plain
+        for node in doc.nodes() {
+            match node {
+                neotales.dotenv.Node.Comment { text: ctext, .. } => {
+                    match dotenv_secret_directive_of_comment(ctext.clone()) {
+                        .Some(d) => { pending_directive = d },
+                        .None => (),
+                    }
+                },
+                neotales.dotenv.Node.Blank { .. } => {
+                    pending_directive = DotenvSecretDirective.Plain
+                },
+                neotales.dotenv.Node.Variable(a) => {
+                    match pending_directive {
+                        DotenvSecretDirective.Secret => {
+                            let stored = ev.secret_env_store_value(Value.Str(a.value.clone()), .None)?
+                            ev.env_vars.insert(a.key.clone(), stored.clone())
+                        },
+                        DotenvSecretDirective.EncryptedSecret => {
+                            match normalize_encrypted_secret_text(a.value.clone()) {
+                                .Some(stored) => { ev.env_vars.insert(a.key.clone(), stored.clone()) },
+                                .None => fail .RuntimeError { code: 1i64, message: "dotenv: invalid encrypted secret for '${a.key}' (expected base64 VSHP envelope)", trace: [] },
+                            }
+                        },
+                        DotenvSecretDirective.Plain => {
+                            ev.env_vars.insert(a.key.clone(), a.value.clone())
+                        },
+                    }
+                    pending_directive = DotenvSecretDirective.Plain
+                },
+                neotales.dotenv.Node.Invalid(_) => (),
+            }
         }
         return .Some(Value.Void)
     }
@@ -7202,7 +7297,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
             let d = delim_opt ?? def_d
             return .Some(parse_dsv_value(txt, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })?)
         }
-        return .Some(eval_parse_format(fmt, txt)?)
+        return .Some(eval_parse_format(ev, fmt, txt)?)
     }
 
     if is_format_parse_builtin(name.clone()) {
@@ -7218,7 +7313,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
             let d = delim_opt ?? def_d
             return .Some(parse_dsv_value(txt, CsvOptions { delimiter: d, has_headers: !no_headers_flag, columns: columns_opt })?)
         }
-        return .Some(eval_parse_format(fmt, txt)?)
+        return .Some(eval_parse_format(ev, fmt, txt)?)
     }
 
     if name == "emit" {
@@ -8118,12 +8213,12 @@ pub fn is_format_stringify_builtin(name: str) -> bool {
     format_stringify_name_of(name.clone()).is_some()
 }
 
-priv fn eval_parse_format(fmt: str, text: str) -> Value fails { VshError } {
+priv fn eval_parse_format(ev: Evaluator, fmt: str, text: str) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     if fmt == "json" { return parse_json_value(text)? }
     if fmt == "yaml" { return parse_yaml_value(text)? }
     if fmt == "toml" { return parse_toml_value(text)? }
     if fmt == "ini" { return parse_ini_value(text) }
-    if fmt == "dotenv" { return parse_dotenv_value(text) }
+    if fmt == "dotenv" { return ev.parse_dotenv_with_directives(text)? }
     if fmt == "semver" { return parse_semver_value(text)? }
     fail .RuntimeError { code: 1i64, message: "unknown parse format '${fmt}' (expected json, yaml, toml, ini, csv, tsv, dotenv, or semver)", trace: [] }
 }

@@ -359,9 +359,22 @@ priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
     // `export secret NAME = "value"`: the `secret` marker wraps the
     // value in `secret(...)` so the evaluator stores it encrypted
     // (`vsh:enc:v1:...`) instead of as plaintext.
+    // `export encrypted secret NAME = <base64-VSHP>`: the value is
+    // already an encrypted VSHP envelope; the evaluator validates it
+    // and stores it normalized, without re-encrypting.
     let is_secret_export = false
+    let is_encrypted_secret_export = false
     let export_name = name.text.clone()
-    if name.text == "secret" && p.peek().kind == .Ident {
+    if name.text == "encrypted" && p.peek().kind == .Ident {
+        // `name` already consumed the `encrypted` marker itself.
+        let secret_word = p.advance()
+        if secret_word.text != "secret" {
+            fail .ParseError { line: secret_word.line, col: secret_word.col, message: "expected 'secret' after 'export encrypted'" }
+        }
+        let real_name = p.expect(.Ident, "expected environment variable name after 'export encrypted secret'")?
+        export_name = real_name.text.clone()
+        is_encrypted_secret_export = true
+    } else if name.text == "secret" && p.peek().kind == .Ident {
         // `name` already consumed the `secret` marker itself.
         let real_name = p.advance()
         export_name = real_name.text.clone()
@@ -378,7 +391,7 @@ priv fn Parser.parse_export(mut p: Parser) -> Stmt fails { VshError } {
     } else {
         raw_val.clone()
     }
-    Stmt.ExportStmt { name: export_name.clone(), value: val, line: kw.line, col: kw.col }
+    Stmt.ExportStmt { name: export_name.clone(), encrypted_secret: is_encrypted_secret_export, value: val, line: kw.line, col: kw.col }
 }
 
 priv fn Parser.parse_unset(mut p: Parser) -> Stmt fails { VshError } {

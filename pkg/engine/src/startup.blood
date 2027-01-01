@@ -851,7 +851,7 @@ priv fn dir_rc_stmt_fp(stmt: Stmt) -> str {
         .VarDecl { kind, name, type_hint, init, .. } => "${dir_rc_decl_kind_fp(kind)} ${name}:${dir_rc_type_fp(type_hint)}=${dir_rc_opt_expr_fp(init)};",
         .DestructureDecl { kind, fields, init, .. } => "${dir_rc_decl_kind_fp(kind)} {${std.text.join(fields.clone(), ",")}}=${dir_rc_expr_fp(init)};",
         .Assign { target, op, value, .. } => "${dir_rc_target_fp(target)} ${dir_rc_assign_op_fp(op)} ${dir_rc_expr_fp(value)};",
-        .ExportStmt { name, value, .. } => "export ${name}=${dir_rc_expr_fp(value)};",
+        .ExportStmt { name, value, encrypted_secret, .. } => if encrypted_secret { "export encrypted secret ${name}=${dir_rc_expr_fp(value)};" } else { "export ${name}=${dir_rc_expr_fp(value)};" },
         .ExportDecl { decl, .. } => "export(${dir_rc_stmt_fp(decl.get())});",
         .UnsetStmt { name, .. } => "unset ${name};",
         .Typedef { name, fields, .. } => {

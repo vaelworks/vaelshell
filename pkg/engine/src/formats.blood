@@ -527,11 +527,29 @@ pub fn stringify_ini_value(v: Value) -> str {
 /// and `#` comments are skipped, an optional `export ` prefix is stripped,
 /// and surrounding single/double quotes are removed (double-quoted values
 /// also unescape `\n`, `\r`, and `\\`).
+///
+/// The `# vsh:secret` and `# vsh:encrypted secret` comment directives
+/// apply to the next assignment (a blank line clears a pending
+/// directive): encrypted-secret values are validated and returned as
+/// masked `Value.Secret`s wrapping the `vsh:enc:v1:` storage form, and
+/// values already in that form are masked too. This pure parser cannot
+/// encrypt plaintext itself, so a `# vsh:secret` value is returned as a
+/// masked `Value.Secret` wrapping the plaintext; the evaluator's
+/// `dotenv` / `dotenv-parse` builtins encrypt it properly.
 pub fn parse_dotenv_value(text: str) -> Value {
     let root: Map<str, Value> = Map.new()
+    let pending_directive = DotenvSecretDirective.Plain
     for raw_line in text.lines() {
         let line = raw_line.trim()
-        if line.is_empty() || line.starts_with("#") {
+        if line.is_empty() {
+            pending_directive = DotenvSecretDirective.Plain
+            continue
+        }
+        if line.starts_with("#") {
+            match dotenv_secret_directive_of_comment(line.clone()) {
+                .Some(d) => { pending_directive = d },
+                .None => (),
+            }
             continue
         }
         if line.starts_with("export ") {
@@ -581,7 +599,20 @@ pub fn parse_dotenv_value(text: str) -> Value {
                 let cut = v_raw.find(" #") catch { NotFound { .. } => v_raw.len() }
                 v_raw[0u64..cut].clone().trim()
             }
-            root.insert(k, Value.Str(v_str))
+            let stored_val = match pending_directive {
+                DotenvSecretDirective.Secret => {
+                    Value.Secret { bytes: std.bytes.of_str(v_str.clone()), is_string: true }
+                },
+                DotenvSecretDirective.EncryptedSecret => {
+                    match normalize_encrypted_secret_text(v_str.clone()) {
+                        .Some(stored) => masked_env_value(stored.clone()),
+                        .None => Value.Str(v_str.clone()),
+                    }
+                },
+                DotenvSecretDirective.Plain => masked_env_value(v_str.clone()),
+            }
+            root.insert(k, stored_val)
+            pending_directive = DotenvSecretDirective.Plain
         }
     }
     Value.Record(root)
@@ -601,7 +632,12 @@ priv fn dotenv_needs_quote(s: str) -> bool {
 }
 
 /// Serializes a record as dotenv (`KEY=value`) lines, quoting values that
-/// contain whitespace, `#`, `=`, quotes, or newlines.
+/// contain whitespace, `#`, `=`, quotes, or newlines. A `Value.Secret`
+/// wrapping an encrypted-env value (`"vsh:enc:v1:<base64-VSHP>"`) is
+/// emitted as a `# vsh:encrypted secret` directive plus the raw base64
+/// envelope, so the output round-trips through `dotenv` /
+/// `dotenv-parse` without ever printing plaintext or ciphertext forms
+/// a loader would mistake for plaintext.
 pub fn stringify_dotenv_value(v: Value) -> str {
     let out = std.bytes.Bytes.new()
     match v {
@@ -609,6 +645,22 @@ pub fn stringify_dotenv_value(v: Value) -> str {
             let keys = m.keys_view()
             for k in keys {
                 let val = m.lookup(k) ?? Value.Null
+                let encrypted_b64: Option<str> = match val.clone() {
+                    .Secret { bytes, is_string: true } => {
+                        match normalize_encrypted_secret_text(std.text.from_utf8_lossy(bytes.clone())) {
+                            .Some(stored) => .Some(stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()),
+                            .None => .None,
+                        }
+                    },
+                    _ => .None,
+                }
+                match encrypted_b64 {
+                    .Some(b64) => {
+                        out.push_str("# vsh:encrypted secret\n${k}=\"${b64}\"\n")
+                        continue
+                    },
+                    .None => (),
+                }
                 let text = Value.to_text(val)
                 if dotenv_needs_quote(text.clone()) {
                     let esc = std.bytes.Bytes.new()

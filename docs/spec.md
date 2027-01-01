@@ -489,7 +489,7 @@ Standard library modules are imported with `import std/<name>`:
 - **`std/toml`:** `toml-parse` / `parse toml`, `toml-stringify` / `emit toml` (aliases: `parse-toml`, `emit-toml`, `to-toml`)
 - **`std/ini`:** `ini-parse` / `parse ini`, `ini-stringify` / `emit ini` (aliases: `parse-ini`, `emit-ini`, `to-ini`)
 - **`std/csv`:** canonical `csv-parse`/`csv-stringify` and `tsv-parse`/`tsv-stringify` (`tsv` is also importable from `std/csv`; aliases: `parse-csv`, `emit-csv`, `to-csv`, `parse-tsv`, `emit-tsv`, `to-tsv`; `--no-headers`, `--columns`, `--delimiter`)
-- **`std/dotenv`:** `dotenv-parse` / `dotenv-stringify` (aliases: `parse-dotenv`, `emit-dotenv`, `to-dotenv`) — flat `KEY=value` records; `export ` prefixes, comments, and quoted values handled; stringify quotes values containing whitespace/`#`/`=`/quotes/newlines
+- **`std/dotenv`:** `dotenv-parse` / `dotenv-stringify` (aliases: `parse-dotenv`, `emit-dotenv`, `to-dotenv`) — flat `KEY=value` records; `export ` prefixes, comments, and quoted values handled; stringify quotes values containing whitespace/`#`/`=`/quotes/newlines; the `# vsh:secret` / `# vsh:encrypted secret` comment directives are honored (see §8.2), and stringify emits encrypted values back in that directive form
 - **`std/semver`:** `parse-semver`, `emit-semver`, `bump-semver`, `semver-satisfies` (SemVer range matching: exact, `^`, `~`, `>=`/`<=`/`>`/`<`/`!=`/`=`, wildcards `1.x`/`1.2.*`/`*`, hyphen ranges, AND comparators, and `||` OR branches)
 - **`std/ansi`:** `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`, `gray`, `bold`, `dim`, `italic`, `underline`, `rgb-ansi`, `hex-ansi`, `style({ underline, bold, color, bg })` (returns a reusable style function), `emit-code` (`--color`, `--hex`, `--rgb`, `--font-style`), and terminal color capability detection: `is-color-enabled`, `color-mode` (`"none"`, `"8"`, `"16"`, `"256"`, `"truecolor"`), `color-support` (record with `enabled`, `mode`, `level`, `has8`, `has16`, `has256`, `truecolor`), and `set-color-mode` (`"auto"`, `"off"`, `"none"`, `"on"`, `"8"`, `"16"`, `"256"`, `"truecolor"`)
 - **`std/log`:** Color-formatted logging (`log-debug`, `log-info`, `log-success`, `log-warn`, `log-error`), respecting `NO_COLOR` and `--no-color`
@@ -590,6 +590,23 @@ let plain = unprotect($blob, --key "k")                                     // b
 **Key resolution.** With `--key <k>`: secret/binary keys contribute their raw bytes; a string key is base64-decoded when it is valid base64, otherwise its UTF-8 bytes are used. The 32-byte data-encryption key (DEK) is derived with PBKDF2-HMAC-SHA256 (KDF 1; default 60000 iterations, override with `--iterations`) or HKDF-SHA256 (KDF 2, `--kdf hkdf`) over the header salt. Without `--key`, an automatic per-user master key is used (KDF 2, DEK = HKDF-SHA256(master, salt, `"vaelshell-protect-v1"`, 32)): first the OS credential store (`std/keychain`, service `vaelshell.protect`, account `master-key`; a fresh 32-byte key is generated and stored there on first use), falling back — when no OS keychain is available (e.g. headless Linux) — to `<state_dir>/protect.key` (parent directory created as needed, 32 random bytes stored as base64 text, `chmod 600` best-effort on Unix). Setting `$VSH_PROTECT_KEYFILE_ONLY` (non-empty, not `"0"`) skips the OS keychain entirely and uses only the keyfile.
 
 **Encrypted environment variables, `with-secrets`, and `secret-env-allow`.** An environment value can be stored encrypted in the `vsh:enc:v1:<base64-VSHP-envelope>` form (`SECRET_ENV_PREFIX` in `pkg/engine/src/secret_env.blood`): `env-set-secret NAME VALUE [--scope process|user|machine] [--file <path>] [--key <b64>]` (`std/env`) encrypts `VALUE` with the `protect` engine (VSHP AES-256-GCM; custom `--key` or the per-user master key above) and stores the prefixed form in the requested scope (default in-memory `process`). The same storage form is produced by `export secret NAME = "value"`, `export NAME = secret("value")` / `export NAME = protect("value")`, `$env.NAME = secret("value")`, and by `env-set NAME <secret-or-protected-value>`.
+
+**Already-encrypted values: `export encrypted secret` and dotenv directives.** When the ciphertext already exists (produced by an earlier `protect`, another machine, or a secrets manager emitting VSHP envelopes), it must not be encrypted again. `export encrypted secret NAME = <expr>` (also `:=`) evaluates `<expr>` — a string or raw VSHP binary — accepting raw base64, `"vshp1:<base64>"`, or `"vsh:enc:v1:<base64>"` (surrounding whitespace trimmed), validates that the decoded bytes are a VSHP envelope (60-byte header with the `VSHP` magic), and stores the normalized `vsh:enc:v1:` form directly; anything else fails with `export encrypted secret: invalid encrypted secret (expected base64 VSHP envelope)`. The same forms are read back exactly like any other encrypted variable (`$env.NAME` masks to `*******`, `unprotect($env.NAME)` decrypts, `with-secrets` / `secret-env-allow` inject it for authorized commands only). `.env` files carry the same intent as comment directives for the next assignment (`dotenv <file>` and `dotenv-parse` alike; an ordinary comment in between keeps the directive pending, a blank line clears it, applying it consumes it):
+
+```env
+PLAIN=hello
+
+# vsh:secret
+export MY="password"
+
+# vsh:encrypted secret
+export MY2="<raw-base64-vshp>"
+
+# vsh:encrypted secret
+MY3="vsh:enc:v1:<raw-base64-vshp>"
+```
+
+`# vsh:secret` encrypts the plaintext value on load; `# vsh:encrypted secret` / `# vsh:encrypted-secret` validates and stores the already-encrypted envelope without re-encrypting (malformed values fail with `dotenv: invalid encrypted secret for '<KEY>' (expected base64 VSHP envelope)`). In `dotenv-parse` both directives yield masked `Value.Secret`s, and `dotenv-stringify` emits a secret wrapping `vsh:enc:v1:<base64>` back as `# vsh:encrypted secret` plus the raw base64, so encrypted `.env` files round-trip.
 
 Default protection outside `with-secrets`:
 

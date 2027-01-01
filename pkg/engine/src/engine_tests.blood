@@ -6060,3 +6060,199 @@ println "ret:$o"
     }
 }
 
+test "export encrypted secret: bare, prefixed, vshp1, secret and binary forms; malformed fails" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // Pure normalization + directive helpers.
+        let ev0 = Evaluator.new(test_opts())
+        let _seed = ev0.eval_chunk("export secret SEED = \"password-123\"\n")?
+        let stored = ev0.env_vars.lookup("SEED") ?? ""
+        assert stored.starts_with("vsh:enc:v1:")
+        let bare = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
+        assert is_valid_vshp_envelope_bytes(base64_decode(bare.clone()) ?? [])
+        assert !is_valid_vshp_envelope_bytes(std.bytes.of_str("hello"))
+        assert normalize_encrypted_secret_text(bare.clone()) == .Some(stored.clone())
+        assert normalize_encrypted_secret_text(stored.clone()) == .Some(stored.clone())
+        assert normalize_encrypted_secret_text("  ${bare}  ") == .Some(stored.clone())
+        assert normalize_encrypted_secret_text("not-a-vshp-blob") == .None
+        assert normalize_encrypted_secret_text("aGVsbG8=") == .None
+        assert normalize_encrypted_secret_value(Value.Str(bare.clone())) == .Some(stored.clone())
+        assert normalize_encrypted_secret_value(Value.Binary(base64_decode(bare.clone()) ?? [])) == .Some(stored.clone())
+        assert normalize_encrypted_secret_value(Value.Str("plain")) == .None
+        assert dotenv_secret_directive_of_comment("# vsh:secret") == .Some(DotenvSecretDirective.Secret)
+        assert dotenv_secret_directive_of_comment("vsh:secret") == .Some(DotenvSecretDirective.Secret)
+        assert dotenv_secret_directive_of_comment("# vsh:encrypted secret") == .Some(DotenvSecretDirective.EncryptedSecret)
+        assert dotenv_secret_directive_of_comment("# VSH:ENCRYPTED-SECRET because reasons") == .Some(DotenvSecretDirective.EncryptedSecret)
+        assert dotenv_secret_directive_of_comment("# ordinary comment") == .None
+        assert dotenv_secret_directive_of_comment("# vsh:secrets") == .None
+
+        // Script forms: export secret source, protect() string, := form,
+        // and raw VSHP binary all store without double-encrypting.
+        let out = eval_source(r#"
+import std/binary
+export secret MY = "password-123"
+let src = $env.MY
+export encrypted secret MY2 = $src
+let enc = protect("password-123")
+export encrypted secret MY3 = $enc
+export encrypted secret MY4 := $enc
+let blob = protect(to-bytes("password-123"))
+export encrypted secret MYB = $blob
+println "$env.MY|$env.MY2|$env.MY3|$env.MY4|$env.MYB|$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.MY3))|$(unprotect($env.MY4))|$(unprotect($env.MYB))"
+with-secrets MY MY2 {
+  println "in password-123 $env.MY $env.MY2"
+}
+let cap = with-secrets MY3 -- println "cmd password-123"
+println "cap:$cap"
+"#, test_opts())?
+        assert out.stdout == "*******|*******|*******|*******|*******|password-123|password-123|password-123|password-123|password-123\nin ******* ******* *******\ncmd *******\ncap:cmd *******\n"
+        assert !out.stdout.contains("vsh:enc:v1:")
+        assert !out.stdout.contains(bare.clone())
+
+        // Bare base64 form (no prefix at all).
+        let bare_script = r#"export encrypted secret BARE = "BAREPLACEHOLDER"
+println "$env.BARE|$(unprotect($env.BARE))"
+"#.replace("BAREPLACEHOLDER", bare.clone())
+        let out_bare = eval_source(bare_script, test_opts())?
+        assert out_bare.stdout == "*******|password-123\n"
+
+        // Works under --no-unprotect with a secret-env-allow grant:
+        // storing needs no decryption, and the allowlisted spawn still
+        // receives (and redacts) the plaintext.
+        let opts_no = test_opts()
+        opts_no.allow_unprotect = false
+        let out_allow = eval_source(r#"
+export encrypted secret ATOK = protect("allow-secret-value")
+secret-env-allow println ATOK
+let o = with-secrets ATOK -- println "spawn allow-secret-value"
+println "ret:$o"
+println "masked:$env.ATOK"
+"#, opts_no)?
+        assert out_allow.stdout.contains("spawn *******")
+        assert out_allow.stdout.contains("ret:spawn *******")
+        assert out_allow.stdout.contains("masked:*******")
+        assert !out_allow.stdout.contains("allow-secret-value")
+
+        // Malformed ciphertexts fail clearly (bad base64, and valid
+        // base64 that is not a VSHP envelope).
+        let bad1 = try {
+            eval_source("export encrypted secret BAD = \"not-a-vshp-blob\"\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("export encrypted secret: invalid encrypted secret (expected base64 VSHP envelope)"),
+            _ => false,
+        }
+        assert bad1
+        let bad2 = try {
+            eval_source("export encrypted secret BAD2 = \"aGVsbG8=\"\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("export encrypted secret: invalid encrypted secret (expected base64 VSHP envelope)"),
+            _ => false,
+        }
+        assert bad2
+        // `encrypted` without the `secret` word is a parse error.
+        let bad_syntax = try {
+            eval_source("export encrypted FOO = \"x\"\n", test_opts())?
+            false
+        } catch {
+            VshError.ParseError { message, .. } => message.contains("expected 'secret' after 'export encrypted'"),
+            _ => false,
+        }
+        assert bad_syntax
+    }
+}
+
+test "dotenv builtin honors # vsh:secret and # vsh:encrypted secret directives" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let ev0 = Evaluator.new(test_opts())
+        let _seed = ev0.eval_chunk("export secret SEED = \"password-123\"\n")?
+        let stored = ev0.env_vars.lookup("SEED") ?? ""
+        assert stored.starts_with("vsh:enc:v1:")
+        let bare = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
+        std.sys.Fs.make_dir_all("/work")?
+        let env_text = "PLAIN=hello\n\n# vsh:secret\nexport MY=\"password-123\"\n\n# vsh:secret\n# explanatory comment still applies\nMY_EXPLAINED=\"explained-secret\"\n\n# vsh:encrypted secret\nexport MY2=\"${bare}\"\n\n# vsh:encrypted secret\nMY3=\"${stored}\"\n\n# vsh:secret\n\nAFTER_BLANK=plain-value\n"
+        std.sys.write_text("/work/.env", env_text)?
+        let out = eval_source(r#"
+dotenv /work/.env
+println "$env.PLAIN|$env.MY|$env.MY2|$env.MY3|$env.MY_EXPLAINED|$env.AFTER_BLANK|$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.MY3))|$(unprotect($env.MY_EXPLAINED))"
+with-secrets MY MY2 {
+  println "in password-123 $env.MY $env.MY2"
+}
+let cap = with-secrets MY3 -- println "cmd password-123"
+println "cap:$cap"
+"#, test_opts())?
+        assert out.stdout == "hello|*******|*******|*******|*******|plain-value|password-123|password-123|password-123|explained-secret\nin ******* ******* *******\ncmd *******\ncap:cmd *******\n"
+        assert !out.stdout.contains("vsh:enc:v1:")
+        assert !out.stdout.contains(bare.clone())
+
+        // A malformed `# vsh:encrypted secret` value fails clearly.
+        std.sys.write_text("/work/bad.env", "# vsh:encrypted secret\nBAD=\"not-a-vshp-blob\"\n")?
+        let bad = try {
+            eval_source("dotenv /work/bad.env\n", test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("dotenv: invalid encrypted secret for 'BAD' (expected base64 VSHP envelope)"),
+            _ => false,
+        }
+        assert bad
+    }
+}
+
+test "dotenv-parse honors directives and dotenv-stringify round-trips encrypted values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let ev0 = Evaluator.new(test_opts())
+        let _seed = ev0.eval_chunk("export secret SEED = \"password-123\"\n")?
+        let stored = ev0.env_vars.lookup("SEED") ?? ""
+        let bare = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
+
+        // Pure parsers: encrypted directives mask, stringify re-emits
+        // the `# vsh:encrypted secret` directive form.
+        let pure = parse_dotenv_value("# vsh:encrypted secret\nK=\"${stored}\"\nPLAIN=x\n")
+        let pure_is_secret = match pure.clone() {
+            .Record(m) => match m.lookup("K") { .Some(.Secret { .. }) => true, _ => false },
+            _ => false,
+        }
+        assert pure_is_secret
+        let pure_plain = match pure.clone() {
+            .Record(m) => match m.lookup("PLAIN") { .Some(.Str(s)) => s.clone(), _ => "" },
+            _ => "",
+        }
+        assert pure_plain == "x"
+        let pure_out = stringify_dotenv_value(pure.clone())
+        assert pure_out.contains("# vsh:encrypted secret")
+        assert pure_out.contains("K=\"${bare}\"")
+        assert pure_out.contains("PLAIN=x")
+
+        // Builtin path: values come back masked and decrypt via
+        // unprotect, and a stringify/parse round-trip preserves them.
+        let script = r##"
+import std/dotenv
+let rec = dotenv-parse("# vsh:secret\nMY=\"password-123\"\n# vsh:encrypted secret\nMY2=\"BAREPLACEHOLDER\"\n# vsh:encrypted secret\nMY3=\"STOREDPLACEHOLDER\"\nPLAIN=hello\n")
+println "$rec.MY|$rec.MY2|$rec.MY3|$rec.PLAIN|$(unprotect($rec.MY))|$(unprotect($rec.MY2))|$(unprotect($rec.MY3))"
+let text = dotenv-stringify(rec)
+println "has-directive:$(contains $text "# vsh:encrypted secret")"
+println "leaks-plain:$(contains $text "password-123")"
+let rec2 = dotenv-parse($text)
+println "roundtrip:$(unprotect($rec2.MY))|$(unprotect($rec2.MY2))|$(unprotect($rec2.MY3))|$rec2.PLAIN"
+"##.replace("BAREPLACEHOLDER", bare.clone()).replace("STOREDPLACEHOLDER", stored.clone())
+        let out = eval_source(script, test_opts())?
+        assert out.stdout == "*******|*******|*******|hello|password-123|password-123|password-123\nhas-directive:true\nleaks-plain:false\nroundtrip:password-123|password-123|password-123|hello\n"
+        assert !out.stdout.contains("vsh:enc:v1:")
+
+        // Malformed encrypted directive fails clearly through the builtin.
+        let bad_script = r##"
+import std/dotenv
+let r = dotenv-parse("# vsh:encrypted secret\nBAD=\"not-a-vshp-blob\"\n")
+println "unreachable"
+"##
+        let bad = try {
+            eval_source(bad_script, test_opts())?
+            false
+        } catch {
+            VshError.RuntimeError { message, .. } => message.contains("dotenv: invalid encrypted secret for 'BAD'"),
+            _ => false,
+        }
+        assert bad
+    }
+}
+
