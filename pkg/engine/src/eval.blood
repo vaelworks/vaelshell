@@ -221,6 +221,7 @@ pub struct Evaluator {
     priv loaded_modules: Map<str, LoadedModule>,
     priv loading_modules: Set<str>,
     priv aliases: Map<str, str>,
+    priv fn_aliases: Map<str, str>,
     priv completers: Map<str, Value>,
     priv docopt_completers: Map<str, Value>,
     priv history_items: Vec<str>,
@@ -342,6 +343,79 @@ priv fn is_known_std_module(mod_name: str) -> bool {
         || mod_name == "desktop"
 }
 
+/// Maps a legacy verb-first builtin name to its canonical `area-verb`
+/// spelling; canonical (and unrelated) names pass through unchanged.
+pub fn canonical_builtin_name(name: str) -> str {
+    if name == "new-datetime" { return "datetime-new" }
+    if name == "add-year" { return "datetime-add-year" }
+    if name == "add-month" { return "datetime-add-month" }
+    if name == "add-day" { return "datetime-add-day" }
+    if name == "add-hour" { return "datetime-add-hour" }
+    if name == "add-minute" { return "datetime-add-minute" }
+    if name == "add-second" { return "datetime-add-second" }
+    if name == "to-utc" { return "datetime-to-utc" }
+    if name == "from-utc" { return "datetime-from-utc" }
+    if name == "parse-semver" { return "semver-parse" }
+    if name == "emit-semver" { return "semver-stringify" }
+    if name == "bump-semver" { return "semver-bump" }
+    if name == "add-path" { return "path-add" }
+    if name == "remove-path" { return "path-remove" }
+    if name == "has-path" { return "path-has" }
+    if name == "resolve-path" { return "path-resolve" }
+    if name == "is-absolute-path" { return "path-is-absolute" }
+    if name == "join-path" { return "path-join" }
+    if name == "pop-path" { return "path-pop" }
+    if name == "add-work" { return "work-add" }
+    if name == "start-work" { return "work-start" }
+    if name == "wait-work" { return "work-wait" }
+    if name == "cancel-work" { return "work-cancel" }
+    if name == "remove-work" { return "work-remove" }
+    if name == "get-work-info" { return "work-info" }
+    if name == "queue-work" { return "work-queue" }
+    if name == "encode-base64" { return "base64-encode" }
+    if name == "decode-base64" { return "base64-decode" }
+    if name == "encode-hex" { return "hex-encode" }
+    if name == "decode-hex" { return "hex-decode" }
+    if name == "to-bytes" { return "bytes-from" }
+    if name == "from-bytes" { return "bytes-to-str" }
+    if name == "slice-bytes" { return "bytes-slice" }
+    if name == "concat-bytes" { return "bytes-concat" }
+    name.clone()
+}
+
+/// Resolves a command/call name through `import { orig as alias }`
+/// function aliases (following chains, with a cycle guard).
+priv fn Evaluator.resolve_fn_alias(ev: Evaluator, name: str) -> str {
+    let cur = name.clone()
+    let hops = 0u64
+    while hops < 16u64 {
+        match ev.fn_aliases.lookup(cur.clone()) {
+            .Some(next) => {
+                if next == cur { break }
+                cur = next.clone()
+            },
+            .None => break,
+        }
+        hops += 1u64
+    }
+    cur
+}
+
+/// Validates `import { orig as alias }` bindings against a `std/*`/OS
+/// module's exported function list and registers each differing alias in
+/// `fn_aliases` so call, command, and pipeline dispatch all resolve it.
+priv fn Evaluator.register_import_aliases(mut ev: Evaluator, display_path: str, exported: Vec<str>, bindings: Vec<ImportBinding>) -> () fails { VshError } {
+    for b in bindings {
+        if !exported.contains(b.name.clone()) {
+            fail .RuntimeError { code: 1i64, message: "import: '${b.name}' is not exported by '${display_path}'", trace: [] }
+        }
+        if b.alias != b.name {
+            ev.fn_aliases.insert(b.alias.clone(), b.name.clone())
+        }
+    }
+    ()
+}
+
 priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_prompt: str, config_dir: str, state_dir: str, history_file: str, is_login: bool, is_interactive: bool) -> Value {
     let plat = neotales.os.env.Platform.host()
     let os_name = match plat {
@@ -436,6 +510,7 @@ pub fn Evaluator.new(opts: RunOptions) -> Evaluator needs { std.sys.Fs, std.sys.
         loaded_modules: Map.new(),
         loading_modules: Set.new(),
         aliases: Map.new(),
+        fn_aliases: Map.new(),
         completers: Map.new(),
         docopt_completers: Map.new(),
         history_items: [],
@@ -2062,7 +2137,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let v = ev.eval_expr(manifest, .None)?
             .Normal(v)
         },
-        .ImportStmt { path, version, names, line: imp_line, .. } => {
+        .ImportStmt { path, version, names, bindings, line: imp_line, .. } => {
             ev.check_module_permitted(path.clone())?
             if ev.virtual_modules.lookup(path.clone()) is .Some(vsrc) {
                 let stmts = parse_program(vsrc)?
@@ -2074,7 +2149,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 let imp_fns: Vec<str> = []
                 let imp_vars: Vec<str> = []
                 let imp_err: Option<VshError> = try {
-                    let (fns2, vars2) = ev.import_module_stmts(stmts, [], [], names)?
+                    let (fns2, vars2) = ev.import_module_stmts(stmts, [], [], bindings.clone(), path.clone())?
                     imp_fns = fns2
                     imp_vars = vars2
                     Option.None
@@ -2105,6 +2180,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                     }
                 }
                 ev.register_os_module_import(path.clone())
+                ev.register_import_aliases(path.clone(), os_module_functions(path.clone()), bindings.clone())?
                 return .Normal(Value.Void)
             }
             if path.starts_with("std/") {
@@ -2139,6 +2215,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                             vars: [],
                         })
                     }
+                    ev.register_import_aliases(path.clone(), std_module_functions(mod_name.clone()), bindings.clone())?
                     return .Normal(Value.Void)
                 }
             }
@@ -2148,14 +2225,14 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             if !version.is_empty() {
                 if find_matching_versioned_dir(mod_dir, path, version)? is .Some(mdir) {
                     let mfile = std.path.join(mdir, "module.vshm")
-                    ev.import_module_manifest(mdir, mfile, path, names)?
+                    ev.import_module_manifest(mdir, mfile, path, bindings.clone())?
                     return .Normal(Value.Void)
                 }
                 let local_ver_dir = ev.resolve_user_path("${path}@${version}")
                 let local_ver_mfile = std.path.join(local_ver_dir, "module.vshm")
                 let local_ver_ex = std.sys.Fs.exists(local_ver_mfile) catch { std.sys.IoError { .. } => false }
                 if local_ver_ex && !check_is_dir(ev.cwd, local_ver_mfile) {
-                    ev.import_module_manifest(local_ver_dir, local_ver_mfile, path, names)?
+                    ev.import_module_manifest(local_ver_dir, local_ver_mfile, path, bindings.clone())?
                     return .Normal(Value.Void)
                 }
                 let local_dir = ev.resolve_user_path(path)
@@ -2164,7 +2241,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 if local_ex && !check_is_dir(ev.cwd, local_mfile) {
                     if read_manifest_version_static(local_mfile) is .Some(mver) {
                         if !mver.is_empty() && semver_satisfies_range(mver, version)? {
-                            ev.import_module_manifest(local_dir, local_mfile, path, names)?
+                            ev.import_module_manifest(local_dir, local_mfile, path, bindings.clone())?
                             return .Normal(Value.Void)
                         }
                     }
@@ -2188,7 +2265,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
                 let mfile = std.path.join(mdir, "module.vshm")
                 let ex = std.sys.Fs.exists(mfile) catch { std.sys.IoError { .. } => false }
                 if ex && !check_is_dir(ev.cwd, mfile) {
-                    ev.import_module_manifest(mdir, mfile, path, names)?
+                    ev.import_module_manifest(mdir, mfile, path, bindings.clone())?
                     return .Normal(Value.Void)
                 }
             }
@@ -2231,7 +2308,7 @@ priv fn Evaluator.exec_stmt(mut ev: Evaluator, stmt: Stmt) -> Flow needs { std.s
             let imp_fns: Vec<str> = []
             let imp_vars: Vec<str> = []
             let imp_err: Option<VshError> = try {
-                let (fns2, vars2) = ev.import_module_stmts(stmts, [], [], names)?
+                let (fns2, vars2) = ev.import_module_stmts(stmts, [], [], bindings.clone(), path.clone())?
                 imp_fns = fns2
                 imp_vars = vars2
                 Option.None
@@ -3136,7 +3213,8 @@ priv fn value_to_i64(v: Value) -> i64 {
 /// values `vals` plus an optional piped input (which counts as the
 /// first argument). Fails cleanly on invalid base64/hex input.
 priv fn binary_builtin_value(name: str, vals: Vec<Value>, piped: Option<Value>) -> Value fails { VshError } {
-    if name == "concat-bytes" {
+    let name = canonical_builtin_name(name.clone())
+    if name == "bytes-concat" {
         let out: Vec<u8> = []
         if piped is .Some(pv) {
             for b in value_to_bytes(pv.clone()) {
@@ -3149,7 +3227,7 @@ priv fn binary_builtin_value(name: str, vals: Vec<Value>, piped: Option<Value>) 
             }
         }
         if piped.is_none() && vals.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "concat-bytes requires at least one value", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "bytes-concat requires at least one value", trace: [] }
         }
         return Value.Binary(out)
     }
@@ -3162,38 +3240,38 @@ priv fn binary_builtin_value(name: str, vals: Vec<Value>, piped: Option<Value>) 
             vals[0u64].clone()
         },
     }
-    if name == "encode-base64" {
+    if name == "base64-encode" {
         return Value.Str(base64_encode(value_to_bytes(arg0.clone())))
     }
-    if name == "decode-base64" {
+    if name == "base64-decode" {
         let txt = Value.to_text(arg0.clone())
         let decoded = match base64_decode(txt.clone()) {
             .Some(d) => d,
-            .None => fail .RuntimeError { code: 1i64, message: "decode-base64: invalid base64 input", trace: [] },
+            .None => fail .RuntimeError { code: 1i64, message: "base64-decode: invalid base64 input", trace: [] },
         }
         return Value.Binary(decoded)
     }
-    if name == "encode-hex" {
+    if name == "hex-encode" {
         return Value.Str(hex_encode(value_to_bytes(arg0.clone())))
     }
-    if name == "decode-hex" {
+    if name == "hex-decode" {
         let txt = Value.to_text(arg0.clone())
         let decoded = match hex_decode(txt.clone()) {
             .Some(d) => d,
-            .None => fail .RuntimeError { code: 1i64, message: "decode-hex: invalid hex input", trace: [] },
+            .None => fail .RuntimeError { code: 1i64, message: "hex-decode: invalid hex input", trace: [] },
         }
         return Value.Binary(decoded)
     }
     if name == "sha256" {
         return Value.Str(sha256_hex(value_to_bytes(arg0.clone())))
     }
-    if name == "to-bytes" {
+    if name == "bytes-from" {
         return Value.Binary(value_to_bytes(arg0.clone()))
     }
-    if name == "from-bytes" {
+    if name == "bytes-to-str" {
         return Value.Str(std.text.from_utf8_lossy(value_to_bytes(arg0.clone())))
     }
-    if name == "slice-bytes" {
+    if name == "bytes-slice" {
         let bytes = value_to_bytes(arg0.clone())
         let off_idx: u64 = if piped.is_some() { 0u64 } else { 1u64 }
         let raw_off: i64 = if vals.len() > off_idx { value_to_i64(vals[off_idx].clone()) } else { 0i64 }
@@ -3811,6 +3889,7 @@ priv fn Evaluator.eval_secret_env_allow_op(mut ev: Evaluator, name: str, vals: V
 }
 
 fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>, piped_in: Option<Value>, builtin_only: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    let name = ev.resolve_fn_alias(name.clone())
     if name == "builtin" {
         fail .RuntimeError { code: 1i64, message: "'builtin' is reserved; use 'builtin:<name>' to invoke a builtin", trace: [] }
     }
@@ -4039,7 +4118,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return Value.Slice { source_var: src_var, offset: offset, len: slen }
     }
-    if name == "parse-semver" {
+    if name == "semver-parse" || name == "parse-semver" {
         let txt = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => Value.to_text(ev.eval_expr(e, .None)?),
@@ -4050,7 +4129,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         } else { "" }
         return parse_semver_value(txt)?
     }
-    if name == "emit-semver" {
+    if name == "semver-stringify" || name == "emit-semver" {
         let v = if !args.is_empty() {
             match args[0].clone() {
                 .Positional(e) => ev.eval_expr(e, .None)?,
@@ -4061,7 +4140,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         } else { Value.Null }
         return Value.Str(emit_semver_value(v)?)
     }
-    if name == "bump-semver" {
+    if name == "semver-bump" || name == "bump-semver" {
         let target_opt: Option<Value> = piped_in.clone()
         let bm: Option<i64> = .None
         let bn: Option<i64> = .None
@@ -4086,7 +4165,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
                 },
             }
         }
-        let target = target_opt ?? fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver value", trace: [] }
+        let target = target_opt ?? fail .RuntimeError { code: 1i64, message: "semver-bump requires a semver value", trace: [] }
         return bump_semver_value(target, bm, bn, bp, npre, nbld, npfx)?
     }
     if name == "semver-satisfies" {
@@ -4540,7 +4619,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return ev.emit_log_line(name, std.text.join(parts, " "), no_color)
     }
-    if name == "new-datetime" {
+    if name == "datetime-new" || name == "new-datetime" {
         ev.require_std_mod("datetime", name)?
         let vals: Vec<Value> = []
         for a in args {
@@ -4551,7 +4630,18 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return eval_new_datetime(vals)?
     }
-    if name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
+    if name == "datetime-now" {
+        ev.require_std_mod("datetime", name)?
+        let vals: Vec<Value> = []
+        for a in args {
+            match a {
+                .Positional(e) => vals.push(ev.eval_expr(e, .None)?),
+                .Named { value: e, .. } => vals.push(ev.eval_expr(e, .None)?),
+            }
+        }
+        return eval_datetime_now(vals)?
+    }
+    if name == "datetime-add-year" || name == "datetime-add-month" || name == "datetime-add-day" || name == "datetime-add-hour" || name == "datetime-add-minute" || name == "datetime-add-second" || name == "datetime-to-utc" || name == "datetime-from-utc" || name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
         ev.require_std_mod("datetime", name)?
         let vals: Vec<Value> = []
         if piped_in is .Some(pv) { vals.push(pv.clone()) }
@@ -4561,7 +4651,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
                 .Named { value: e, .. } => vals.push(ev.eval_expr(e, .None)?),
             }
         }
-        return eval_datetime_op(name, vals)?
+        return eval_datetime_op(canonical_builtin_name(name.clone()), vals)?
     }
 
     if is_ansi_named_style(name) {
@@ -4715,7 +4805,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
         }
         return ev.eval_progress_builtin(name, pvals, piped_in, p_width, p_label, p_fill, p_empty, p_done, p_style, p_fail)?
     }
-    if name == "add-work" || name == "start-work" || name == "wait-work" || name == "cancel-work" || name == "remove-work" || name == "get-work-info" || name == "queue-work" {
+    if name == "work-add" || name == "work-start" || name == "work-wait" || name == "work-cancel" || name == "work-remove" || name == "work-info" || name == "work-queue" || name == "add-work" || name == "start-work" || name == "wait-work" || name == "cancel-work" || name == "remove-work" || name == "get-work-info" || name == "queue-work" {
         let wvals: Vec<Value> = []
         let w_name: Option<str> = .None
         let w_arg: Option<Value> = .None
@@ -4746,9 +4836,9 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
                 },
             }
         }
-        return ev.eval_workers_builtin(name, wvals, piped_in, w_name, w_arg, w_start, w_all, w_conc)?
+        return ev.eval_workers_builtin(canonical_builtin_name(name.clone()), wvals, piped_in, w_name, w_arg, w_start, w_all, w_conc)?
     }
-    if name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
+    if name == "path-add" || name == "path-remove" || name == "path-has" || name == "path-resolve" || name == "path-is-absolute" || name == "path-join" || name == "path-pop" || name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
         ev.require_std_mod("paths", name)?
         let prepend_flag = false
         let vals: Vec<Value> = []
@@ -4763,7 +4853,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
                 },
             }
         }
-        return ev.eval_paths_op(name, vals, prepend_flag)?
+        return ev.eval_paths_op(canonical_builtin_name(name.clone()), vals, prepend_flag)?
     }
     if name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
         ev.require_std_mod("winreg", name)?
@@ -4962,7 +5052,7 @@ fn Evaluator.eval_fn_call_expr(mut ev: Evaluator, name: str, args: Vec<CallArg>,
             other => Value.Secret { bytes: std.bytes.of_str(Value.to_text(other)), is_string: true },
         }
     }
-    if name == "encode-base64" || name == "decode-base64" || name == "encode-hex" || name == "decode-hex" || name == "sha256" || name == "to-bytes" || name == "from-bytes" || name == "slice-bytes" || name == "concat-bytes" {
+    if name == "base64-encode" || name == "base64-decode" || name == "hex-encode" || name == "hex-decode" || name == "bytes-from" || name == "bytes-to-str" || name == "bytes-slice" || name == "bytes-concat" || name == "sha256" || name == "encode-base64" || name == "decode-base64" || name == "encode-hex" || name == "decode-hex" || name == "to-bytes" || name == "from-bytes" || name == "slice-bytes" || name == "concat-bytes" {
         ev.require_std_mod("binary", name)?
         let pos_vals: Vec<Value> = []
         for a in args {
@@ -5671,6 +5761,11 @@ priv fn Evaluator.eval_command(
             }
         }
     }
+
+    // 0.25. Import function aliases (`import { orig as alias } from ...`):
+    // resolve the alias to its original builtin so command and pipeline
+    // forms dispatch exactly like the original name.
+    eff_name = ev.resolve_fn_alias(eff_name.clone())
 
     // 0.5. Heredoc stdin (`cat <<EOF ... EOF`): evaluated body becomes piped input / stdin bytes.
     let heredoc_text: Option<str> = .None
@@ -6840,6 +6935,14 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "secret-env-allow"
         || name == "secret-env-revoke"
         || name == "secret-env-list"
+        || name == "base64-encode"
+        || name == "base64-decode"
+        || name == "hex-encode"
+        || name == "hex-decode"
+        || name == "bytes-from"
+        || name == "bytes-to-str"
+        || name == "bytes-slice"
+        || name == "bytes-concat"
         || name == "encode-base64"
         || name == "decode-base64"
         || name == "encode-hex"
@@ -6880,6 +6983,9 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "emit-csv"
         || name == "parse-tsv"
         || name == "emit-tsv"
+        || name == "semver-parse"
+        || name == "semver-stringify"
+        || name == "semver-bump"
         || name == "parse-semver"
         || name == "emit-semver"
         || name == "bump-semver"
@@ -6889,6 +6995,16 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "log-success"
         || name == "log-warn"
         || name == "log-error"
+        || name == "datetime-new"
+        || name == "datetime-now"
+        || name == "datetime-add-year"
+        || name == "datetime-add-month"
+        || name == "datetime-add-day"
+        || name == "datetime-add-hour"
+        || name == "datetime-add-minute"
+        || name == "datetime-add-second"
+        || name == "datetime-to-utc"
+        || name == "datetime-from-utc"
         || name == "new-datetime"
         || name == "add-year"
         || name == "add-month"
@@ -6903,6 +7019,13 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "style"
         || name == "emit-code"
         || is_ansi_named_style(name)
+        || name == "path-add"
+        || name == "path-remove"
+        || name == "path-has"
+        || name == "path-resolve"
+        || name == "path-is-absolute"
+        || name == "path-join"
+        || name == "path-pop"
         || name == "add-path"
         || name == "remove-path"
         || name == "has-path"
@@ -6932,6 +7055,13 @@ priv fn Evaluator.try_value_pipeline_builtin(
         || name == "spinner-frame"
         || name == "spinner-update"
         || name == "spinner-done"
+        || name == "work-add"
+        || name == "work-start"
+        || name == "work-wait"
+        || name == "work-cancel"
+        || name == "work-remove"
+        || name == "work-info"
+        || name == "work-queue"
         || name == "add-work"
         || name == "start-work"
         || name == "wait-work"
@@ -7710,12 +7840,12 @@ priv fn Evaluator.try_value_pipeline_builtin(
         ai += 1u64
     }
 
-    if name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
+    if name == "path-add" || name == "path-remove" || name == "path-has" || name == "path-resolve" || name == "path-is-absolute" || name == "path-join" || name == "path-pop" || name == "add-path" || name == "remove-path" || name == "has-path" || name == "resolve-path" || name == "is-absolute-path" || name == "join-path" || name == "pop-path" {
         ev.require_std_mod("paths", name)?
         let all_v: Vec<Value> = []
         if piped_in is .Some(pv) { all_v.push(pv.clone()) }
         for v in vals { all_v.push(v.clone()) }
-        return .Some(ev.eval_paths_op(name, all_v, prepend_path_flag)?)
+        return .Some(ev.eval_paths_op(canonical_builtin_name(name.clone()), all_v, prepend_path_flag)?)
     }
 
     if name == "reg-get" || name == "reg-set" || name == "reg-delete" || name == "reg-exists" || name == "reg-list" || name == "reg-keys" || name == "reg-values" {
@@ -7814,8 +7944,8 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(ev.eval_progress_builtin(name, vals, piped_in, prog_width, prog_label, prog_fill, prog_empty, prog_done, prog_style, prog_fail)?)
     }
 
-    if name == "add-work" || name == "start-work" || name == "wait-work" || name == "cancel-work" || name == "remove-work" || name == "get-work-info" || name == "queue-work" {
-        return .Some(ev.eval_workers_builtin(name, vals, piped_in, reg_name_opt, worker_arg_opt, worker_start_flag, worker_all_flag, worker_conc_opt)?)
+    if name == "work-add" || name == "work-start" || name == "work-wait" || name == "work-cancel" || name == "work-remove" || name == "work-info" || name == "work-queue" || name == "add-work" || name == "start-work" || name == "wait-work" || name == "cancel-work" || name == "remove-work" || name == "get-work-info" || name == "queue-work" {
+        return .Some(ev.eval_workers_builtin(canonical_builtin_name(name.clone()), vals, piped_in, reg_name_opt, worker_arg_opt, worker_start_flag, worker_all_flag, worker_conc_opt)?)
     }
 
     if name == "log-debug" || name == "log-info" || name == "log-success" || name == "log-warn" || name == "log-error" {
@@ -7826,20 +7956,25 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(ev.emit_log_line(name, std.text.join(parts, " "), no_color_flag))
     }
 
-    if name == "new-datetime" {
+    if name == "datetime-new" || name == "new-datetime" {
         ev.require_std_mod("datetime", name)?
         return .Some(eval_new_datetime(vals)?)
     }
 
-    if name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
+    if name == "datetime-now" {
+        ev.require_std_mod("datetime", name)?
+        return .Some(eval_datetime_now(vals)?)
+    }
+
+    if name == "datetime-add-year" || name == "datetime-add-month" || name == "datetime-add-day" || name == "datetime-add-hour" || name == "datetime-add-minute" || name == "datetime-add-second" || name == "datetime-to-utc" || name == "datetime-from-utc" || name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
         ev.require_std_mod("datetime", name)?
         let all_v: Vec<Value> = []
         if piped_in is .Some(pv) { all_v.push(pv.clone()) }
         for v in vals { all_v.push(v.clone()) }
-        return .Some(eval_datetime_op(name, all_v)?)
+        return .Some(eval_datetime_op(canonical_builtin_name(name.clone()), all_v)?)
     }
 
-    if name == "parse-semver" {
+    if name == "semver-parse" || name == "parse-semver" {
         let txt = if !vals.is_empty() {
             Value.to_text(vals[0].clone())
         } else if piped_in is .Some(pv) {
@@ -7848,7 +7983,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(parse_semver_value(txt)?)
     }
 
-    if name == "emit-semver" {
+    if name == "semver-stringify" || name == "emit-semver" {
         let val = if !vals.is_empty() {
             vals[0].clone()
         } else if piped_in is .Some(pv) {
@@ -7857,13 +7992,13 @@ priv fn Evaluator.try_value_pipeline_builtin(
         return .Some(Value.Str(emit_semver_value(val)?))
     }
 
-    if name == "bump-semver" {
+    if name == "semver-bump" || name == "bump-semver" {
         let val = if piped_in is .Some(pv) {
             pv.clone()
         } else if !vals.is_empty() {
             vals[0].clone()
         } else {
-            fail .RuntimeError { code: 1i64, message: "bump-semver requires a semver value", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "semver-bump requires a semver value", trace: [] }
         }
         return .Some(bump_semver_value(val, sv_major, sv_minor, sv_patch, sv_pre, sv_build, sv_prefix)?)
     }
@@ -8193,7 +8328,7 @@ priv fn Evaluator.try_value_pipeline_builtin(
         }
     }
 
-    if name == "encode-base64" || name == "decode-base64" || name == "encode-hex" || name == "decode-hex" || name == "sha256" || name == "to-bytes" || name == "from-bytes" || name == "slice-bytes" || name == "concat-bytes" {
+    if name == "base64-encode" || name == "base64-decode" || name == "hex-encode" || name == "hex-decode" || name == "bytes-from" || name == "bytes-to-str" || name == "bytes-slice" || name == "bytes-concat" || name == "sha256" || name == "encode-base64" || name == "decode-base64" || name == "encode-hex" || name == "decode-hex" || name == "to-bytes" || name == "from-bytes" || name == "slice-bytes" || name == "concat-bytes" {
         ev.require_std_mod("binary", name)?
         return .Some(binary_builtin_value(name.clone(), vals.clone(), piped_in.clone())?)
     }
@@ -9008,7 +9143,7 @@ priv fn value_to_column_map(v: Value) -> Vec<(str, str)> {
 /// Loads a `module.vshm` manifest, resolves its typed `dep`/`deps` dependencies,
 /// executes all listed `files` in a shared private scope, and exposes exported functions/vars
 /// according to Option 2 (manifest allowlist if non-empty, otherwise `export fn`/`export let`/`export var`/`export const`).
-priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<ImportBinding>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let canon_dir = std.path.normalize(mdir)
     if ev.loading_modules.contains(canon_dir) {
         fail .RuntimeError { code: 1i64, message: "import: circular module dependency detected for '${canon_dir}'", trace: [] }
@@ -9030,7 +9165,7 @@ priv fn Evaluator.import_module_manifest(mut ev: Evaluator, mdir: str, mfile: st
     }
 }
 
-priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfile: str, fallback_name: str, selected: Vec<ImportBinding>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let msrc = std.sys.Fs.read_text(mfile) catch {
         std.sys.IoError { .. } => fail .RuntimeError { code: 1i64, message: "import: cannot read '${mfile}'", trace: [] },
         std.Malformed { .. } => fail .RuntimeError { code: 1i64, message: "import: invalid UTF-8 in '${mfile}'", trace: [] },
@@ -9253,7 +9388,7 @@ priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfi
     let prev_dir = ev.lookup_var("SCRIPT_DIR")
     let first_file = if !files.is_empty() { std.path.join(mdir, files[0u64]) } else { mfile.clone() }
     ev.set_script_location(first_file)
-    let (imp_fns, imp_vars) = ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected)?
+    let (imp_fns, imp_vars) = ev.import_module_stmts(all_stmts, allow_fns, allow_vars, selected, reg_name.clone())?
     ev.restore_script_location(prev_file, prev_dir)
     ev.loaded_modules.insert(reg_name.clone(), LoadedModule {
         name: reg_name,
@@ -9265,12 +9400,38 @@ priv fn Evaluator.import_module_manifest_inner(mut ev: Evaluator, mdir: str, mfi
     })
 }
 
+/// Returns the alias bound to `orig` by an `import { ... }` list, or
+/// `orig` itself when no binding (or a plain binding) applies.
+priv fn import_binding_alias(bindings: Vec<ImportBinding>, orig: str) -> str {
+    for b in bindings {
+        if b.name == orig {
+            return b.alias.clone()
+        }
+    }
+    orig.clone()
+}
+
+/// Whether `orig` is selected by an `import { ... }` list (an empty list
+/// selects every exported symbol).
+priv fn import_binding_selected(bindings: Vec<ImportBinding>, orig: str) -> bool {
+    if bindings.is_empty() {
+        return true
+    }
+    for b in bindings {
+        if b.name == orig {
+            return true
+        }
+    }
+    false
+}
+
 priv fn Evaluator.import_module_stmts(
     mut ev: Evaluator,
     body: Vec<Stmt>,
     allow_fns: Vec<str>,
     allow_vars: Vec<str>,
-    selected: Vec<str>,
+    selected: Vec<ImportBinding>,
+    mod_label: str,
 ) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
     let keyword_exported_vars: Vec<str> = []
     let keyword_exported_fns: Vec<str> = []
@@ -9334,11 +9495,21 @@ priv fn Evaluator.import_module_stmts(
     }
     ev.pop_scope()
 
+    // Validate selective import names exist in the module's exports
+    for b in selected.clone() {
+        let in_vars = final_vars.contains(b.name.clone())
+        let in_fns = final_fns.contains(b.name.clone())
+        if !in_vars && !in_fns {
+            fail .RuntimeError { code: 1i64, message: "import: '${b.name}' is not exported by '${mod_label}'", trace: [] }
+        }
+    }
+
     let imported_vars: Vec<str> = []
     for pair in extracted_slots {
-        if selected.is_empty() || selected.contains(pair.0) {
-            imported_vars.push(pair.0.clone())
-            ev.define_slot(pair.0.clone(), pair.1.clone())
+        if import_binding_selected(selected.clone(), pair.0.clone()) {
+            let bound_name = import_binding_alias(selected.clone(), pair.0.clone())
+            imported_vars.push(bound_name.clone())
+            ev.define_slot(bound_name, pair.1.clone())
         }
     }
 
@@ -9362,23 +9533,16 @@ priv fn Evaluator.import_module_stmts(
     let imported_fns: Vec<str> = []
     let next_funcs = prev_funcs
     for fn_name in final_fns {
-        if selected.is_empty() || selected.contains(fn_name) {
+        if import_binding_selected(selected.clone(), fn_name.clone()) {
             if mod_all_fns.lookup(fn_name) is .Some(fd) {
-                imported_fns.push(fn_name.clone())
-                next_funcs.insert(fn_name.clone(), fd)
+                let bound_name = import_binding_alias(selected.clone(), fn_name.clone())
+                imported_fns.push(bound_name.clone())
+                next_funcs.insert(bound_name, fd)
             }
         }
     }
     ev.funcs = next_funcs
 
-    // Validate selective import names exist in the module's exports
-    for req in selected {
-        let in_vars = final_vars.contains(req)
-        let in_fns = final_fns.contains(req)
-        if !in_vars && !in_fns {
-            fail .RuntimeError { code: 1i64, message: "import: symbol '${req}' is not exported by module", trace: [] }
-        }
-    }
     (imported_fns, imported_vars)
 }
 
@@ -9899,11 +10063,11 @@ priv fn eval_new_datetime(vals: Vec<Value>) -> Value fails { VshError } {
         return Value.DateTime(format_dt(dt))
     }
     if vals.len() < 3u64 {
-        fail .RuntimeError { code: 1i64, message: "new-datetime expects (iso_string) or (year, month, day [, hour, min, sec, offset])", trace: [] }
+        fail .RuntimeError { code: 1i64, message: "datetime-new expects (iso_string) or (year, month, day [, hour, min, sec, offset])", trace: [] }
     }
-    let y = match vals[0u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "new-datetime year must be an integer", trace: [] } }
-    let m = match vals[1u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "new-datetime month must be an integer", trace: [] } }
-    let d = match vals[2u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "new-datetime day must be an integer", trace: [] } }
+    let y = match vals[0u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "datetime-new year must be an integer", trace: [] } }
+    let m = match vals[1u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "datetime-new month must be an integer", trace: [] } }
+    let d = match vals[2u64] { .Long(n) => n, _ => fail .RuntimeError { code: 1i64, message: "datetime-new day must be an integer", trace: [] } }
     let h = if vals.len() >= 4u64 { match vals[3u64] { .Long(n) => n, _ => 0i64 } } else { 0i64 }
     let min = if vals.len() >= 5u64 { match vals[4u64] { .Long(n) => n, _ => 0i64 } } else { 0i64 }
     let sec = if vals.len() >= 6u64 { match vals[5u64] { .Long(n) => n, _ => 0i64 } } else { 0i64 }
@@ -9916,17 +10080,36 @@ priv fn eval_new_datetime(vals: Vec<Value>) -> Value fails { VshError } {
     Value.DateTime(format_dt(DtParts { year: y, month: m, day: d, hour: h, minute: min, second: sec, offset_min: off }))
 }
 
+/// Returns the current UTC datetime (matching `datetime-new`'s record
+/// shape) from the host wall clock; an optional first argument is a
+/// timezone offset (`"-06:00"` or hours) to express the instant in.
+priv fn eval_datetime_now(vals: Vec<Value>) -> Value needs { std.sys.Clock } fails { VshError } {
+    let wall = std.sys.Clock.wall()
+    let iso = std.time.format_datetime_utc(std.time.utc(wall))
+    let base = if iso.len() >= 19u64 { iso[0u64..19u64].clone() } else { iso.clone() }
+    let dt = parse_dt("${base}Z")?
+    if vals.is_empty() {
+        return Value.DateTime(format_dt(dt))
+    }
+    let off_min = match vals[0u64].clone() {
+        .Long(h) => h * 60i64,
+        other => parse_tz_offset(Value.to_text(other))?,
+    }
+    Value.DateTime(format_dt(dt_from_utc(dt, off_min)))
+}
+
 priv fn eval_datetime_op(op: str, vals: Vec<Value>) -> Value fails { VshError } {
+    let op = canonical_builtin_name(op.clone())
     if vals.is_empty() {
         fail .RuntimeError { code: 1i64, message: "${op} requires a datetime argument", trace: [] }
     }
     let dt = parse_dt(Value.to_text(vals[0u64].clone()))?
-    if op == "to-utc" {
+    if op == "datetime-to-utc" {
         return Value.DateTime(format_dt(dt_to_utc(dt)))
     }
-    if op == "from-utc" {
+    if op == "datetime-from-utc" {
         if vals.len() < 2u64 {
-            fail .RuntimeError { code: 1i64, message: "from-utc requires a timezone offset (e.g. '-06:00' or -6)", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "datetime-from-utc requires a timezone offset (e.g. '-06:00' or -6)", trace: [] }
         }
         let off_min = match vals[1u64].clone() {
             .Long(h) => h * 60i64,
@@ -9941,11 +10124,11 @@ priv fn eval_datetime_op(op: str, vals: Vec<Value>) -> Value fails { VshError } 
         .Long(n) => n,
         _ => fail .RuntimeError { code: 1i64, message: "${op} amount must be an integer", trace: [] },
     }
-    let res = if op == "add-year" { dt_add_years(dt, amt) }
-        else if op == "add-month" { dt_add_months(dt, amt) }
-        else if op == "add-day" { dt_add_seconds(dt, amt * 86400i64) }
-        else if op == "add-hour" { dt_add_seconds(dt, amt * 3600i64) }
-        else if op == "add-minute" { dt_add_seconds(dt, amt * 60i64) }
+    let res = if op == "datetime-add-year" { dt_add_years(dt, amt) }
+        else if op == "datetime-add-month" { dt_add_months(dt, amt) }
+        else if op == "datetime-add-day" { dt_add_seconds(dt, amt * 86400i64) }
+        else if op == "datetime-add-hour" { dt_add_seconds(dt, amt * 3600i64) }
+        else if op == "datetime-add-minute" { dt_add_seconds(dt, amt * 60i64) }
         else { dt_add_seconds(dt, amt) }
     Value.DateTime(format_dt(res))
 }
@@ -9970,31 +10153,32 @@ fn Evaluator.restore_script_location(mut ev: Evaluator, prev_file: Value, prev_d
 }
 
 priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, prepend_flag: bool) -> Value fails { VshError } {
+    let op = canonical_builtin_name(op.clone())
     let plat = neotales.os.env.Platform.host()
     let path_key = plat.path_key()
 
-    if op == "add-path" {
+    if op == "path-add" {
         if vals.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "add-path requires a directory path", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "path-add requires a directory path", trace: [] }
         }
         let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
         let cur_opt = ev.env_vars.lookup(path_key)
         let updated = if prepend_flag {
             plat.prepend_path(cur_opt, entry) catch {
-                _ => fail .RuntimeError { code: 1i64, message: "add-path: invalid path entry", trace: [] },
+                _ => fail .RuntimeError { code: 1i64, message: "path-add: invalid path entry", trace: [] },
             }
         } else {
             plat.append_path(cur_opt, entry) catch {
-                _ => fail .RuntimeError { code: 1i64, message: "add-path: invalid path entry", trace: [] },
+                _ => fail .RuntimeError { code: 1i64, message: "path-add: invalid path entry", trace: [] },
             }
         }
         ev.set_env_var(path_key.clone(), updated.clone())
         return Value.Str(updated)
     }
 
-    if op == "remove-path" {
+    if op == "path-remove" {
         if vals.is_empty() {
-            fail .RuntimeError { code: 1i64, message: "remove-path requires a directory path", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "path-remove requires a directory path", trace: [] }
         }
         let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
         let cur = ev.env_vars.lookup(path_key) ?? ""
@@ -10003,19 +10187,19 @@ priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, pr
         return Value.Str(updated)
     }
 
-    if op == "has-path" {
+    if op == "path-has" {
         if vals.is_empty() { return Value.Bool(false) }
         let entry = ev.resolve_user_path(Value.to_text(vals[0u64].clone()))
         let cur = ev.env_vars.lookup(path_key) ?? ""
         return Value.Bool(plat.has_path(cur, entry))
     }
 
-    if op == "resolve-path" {
+    if op == "path-resolve" {
         let p = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "." }
         return Value.Str(ev.resolve_user_path(p))
     }
 
-    if op == "is-absolute-path" {
+    if op == "path-is-absolute" {
         let p = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "" }
         let abs = p.starts_with("/")
             || p.starts_with("\\")
@@ -10023,7 +10207,7 @@ priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, pr
         return Value.Bool(abs)
     }
 
-    if op == "join-path" {
+    if op == "path-join" {
         let segs: Vec<str> = []
         for v in vals {
             match v {
@@ -10041,7 +10225,7 @@ priv fn Evaluator.eval_paths_op(mut ev: Evaluator, op: str, vals: Vec<Value>, pr
         return Value.Str(std.path.normalize(acc))
     }
 
-    if op == "pop-path" {
+    if op == "path-pop" {
         let p = if !vals.is_empty() { Value.to_text(vals[0u64].clone()) } else { "" }
         let norm = std.path.normalize(p)
         let parent = std.path.parent(norm) catch { NotFound { .. } => "." }

@@ -2877,6 +2877,225 @@ println "$b64|$(from-bytes $raw)|$hx|$(from-bytes $back)|$dig|$($dig_pipe == $di
     }
 }
 
+
+test "multiline import aliasing (as) for std/datetime in call, command, and pipeline forms" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // Multiline import with trailing comma, quoted path, and `as` aliases.
+        let out = eval_source(r#"
+import {
+  datetime-new as dt,
+  datetime-add-month as add-month,
+  datetime-now as now,
+} from "std/datetime"
+let d0 = dt(2026, 1, 31, 10, 0, 0)
+let via_call = add-month($d0, 1)
+let via_pipeline = $d0 | add-month 1
+let via_command = add-month $d0 2
+let n_call = now()
+let n_command = now
+println "$d0|$via_call|$via_pipeline|$via_command|$n_call|$n_command"
+"#, test_opts())?
+        assert out.code == 0i32
+        assert out.stdout == "2026-01-31T10:00:00Z|2026-02-28T10:00:00Z|2026-02-28T10:00:00Z|2026-03-31T10:00:00Z|1970-01-01T00:00:00Z|1970-01-01T00:00:00Z\n"
+
+        // Bare (unquoted) module path with a multiline alias list.
+        let bare = eval_source(r#"
+import {
+  datetime-new as make-dt,
+  datetime-add-day as plus-day,
+} from std/datetime
+let d = make-dt(2026, 3, 1, 0, 0, 0)
+println "$($d | plus-day 4)"
+"#, test_opts())?
+        assert bare.stdout == "2026-03-05T00:00:00Z\n"
+
+        // Canonical datetime names (and datetime-now) work directly.
+        let canon = eval_source(r#"
+import std/datetime
+let d0 = datetime-new(2026, 1, 31, 12, 0, 0)
+let d1 = $d0 | datetime-add-month 1
+let d2 = $d1 | datetime-add-year 1 | datetime-add-day 2 | datetime-add-hour 3 | datetime-add-minute 15 | datetime-add-second 45
+let local_dt = $d2 | datetime-from-utc "-06:00"
+let back_utc = $local_dt | datetime-to-utc
+let n = datetime-now()
+println "$d0|$d1|$d2|$local_dt|$back_utc|$n"
+"#, test_opts())?
+        assert canon.stdout == "2026-01-31T12:00:00Z|2026-02-28T12:00:00Z|2027-03-02T15:15:45Z|2027-03-02T09:15:45-06:00|2027-03-02T15:15:45Z|1970-01-01T00:00:00Z\n"
+
+        // Aliasing a symbol the module does not export fails clearly.
+        let bad_std = eval_source("res := try { import { datetime-nope as nope } from \"std/datetime\" }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert bad_std.stdout == "true\n"
+
+        // `as` with no following identifier is a parse error.
+        let bad_as = try {
+            check_source("import { greet as } from \"./mod.vsh\"\n")?
+            false
+        } catch {
+            VshError.ParseError { .. } => true,
+            _ => false,
+        }
+        assert bad_as
+
+        // inspect_source reports import bindings (name + alias) without executing.
+        let rec = inspect_source("import {\n  datetime-new as dt,\n  datetime-now as now,\n} from \"std/datetime\"\n")?
+        match rec {
+            .Record(m) => {
+                match m.lookup("imports") {
+                    .Some(.List(imps)) => {
+                        assert imps.len() == 1u64
+                        match imps[0u64].clone() {
+                            .Record(im) => {
+                                match im.lookup("bindings") {
+                                    .Some(.List(bs)) => {
+                                        assert bs.len() == 2u64
+                                        match bs[0u64].clone() {
+                                            .Record(bm) => {
+                                                assert rec_str(bm, "name") == "datetime-new"
+                                                assert rec_str(bm, "alias") == "dt"
+                                            },
+                                            _ => assert false,
+                                        }
+                                    },
+                                    _ => assert false,
+                                }
+                            },
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "import aliasing (as) on a user module binds functions and vars under their aliases" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/mod.vsh", "export fn greet() string { \"hello\" }\nexport let who := \"world\"\nexport let secret_word := \"hidden\"\n")?
+
+        let out = eval_source(r#"
+import { greet as hello, who as whom } from "./mod.vsh"
+println "$(hello()) $whom"
+"#, test_opts())?
+        assert out.stdout == "hello world\n"
+
+        // Selective import: non-requested exports stay unbound.
+        let selective = eval_source(r#"
+import { greet as hello } from "./mod.vsh"
+println "$(hello())|$(is-undefined($who))"
+"#, test_opts())?
+        assert selective.stdout == "hello|true\n"
+
+        // Aliasing a symbol the module does not export fails clearly.
+        let bad_user = eval_source("res := try { import { nope as n } from \"./mod.vsh\" }\nprintln \"$(res.is_err())\"\n", test_opts())?
+        assert bad_user.stdout == "true\n"
+    }
+}
+
+test "normalized stdlib modules (datetime/semver/paths/workers/binary) canonical and legacy names" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        // std/semver: canonical semver-parse/-stringify/-bump + legacy aliases
+        let sv = eval_source(r#"
+import std/semver
+let v = semver-parse("1.2.3")
+let s = semver-stringify($v)
+let b = semver-bump($v, --minor)
+let sat = semver-satisfies("1.2.3", "^1.0.0")
+let legacy = parse-semver("2.0.0") | emit-semver
+let legacy_bump = bump-semver("1.0.0", --patch)
+println "$s|$b|$sat|$legacy|$legacy_bump"
+"#, test_opts())?
+        assert sv.stdout == "1.2.3|1.3.0|true|2.0.0|1.0.1\n"
+
+        // std/paths: canonical path-* + legacy aliases
+        let pp = eval_source(r#"
+import std/paths
+export PATH := "/usr/bin"
+path-add "/opt/tools"
+let h1 = path-has("/opt/tools")
+let h1l = has-path("/opt/tools")
+path-remove "/opt/tools"
+let h2 = path-has("/opt/tools")
+let res_p = path-resolve("sub/../file.txt")
+let abs1 = path-is-absolute("/work/a")
+let abs2 = path-is-absolute("rel/a")
+let abs2l = is-absolute-path("rel/a")
+let joined = path-join("a", "b", "c.txt")
+let joined_l = join-path("a", "b", "c.txt")
+let popped = path-pop($joined)
+let popped_l = pop-path($joined)
+let legacy_res = resolve-path("sub/../file.txt")
+println "$h1|$h1l|$h2|$res_p|$abs1|$abs2|$abs2l|$joined|$joined_l|$popped|$popped_l|$legacy_res"
+"#, test_opts())?
+        assert pp.stdout == "true|true|false|/work/file.txt|true|false|false|a/b/c.txt|a/b/c.txt|a/b|a/b|/work/file.txt\n"
+
+        // std/binary: canonical base64-*/hex-*/bytes-* + legacy aliases
+        let bin = eval_source(r#"
+import std/binary
+let b64 = base64-encode("hello")
+let raw = base64-decode($b64)
+let hx = hex-encode("hello")
+let back = hex-decode($hx)
+let bs = bytes-from("xyz")
+let sback = bytes-to-str($bs)
+let part = bytes-slice($bs, 1, 1)
+let part_tail = $bs | bytes-slice 1
+let cat = bytes-concat($bs, bytes-from("!"))
+let bang = bytes-from("?")
+let cat_pipe = $bs | bytes-concat $bang
+let legacy_b64 = encode-base64("hello")
+let legacy_back = decode-hex("68656c6c6f") | from-bytes
+let legacy_part = slice-bytes($bs, 1, 1) | from-bytes
+let legacy_cat = concat-bytes($bs, to-bytes("!")) | from-bytes
+println "$b64|$(bytes-to-str $raw)|$hx|$(bytes-to-str $back)|$sback|$(bytes-to-str $part)|$(bytes-to-str $part_tail)|$(bytes-to-str $cat)|$(bytes-to-str $cat_pipe)|$legacy_b64|$legacy_back|$legacy_part|$legacy_cat"
+"#, test_opts())?
+        assert bin.stdout == "aGVsbG8=|hello|68656c6c6f|hello|xyz|y|yz|xyz!|xyz?|aGVsbG8=|hello|y|xyz!\n"
+
+        // std/workers: canonical work-* + legacy aliases
+        let wk = eval_source(r#"
+import std/workers
+let h1 = work-add { |x| $x * 3 } --name "triple" --arg 7
+let pre = work-info($h1)
+let started = work-start($h1)
+let w1 = work-wait($h1)
+let g1 = get-work-info($h1)
+let h2 = add-work { |_| 5 } --name "five"
+let g2 = work-info($h2)
+let cancelled = work-cancel($h2)
+let removed = remove-work($h2)
+let g2_after = work-info($h2)
+let items = [1, 2, 3]
+let q = work-queue $items { |n| $n + 100 }
+let q0 = $q[0]
+let ql = queue-work $items { |n| $n * 10 }
+let ql0 = $ql[0]
+println "$pre.state|$pre.name|$started|$w1.state|$w1.result|$g1.result|$g2.name|$cancelled|$(is-null $g2_after)|$removed|$q0.result|$ql0.result"
+"#, test_opts())?
+        assert wk.stdout == "pending|triple|1|completed|21|21|five|1|true|1|101|10\n"
+
+        // Module function lists lead with canonical names (legacy names follow).
+        let dt_fns = std_module_functions("datetime")
+        assert dt_fns[0u64] == "datetime-new"
+        assert dt_fns[1u64] == "datetime-now"
+        assert dt_fns.contains("new-datetime")
+        assert std_module_functions("semver")[0u64] == "semver-parse"
+        assert std_module_functions("semver").contains("parse-semver")
+        assert std_module_functions("paths")[0u64] == "path-add"
+        assert std_module_functions("paths").contains("add-path")
+        assert std_module_functions("workers")[0u64] == "work-add"
+        assert std_module_functions("workers").contains("queue-work")
+        assert std_module_functions("binary")[0u64] == "base64-encode"
+        assert std_module_functions("binary").contains("encode-base64")
+        assert canonical_builtin_name("add-month") == "datetime-add-month"
+        assert canonical_builtin_name("get-work-info") == "work-info"
+        assert canonical_builtin_name("to-bytes") == "bytes-from"
+        assert canonical_builtin_name("datetime-now") == "datetime-now"
+    }
+}
+
+
 test "check_source_all collects multiple check errors" {
     let errs = check_source_all("let a: string\nprintln $$a\nlet b: string\nprintln $$b\nbreak\n")
     assert errs.len() >= 3u64

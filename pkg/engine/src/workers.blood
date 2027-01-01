@@ -96,6 +96,7 @@ priv fn Evaluator.spawn_worker_child(ev: Evaluator) -> Evaluator {
         loaded_modules: ev.loaded_modules.clone(),
         loading_modules: Set.new(),
         aliases: ev.aliases.clone(),
+        fn_aliases: ev.fn_aliases.clone(),
         completers: ev.completers.clone(),
         docopt_completers: ev.docopt_completers.clone(),
         history_items: [],
@@ -361,21 +362,22 @@ pub fn Evaluator.eval_workers_builtin(
     all_flag: bool,
     concurrency_opt: Option<i64>,
 ) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, WinEnvBroadcast } fails { VshError } {
+    let name = canonical_builtin_name(name.clone())
     ev.require_std_mod("workers", name)?
 
-    if name == "add-work" {
+    if name == "work-add" {
         let task = if !vals.is_empty() {
             vals[0u64].clone()
         } else if piped_in is .Some(pv) {
             pv.clone()
         } else {
-            fail .RuntimeError { code: 1i64, message: "add-work requires a task (closure, command string, or record)", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "work-add requires a task (closure, command string, or record)", trace: [] }
         }
         let id = ev.worker_add_job(task, name_opt, arg_opt, start_flag)
         return Value.Long(id)
     }
 
-    if name == "start-work" {
+    if name == "work-start" {
         let all_vals: Vec<Value> = []
         if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
         for v in vals { all_vals.push(v.clone()) }
@@ -403,7 +405,7 @@ pub fn Evaluator.eval_workers_builtin(
         return Value.Long(started)
     }
 
-    if name == "wait-work" {
+    if name == "work-wait" {
         let all_vals: Vec<Value> = []
         if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
         for v in vals { all_vals.push(v.clone()) }
@@ -440,7 +442,7 @@ pub fn Evaluator.eval_workers_builtin(
         return Value.List(results)
     }
 
-    if name == "cancel-work" {
+    if name == "work-cancel" {
         let all_vals: Vec<Value> = []
         if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
         for v in vals { all_vals.push(v.clone()) }
@@ -470,7 +472,7 @@ pub fn Evaluator.eval_workers_builtin(
         return Value.Long(cancelled)
     }
 
-    if name == "remove-work" {
+    if name == "work-remove" {
         let all_vals: Vec<Value> = []
         if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
         for v in vals { all_vals.push(v.clone()) }
@@ -500,7 +502,7 @@ pub fn Evaluator.eval_workers_builtin(
         return Value.Long(removed)
     }
 
-    if name == "get-work-info" {
+    if name == "work-info" {
         let all_vals: Vec<Value> = []
         if piped_in is .Some(pv) { all_vals.push(pv.clone()) }
         for v in vals { all_vals.push(v.clone()) }
@@ -509,9 +511,9 @@ pub fn Evaluator.eval_workers_builtin(
                 .Long(n) => n,
                 .Record(m) => match m.lookup("id") {
                     .Some(.Long(n)) => n,
-                    _ => fail .RuntimeError { code: 1i64, message: "get-work-info handle must be an integer", trace: [] },
+                    _ => fail .RuntimeError { code: 1i64, message: "work-info handle must be an integer", trace: [] },
                 },
-                _ => fail .RuntimeError { code: 1i64, message: "get-work-info handle must be an integer", trace: [] },
+                _ => fail .RuntimeError { code: 1i64, message: "work-info handle must be an integer", trace: [] },
             }
             if ev.find_worker_index(id) is .Some(idx) {
                 return worker_job_to_value(ev.workers[idx].clone())
@@ -525,13 +527,13 @@ pub fn Evaluator.eval_workers_builtin(
         return Value.List(list)
     }
 
-    if name == "queue-work" {
+    if name == "work-queue" {
         let items_val: Value = if piped_in is .Some(pv) {
             pv.clone()
         } else if !vals.is_empty() {
             vals[0u64].clone()
         } else {
-            fail .RuntimeError { code: 1i64, message: "queue-work requires an items list", trace: [] }
+            fail .RuntimeError { code: 1i64, message: "work-queue requires an items list", trace: [] }
         }
         let worker_fn_opt: Option<Value> = if piped_in is .Some(_) {
             if !vals.is_empty() { .Some(vals[0u64].clone()) } else { .None }
@@ -541,7 +543,7 @@ pub fn Evaluator.eval_workers_builtin(
 
         let items = match items_val {
             .List(xs) => xs,
-            _ => fail .RuntimeError { code: 1i64, message: "queue-work first argument must be a list", trace: [] },
+            _ => fail .RuntimeError { code: 1i64, message: "work-queue first argument must be a list", trace: [] },
         }
 
         let conc = concurrency_opt ?? 10i64

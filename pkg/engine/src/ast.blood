@@ -52,6 +52,14 @@ pub enum CmdArg {
     ShortFlag { flag: str, value: Option<Expr> },
 }
 
+/// One imported symbol binding from `import { orig as alias } from ...`
+/// (`alias == orig` when no `as` is written).
+@derive(Eq)
+pub struct ImportBinding {
+    pub name: str,
+    pub alias: str,
+}
+
 @derive(Eq)
 pub enum RedirKind {
     StdoutTrunc,
@@ -204,7 +212,7 @@ pub enum Stmt {
     ContinueStmt { line: u64, col: u64 },
     FallthroughStmt { line: u64, col: u64 },
     BlockStmt { body: Vec<Stmt>, line: u64, col: u64 },
-    ImportStmt { path: str, version: str, names: Vec<str>, line: u64, col: u64 },
+    ImportStmt { path: str, version: str, names: Vec<str>, bindings: Vec<ImportBinding>, line: u64, col: u64 },
     DeferStmt { body: Vec<Stmt>, line: u64, col: u64 },
     ModuleManifest { manifest: Expr, line: u64, col: u64 },
     SourceStmt { path: Expr, line: u64, col: u64 },

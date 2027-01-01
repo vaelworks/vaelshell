@@ -573,13 +573,22 @@ pub fn inspect_source(src: str) -> Value fails { VshError } {
                 tm2.insert("fields", Value.List(field_vals2))
                 td_vals.push(Value.Record(tm2))
             },
-            .ImportStmt { path, version, names, .. } => {
+            .ImportStmt { path, version, names, bindings, .. } => {
                 let name_vals: Vec<Value> = []
                 for n in names { name_vals.push(Value.Str(n.clone())) }
+                let binding_vals: Vec<Value> = []
+                for b in bindings {
+                    let bm: Map<str, Value> = Map.new()
+                    bm.insert("name", Value.Str(b.name.clone()))
+                    bm.insert("alias", Value.Str(b.alias.clone()))
+                    binding_vals.push(Value.Record(bm))
+                }
                 let im: Map<str, Value> = Map.new()
                 im.insert("path", Value.Str(path.clone()))
                 im.insert("version", Value.Str(version.clone()))
                 im.insert("names", Value.List(name_vals))
+                im.insert("bindings", Value.List(binding_vals.clone()))
+                im.insert("aliases", Value.List(binding_vals))
                 imp_vals.push(Value.Record(im))
             },
             _ => (),

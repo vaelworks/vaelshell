@@ -261,20 +261,34 @@ priv fn Parser.try_parse_ident_assign(mut p: Parser) -> Option<Stmt> fails { Vsh
 priv fn Parser.parse_import(mut p: Parser) -> Stmt fails { VshError } {
     let kw = p.advance()
     let names: Vec<str> = []
+    let bindings: Vec<ImportBinding> = []
+    p.skip_newlines()
     if p.peek().kind == .LBrace {
         let _ = p.advance() // {
         p.skip_newlines()
         while p.peek().kind != .RBrace && p.peek().kind != .Eof {
             let n = p.expect(.Ident, "expected symbol name in import { ... }")?
-            names.push(n.text)
+            names.push(n.text.clone())
+            let alias = n.text.clone()
+            p.skip_newlines()
+            if p.peek().kind == .Ident && p.peek().text == "as" {
+                let _ = p.advance() // as
+                p.skip_newlines()
+                let a = p.expect(.Ident, "expected alias identifier after 'as' in import { ... }")?
+                alias = a.text.clone()
+                p.skip_newlines()
+            }
+            bindings.push(ImportBinding { name: n.text.clone(), alias: alias.clone() })
             if p.peek().kind == .Comma { let _ = p.advance() }
             p.skip_newlines()
         }
         let _ = p.expect(.RBrace, "expected '}' closing import list")?
+        p.skip_newlines()
         let from_tok = p.expect(.Ident, "expected 'from' after import { ... }")?
         if from_tok.text != "from" {
             fail .ParseError { line: from_tok.line, col: from_tok.col, message: "expected 'from' after import { ... }, got '${from_tok.text}'" }
         }
+        p.skip_newlines()
     }
     let path = if p.peek().kind == .StrDouble || p.peek().kind == .StrSingle {
         p.advance().text
@@ -290,7 +304,7 @@ priv fn Parser.parse_import(mut p: Parser) -> Stmt fails { VshError } {
         }
         version = vbuf.to_str() catch { std.Malformed { .. } => "" }
     }
-    Stmt.ImportStmt { path: path, version: version, names: names, line: kw.line, col: kw.col }
+    Stmt.ImportStmt { path: path, version: version, names: names, bindings: bindings, line: kw.line, col: kw.col }
 }
 
 priv fn Parser.parse_module_path(mut p: Parser) -> str fails { VshError } {

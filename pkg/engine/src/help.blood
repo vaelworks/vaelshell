@@ -141,7 +141,7 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "csv" { return ["csv-parse", "csv-stringify", "tsv-parse", "tsv-stringify", "parse-csv", "emit-csv", "to-csv", "parse-tsv", "emit-tsv", "to-tsv"] }
     if mod_name == "tsv" { return ["tsv-parse", "tsv-stringify", "parse-tsv", "emit-tsv", "to-tsv"] }
     if mod_name == "dotenv" { return ["dotenv-parse", "dotenv-stringify", "parse-dotenv", "emit-dotenv", "to-dotenv"] }
-    if mod_name == "semver" { return ["parse-semver", "emit-semver", "bump-semver", "semver-satisfies"] }
+    if mod_name == "semver" { return ["semver-parse", "semver-stringify", "semver-bump", "semver-satisfies", "parse-semver", "emit-semver", "bump-semver"] }
     if mod_name == "ansi" {
         return [
             "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "gray", "grey",
@@ -154,12 +154,15 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     if mod_name == "log" { return ["log-debug", "log-info", "log-success", "log-warn", "log-error"] }
     if mod_name == "datetime" {
         return [
+            "datetime-new", "datetime-now", "datetime-add-year", "datetime-add-month",
+            "datetime-add-day", "datetime-add-hour", "datetime-add-minute", "datetime-add-second",
+            "datetime-to-utc", "datetime-from-utc",
             "new-datetime", "add-year", "add-month", "add-day",
             "add-hour", "add-minute", "add-second", "to-utc", "from-utc",
         ]
     }
     if mod_name == "paths" {
-        return ["add-path", "remove-path", "has-path", "resolve-path", "is-absolute-path", "join-path", "pop-path"]
+        return ["path-add", "path-remove", "path-has", "path-resolve", "path-is-absolute", "path-join", "path-pop", "add-path", "remove-path", "has-path", "resolve-path", "is-absolute-path", "join-path", "pop-path"]
     }
     if mod_name == "winreg" {
         return ["reg-get", "reg-set", "reg-delete", "reg-exists", "reg-list", "reg-keys", "reg-values"]
@@ -169,12 +172,14 @@ pub fn std_module_functions(mod_name: str) -> Vec<str> {
     }
     if mod_name == "binary" {
         return [
+            "base64-encode", "base64-decode", "hex-encode", "hex-decode",
+            "bytes-from", "bytes-to-str", "bytes-slice", "bytes-concat", "sha256",
             "encode-base64", "decode-base64", "encode-hex", "decode-hex",
-            "sha256", "to-bytes", "from-bytes", "slice-bytes", "concat-bytes",
+            "to-bytes", "from-bytes", "slice-bytes", "concat-bytes",
         ]
     }
     if mod_name == "workers" {
-        return ["add-work", "start-work", "wait-work", "cancel-work", "remove-work", "get-work-info", "queue-work"]
+        return ["work-add", "work-start", "work-wait", "work-cancel", "work-remove", "work-info", "work-queue", "add-work", "start-work", "wait-work", "cancel-work", "remove-work", "get-work-info", "queue-work"]
     }
     if mod_name == "progress" {
         return ["status-line", "clear-line", "progress-bar", "spinner-frame", "spinner-update", "spinner-done"]
@@ -562,7 +567,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
     if name == "run-tests" {
         return [builtin_param_record("filter", "string", [], false, 0i64, true, "optional glob filter over test names")]
     }
-    if name == "add-work" {
+    if name == "work-add" || name == "add-work" {
         return [
             builtin_param_record("action", "any", [], false, 0i64, false, "closure or script to run"),
             builtin_param_record("name", "string", [], false, -1i64, true, "job name"),
@@ -570,12 +575,132 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
             builtin_param_record("start", "bool", [], false, -1i64, true, "start the job immediately"),
         ]
     }
-    if name == "queue-work" {
+    if name == "work-queue" || name == "queue-work" {
         return [
             builtin_param_record("items", "list", [], false, 0i64, false, "items to process"),
             builtin_param_record("action", "block", [], false, 1i64, false, "worker closure or script"),
             builtin_param_record("concurrency", "long", ["c"], false, -1i64, true, "maximum concurrent workers (default 10)"),
         ]
+    }
+    if name == "work-start" || name == "start-work" {
+        return [
+            builtin_param_record("handles", "list", [], true, 0i64, true, "job handles to start (piped input binds here; omit for all pending)"),
+            builtin_param_record("all", "bool", [], false, -1i64, true, "start every pending job"),
+        ]
+    }
+    if name == "work-wait" || name == "wait-work" {
+        return [
+            builtin_param_record("handles", "list", [], true, 0i64, true, "job handles to wait for (piped input binds here; omit for all)"),
+            builtin_param_record("all", "bool", [], false, -1i64, true, "wait for every job"),
+        ]
+    }
+    if name == "work-cancel" || name == "cancel-work" {
+        return [
+            builtin_param_record("handles", "list", [], true, 0i64, true, "job handles to cancel (piped input binds here)"),
+            builtin_param_record("all", "bool", [], false, -1i64, true, "cancel every pending job"),
+        ]
+    }
+    if name == "work-remove" || name == "remove-work" {
+        return [
+            builtin_param_record("handles", "list", [], true, 0i64, true, "job handles to remove (piped input binds here)"),
+            builtin_param_record("all", "bool", [], false, -1i64, true, "remove every job"),
+        ]
+    }
+    if name == "work-info" || name == "get-work-info" {
+        return [builtin_param_record("handle", "long", [], true, 0i64, true, "job handle to inspect (piped input binds here; omit to list all jobs)")]
+    }
+    if name == "datetime-new" || name == "new-datetime" {
+        return [
+            builtin_param_record("iso_or_year", "any", [], false, 0i64, true, "ISO datetime string, or year (followed by month, day [, hour, minute, second, offset])"),
+            builtin_param_record("month", "long", [], false, 1i64, true, "month when the first argument is a year"),
+        ]
+    }
+    if name == "datetime-now" {
+        return [builtin_param_record("offset", "string", [], false, 0i64, true, "optional timezone offset (e.g. '-06:00' or hours); defaults to UTC")]
+    }
+    if name == "datetime-add-year" || name == "datetime-add-month" || name == "datetime-add-day" || name == "datetime-add-hour" || name == "datetime-add-minute" || name == "datetime-add-second" || name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" {
+        return [
+            builtin_param_record("datetime", "datetime", [], true, 0i64, false, "datetime to shift (piped input binds here)"),
+            builtin_param_record("amount", "long", [], false, 1i64, false, "amount to add (may be negative)"),
+        ]
+    }
+    if name == "datetime-to-utc" || name == "to-utc" {
+        return [builtin_param_record("datetime", "datetime", [], true, 0i64, false, "datetime to convert (piped input binds here)")]
+    }
+    if name == "datetime-from-utc" || name == "from-utc" {
+        return [
+            builtin_param_record("datetime", "datetime", [], true, 0i64, false, "UTC datetime to convert (piped input binds here)"),
+            builtin_param_record("offset", "string", [], false, 1i64, false, "target timezone offset (e.g. '-06:00' or hours)"),
+        ]
+    }
+    if name == "semver-parse" || name == "parse-semver" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "SemVer text to parse (piped input binds here)")]
+    }
+    if name == "semver-stringify" || name == "emit-semver" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "SemVer value or record to stringify (piped input binds here)")]
+    }
+    if name == "semver-bump" || name == "bump-semver" {
+        return [
+            builtin_param_record("version", "any", [], true, 0i64, false, "SemVer value to bump (piped input binds here)"),
+            builtin_param_record("major", "bool", [], false, -1i64, true, "increment the major component"),
+            builtin_param_record("minor", "bool", [], false, -1i64, true, "increment the minor component"),
+            builtin_param_record("patch", "bool", [], false, -1i64, true, "increment the patch component"),
+        ]
+    }
+    if name == "path-add" || name == "add-path" {
+        return [
+            builtin_param_record("path", "string", [], true, 0i64, false, "directory to add to PATH (piped input binds here)"),
+            builtin_param_record("prepend", "bool", [], false, -1i64, true, "prepend instead of append (--prepend)"),
+        ]
+    }
+    if name == "path-remove" || name == "remove-path" {
+        return [builtin_param_record("path", "string", [], true, 0i64, false, "directory to remove from PATH (piped input binds here)")]
+    }
+    if name == "path-has" || name == "has-path" {
+        return [builtin_param_record("path", "string", [], true, 0i64, false, "directory to test for in PATH (piped input binds here)")]
+    }
+    if name == "path-resolve" || name == "resolve-path" {
+        return [builtin_param_record("path", "string", [], true, 0i64, true, "path to resolve against the working directory (piped input binds here)")]
+    }
+    if name == "path-is-absolute" || name == "is-absolute-path" {
+        return [builtin_param_record("path", "string", [], true, 0i64, false, "path to test (piped input binds here)")]
+    }
+    if name == "path-join" || name == "join-path" {
+        return [builtin_param_record("segments", "list", [], false, 0i64, false, "path segments to join (piped input binds first)")]
+    }
+    if name == "path-pop" || name == "pop-path" {
+        return [builtin_param_record("path", "string", [], true, 0i64, false, "path whose parent is returned (piped input binds here)")]
+    }
+    if name == "base64-encode" || name == "encode-base64" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "string or binary to encode (piped input binds here)")]
+    }
+    if name == "base64-decode" || name == "decode-base64" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "base64 text to decode (piped input binds here)")]
+    }
+    if name == "hex-encode" || name == "encode-hex" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "string or binary to encode (piped input binds here)")]
+    }
+    if name == "hex-decode" || name == "decode-hex" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "hex text to decode (piped input binds here)")]
+    }
+    if name == "bytes-from" || name == "to-bytes" {
+        return [builtin_param_record("text", "string", [], true, 0i64, false, "string to convert to UTF-8 bytes (piped input binds here)")]
+    }
+    if name == "bytes-to-str" || name == "from-bytes" {
+        return [builtin_param_record("bytes", "binary", [], true, 0i64, false, "binary to interpret as UTF-8 text (piped input binds here)")]
+    }
+    if name == "bytes-slice" || name == "slice-bytes" {
+        return [
+            builtin_param_record("bytes", "binary", [], true, 0i64, false, "binary to slice (piped input binds here)"),
+            builtin_param_record("offset", "long", [], false, 1i64, false, "byte offset to start at"),
+            builtin_param_record("length", "long", [], false, 2i64, true, "number of bytes to take (default: to the end)"),
+        ]
+    }
+    if name == "bytes-concat" || name == "concat-bytes" {
+        return [builtin_param_record("values", "list", [], true, 0i64, false, "values whose bytes are concatenated (piped input binds first)")]
+    }
+    if name == "sha256" {
+        return [builtin_param_record("value", "any", [], true, 0i64, false, "string or binary to digest (piped input binds here)")]
     }
     if name == "progress-bar" {
         return [
@@ -1012,7 +1137,7 @@ pub fn builtin_param_schemas(name: str) -> Vec<Value> {
 
 /// Returns the declared return type name for a core builtin (`"any"` when undeclared).
 pub fn builtin_return_type(name: str) -> str {
-    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-set-secret" || name == "secret-env-allow" || name == "secret-env-revoke" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
+    if name == "is-file" || name == "is-dir" || name == "path-exists" || name == "exists" || name == "is-symlink" || name == "is-executable" || name == "is-readable" || name == "is-writable" || name == "is-empty" || name == "is-not-empty" || name == "is-null" || name == "is-undefined" || name == "is-elevated" || name == "is-mounted" || name == "semver-satisfies" || name == "path-has" || name == "path-is-absolute" || name == "has-path" || name == "is-absolute-path" || name == "is-color-enabled" || name == "reg-exists" || name == "keychain-exists" || name == "libsecret-exists" || name == "systemd-is-active" || name == "cred-delete" || name == "keychain-delete" || name == "libsecret-delete" || name == "mac-keychain-delete" || name == "unregister-completer" || name == "register-docopt-completer" || name == "env-set" || name == "env-set-secret" || name == "secret-env-allow" || name == "secret-env-revoke" || name == "env-delete" || name == "env-unset" || name == "process-exists" || name == "process-kill" || name == "win-svc-install" || name == "win-svc-remove" || name == "win-svc-start" || name == "win-svc-stop" || name == "win-svc-restart" || name == "schedule-remove" || name == "schedule-enable" || name == "schedule-disable" || name == "schedule-run" {
         return "bool"
     }
     if name == "font-remove" || name == "icon-remove" || name == "menu-remove" || name == "shortcut-remove" || name == "filetype-remove" {
@@ -1051,11 +1176,23 @@ pub fn builtin_return_type(name: str) -> str {
     if name == "complete-line" || name == "list-functions" || name == "list-modules" || name == "list-completers" {
         return "list"
     }
-    if name == "get-function" || name == "get-module" || name == "get-work-info" || name == "mount-find" || name == "systemd-status" || name == "help-info" || name == "docopt-parse" {
+    if name == "get-function" || name == "get-module" || name == "work-info" || name == "get-work-info" || name == "mount-find" || name == "systemd-status" || name == "help-info" || name == "docopt-parse" {
         return "record"
     }
     if is_format_parse_builtin(name) || is_format_stringify_builtin(name) || name == "read-file" || name == "pwd" || name == "cwd" || name == "history" {
         return "any"
+    }
+    if name == "datetime-new" || name == "datetime-now" || name == "datetime-add-year" || name == "datetime-add-month" || name == "datetime-add-day" || name == "datetime-add-hour" || name == "datetime-add-minute" || name == "datetime-add-second" || name == "datetime-to-utc" || name == "datetime-from-utc" || name == "new-datetime" || name == "add-year" || name == "add-month" || name == "add-day" || name == "add-hour" || name == "add-minute" || name == "add-second" || name == "to-utc" || name == "from-utc" {
+        return "datetime"
+    }
+    if name == "path-add" || name == "path-remove" || name == "path-resolve" || name == "path-join" || name == "path-pop" || name == "add-path" || name == "remove-path" || name == "resolve-path" || name == "join-path" || name == "pop-path" || name == "semver-stringify" || name == "emit-semver" {
+        return "string"
+    }
+    if name == "base64-encode" || name == "hex-encode" || name == "bytes-to-str" || name == "sha256" || name == "encode-base64" || name == "encode-hex" || name == "from-bytes" {
+        return "string"
+    }
+    if name == "base64-decode" || name == "hex-decode" || name == "bytes-from" || name == "bytes-slice" || name == "bytes-concat" || name == "decode-base64" || name == "decode-hex" || name == "to-bytes" || name == "slice-bytes" || name == "concat-bytes" {
+        return "binary"
     }
     "any"
 }
@@ -1307,13 +1444,59 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "write-file" { return .Some("write-file <path> <content> [--encoding <enc>] — Write text or binary content to a file.") }
     if name == "format-table" { return .Some("format-table [value] [--columns <cols>] — Format a list/record as an aligned text table.") }
     if name == "semver-satisfies" { return .Some("semver-satisfies <version> <range> — Return true if a SemVer version satisfies a SemVer range (std/semver).") }
-    if name == "add-work" { return .Some("add-work <closure|script> [--name <n>] [--arg <v>] [--start] — Create a background worker job (std/workers).") }
-    if name == "start-work" { return .Some("start-work <handle...> | --all — Start pending background worker jobs (std/workers).") }
-    if name == "wait-work" { return .Some("wait-work <handle...> — Wait for worker jobs and return their result record(s) (std/workers).") }
-    if name == "cancel-work" { return .Some("cancel-work <handle...> — Cancel pending worker jobs (std/workers).") }
-    if name == "remove-work" { return .Some("remove-work <handle...> — Remove completed or cancelled worker jobs (std/workers).") }
-    if name == "get-work-info" { return .Some("get-work-info <handle> — Inspect a worker job's state, stdout, stderr, and result (std/workers).") }
-    if name == "queue-work" { return .Some("queue-work <items> <closure|script> [--concurrency <n>] — Run bounded worker queue over items (std/workers).") }
+    if name == "semver-parse" { return .Some("semver-parse <text> — Parse SemVer text into a record (std/semver; legacy alias: parse-semver).") }
+    if name == "parse-semver" { return .Some("parse-semver <text> — Legacy alias of semver-parse: parse SemVer text (std/semver).") }
+    if name == "semver-stringify" { return .Some("semver-stringify <value> — Render a SemVer value as text (std/semver; legacy alias: emit-semver).") }
+    if name == "emit-semver" { return .Some("emit-semver <value> — Legacy alias of semver-stringify: render a SemVer value as text (std/semver).") }
+    if name == "semver-bump" { return .Some("semver-bump <version> [--major|--minor|--patch] — Bump a SemVer value (std/semver; legacy alias: bump-semver).") }
+    if name == "bump-semver" { return .Some("bump-semver <version> [--major|--minor|--patch] — Legacy alias of semver-bump (std/semver).") }
+    if name == "datetime-new" { return .Some("datetime-new <iso-string> | (year, month, day [, hour, minute, second, offset]) — Build a datetime value (std/datetime; legacy alias: new-datetime).") }
+    if name == "new-datetime" { return .Some("new-datetime <iso-string> | (year, month, day [, hour, minute, second, offset]) — Legacy alias of datetime-new (std/datetime).") }
+    if name == "datetime-now" { return .Some("datetime-now [offset] — Current UTC datetime (std/datetime); an optional timezone offset (e.g. \"-06:00\") expresses it in that zone.") }
+    if name == "datetime-add-year" { return .Some("datetime-add-year <datetime> <amount> — Add years to a datetime, clamping the day to the month length (std/datetime; legacy alias: add-year).") }
+    if name == "add-year" { return .Some("add-year <datetime> <amount> — Legacy alias of datetime-add-year (std/datetime).") }
+    if name == "datetime-add-month" { return .Some("datetime-add-month <datetime> <amount> — Add months to a datetime, clamping the day to the month length (std/datetime; legacy alias: add-month).") }
+    if name == "add-month" { return .Some("add-month <datetime> <amount> — Legacy alias of datetime-add-month (std/datetime).") }
+    if name == "datetime-add-day" { return .Some("datetime-add-day <datetime> <amount> — Add days to a datetime (std/datetime; legacy alias: add-day).") }
+    if name == "add-day" { return .Some("add-day <datetime> <amount> — Legacy alias of datetime-add-day (std/datetime).") }
+    if name == "datetime-add-hour" { return .Some("datetime-add-hour <datetime> <amount> — Add hours to a datetime (std/datetime; legacy alias: add-hour).") }
+    if name == "add-hour" { return .Some("add-hour <datetime> <amount> — Legacy alias of datetime-add-hour (std/datetime).") }
+    if name == "datetime-add-minute" { return .Some("datetime-add-minute <datetime> <amount> — Add minutes to a datetime (std/datetime; legacy alias: add-minute).") }
+    if name == "add-minute" { return .Some("add-minute <datetime> <amount> — Legacy alias of datetime-add-minute (std/datetime).") }
+    if name == "datetime-add-second" { return .Some("datetime-add-second <datetime> <amount> — Add seconds to a datetime (std/datetime; legacy alias: add-second).") }
+    if name == "add-second" { return .Some("add-second <datetime> <amount> — Legacy alias of datetime-add-second (std/datetime).") }
+    if name == "datetime-to-utc" { return .Some("datetime-to-utc <datetime> — Convert a datetime to UTC (std/datetime; legacy alias: to-utc).") }
+    if name == "to-utc" { return .Some("to-utc <datetime> — Legacy alias of datetime-to-utc (std/datetime).") }
+    if name == "datetime-from-utc" { return .Some("datetime-from-utc <datetime> <offset> — Express a UTC datetime in the given offset (std/datetime; legacy alias: from-utc).") }
+    if name == "from-utc" { return .Some("from-utc <datetime> <offset> — Legacy alias of datetime-from-utc (std/datetime).") }
+    if name == "path-add" { return .Some("path-add <dir> [--prepend] — Add a directory to PATH (std/paths; legacy alias: add-path).") }
+    if name == "add-path" { return .Some("add-path <dir> [--prepend] — Legacy alias of path-add (std/paths).") }
+    if name == "path-remove" { return .Some("path-remove <dir> — Remove a directory from PATH (std/paths; legacy alias: remove-path).") }
+    if name == "remove-path" { return .Some("remove-path <dir> — Legacy alias of path-remove (std/paths).") }
+    if name == "path-has" { return .Some("path-has <dir> — True when a directory is on PATH (std/paths; legacy alias: has-path).") }
+    if name == "has-path" { return .Some("has-path <dir> — Legacy alias of path-has (std/paths).") }
+    if name == "path-resolve" { return .Some("path-resolve [path] — Resolve a path against the working directory (std/paths; legacy alias: resolve-path).") }
+    if name == "resolve-path" { return .Some("resolve-path [path] — Legacy alias of path-resolve (std/paths).") }
+    if name == "path-is-absolute" { return .Some("path-is-absolute <path> — True when a path is absolute (std/paths; legacy alias: is-absolute-path).") }
+    if name == "is-absolute-path" { return .Some("is-absolute-path <path> — Legacy alias of path-is-absolute (std/paths).") }
+    if name == "path-join" { return .Some("path-join <segment...> — Join path segments (std/paths; legacy alias: join-path).") }
+    if name == "join-path" { return .Some("join-path <segment...> — Legacy alias of path-join (std/paths).") }
+    if name == "path-pop" { return .Some("path-pop <path> — Parent directory of a path (std/paths; legacy alias: pop-path).") }
+    if name == "pop-path" { return .Some("pop-path <path> — Legacy alias of path-pop (std/paths).") }
+    if name == "work-add" { return .Some("work-add <closure|script> [--name <n>] [--arg <v>] [--start] — Create a background worker job (std/workers; legacy alias: add-work).") }
+    if name == "add-work" { return .Some("add-work <closure|script> [--name <n>] [--arg <v>] [--start] — Legacy alias of work-add: create a background worker job (std/workers).") }
+    if name == "work-start" { return .Some("work-start <handle...> | --all — Start pending background worker jobs (std/workers; legacy alias: start-work).") }
+    if name == "start-work" { return .Some("start-work <handle...> | --all — Legacy alias of work-start: start pending background worker jobs (std/workers).") }
+    if name == "work-wait" { return .Some("work-wait <handle...> — Wait for worker jobs and return their result record(s) (std/workers; legacy alias: wait-work).") }
+    if name == "wait-work" { return .Some("wait-work <handle...> — Legacy alias of work-wait: wait for worker jobs (std/workers).") }
+    if name == "work-cancel" { return .Some("work-cancel <handle...> — Cancel pending worker jobs (std/workers; legacy alias: cancel-work).") }
+    if name == "cancel-work" { return .Some("cancel-work <handle...> — Legacy alias of work-cancel: cancel pending worker jobs (std/workers).") }
+    if name == "work-remove" { return .Some("work-remove <handle...> — Remove completed or cancelled worker jobs (std/workers; legacy alias: remove-work).") }
+    if name == "remove-work" { return .Some("remove-work <handle...> — Legacy alias of work-remove: remove completed or cancelled worker jobs (std/workers).") }
+    if name == "work-info" { return .Some("work-info <handle> — Inspect a worker job's state, stdout, stderr, and result (std/workers; legacy alias: get-work-info).") }
+    if name == "get-work-info" { return .Some("get-work-info <handle> — Legacy alias of work-info: inspect a worker job (std/workers).") }
+    if name == "work-queue" { return .Some("work-queue <items> <closure|script> [--concurrency <n>] — Run bounded worker queue over items (std/workers; legacy alias: queue-work).") }
+    if name == "queue-work" { return .Some("queue-work <items> <closure|script> [--concurrency <n>] — Legacy alias of work-queue: run bounded worker queue over items (std/workers).") }
     if name == "progress-bar" { return .Some("progress-bar <current> <total> [--width <n>] [--label <s>] [--done] — Render a live carriage-return progress bar (std/progress).") }
     if name == "status-line" { return .Some("status-line <text> — Render a live single-line status update (std/progress).") }
     if name == "help" { return .Some("help [<function>] [--param <name>] — Display help for functions, parameters, or builtins (std/help).") }
@@ -1387,15 +1570,23 @@ pub fn format_builtin_help(name: str) -> Option<str> {
     if name == "clear" { return .Some("clear <var|env-name...> — Clear secret variable(s) in place (zeroizes Value.Secret slots) and/or remove encrypted env var(s) by name (e.g. clear GH_TOKEN); a non-variable value is cleared by value. Alias forms: clear-all, clear-secret.") }
     if name == "clear-secret" { return .Some("clear-secret <var|env-name...> — Explicitly clear secrets from memory: secret variables are zeroized in place, and encrypted env vars named directly (bare name, $$env.NAME, or a $$env.NAME value) are removed from the environment together with their active with-secrets plaintext/redaction state. Multiple targets are cleared in order; returns the last cleared value.") }
     if name == "clear-all" { return .Some("clear-all [<var|env-name>...] — With arguments: like clear-secret for each target. With NO arguments: clears ALL secrets from memory — every secret variable in every scope, every encrypted (vsh:enc:v1:...) env var, and all active-secret/redaction state (plain env vars are left intact). Also runs automatically on script/REPL/CLI exit.") }
-    if name == "encode-base64" { return .Some("encode-base64 <string|binary> — Encode bytes as standard base64 text (std/binary).") }
-    if name == "decode-base64" { return .Some("decode-base64 <string> — Decode base64 text to binary; fails cleanly on invalid input (std/binary).") }
-    if name == "encode-hex" { return .Some("encode-hex <string|binary> — Encode bytes as lowercase hex (std/binary).") }
-    if name == "decode-hex" { return .Some("decode-hex <string> — Decode hex text to binary; fails cleanly on invalid input (std/binary).") }
+    if name == "base64-encode" { return .Some("base64-encode <string|binary> — Encode bytes as standard base64 text (std/binary; legacy alias: encode-base64).") }
+    if name == "encode-base64" { return .Some("encode-base64 <string|binary> — Legacy alias of base64-encode: encode bytes as standard base64 text (std/binary).") }
+    if name == "base64-decode" { return .Some("base64-decode <string> — Decode base64 text to binary; fails cleanly on invalid input (std/binary; legacy alias: decode-base64).") }
+    if name == "decode-base64" { return .Some("decode-base64 <string> — Legacy alias of base64-decode: decode base64 text to binary (std/binary).") }
+    if name == "hex-encode" { return .Some("hex-encode <string|binary> — Encode bytes as lowercase hex (std/binary; legacy alias: encode-hex).") }
+    if name == "encode-hex" { return .Some("encode-hex <string|binary> — Legacy alias of hex-encode: encode bytes as lowercase hex (std/binary).") }
+    if name == "hex-decode" { return .Some("hex-decode <string> — Decode hex text to binary; fails cleanly on invalid input (std/binary; legacy alias: decode-hex).") }
+    if name == "decode-hex" { return .Some("decode-hex <string> — Legacy alias of hex-decode: decode hex text to binary (std/binary).") }
     if name == "sha256" { return .Some("sha256 <string|binary> — SHA-256 digest of the value's bytes as lowercase hex (std/binary).") }
-    if name == "to-bytes" { return .Some("to-bytes <string> — UTF-8 bytes of a string as binary (std/binary).") }
-    if name == "from-bytes" { return .Some("from-bytes <binary> — Interpret binary bytes as a UTF-8 string (lossy) (std/binary).") }
-    if name == "slice-bytes" { return .Some("slice-bytes <binary> <offset> [length] — Subrange of a binary value (std/binary).") }
-    if name == "concat-bytes" { return .Some("concat-bytes <binary...> — Concatenate two or more binary values (std/binary).") }
+    if name == "bytes-from" { return .Some("bytes-from <string> — UTF-8 bytes of a string as binary (std/binary; legacy alias: to-bytes).") }
+    if name == "to-bytes" { return .Some("to-bytes <string> — Legacy alias of bytes-from: UTF-8 bytes of a string as binary (std/binary).") }
+    if name == "bytes-to-str" { return .Some("bytes-to-str <binary> — Interpret binary bytes as a UTF-8 string (lossy) (std/binary; legacy alias: from-bytes).") }
+    if name == "from-bytes" { return .Some("from-bytes <binary> — Legacy alias of bytes-to-str: interpret binary bytes as a UTF-8 string (lossy) (std/binary).") }
+    if name == "bytes-slice" { return .Some("bytes-slice <binary> <offset> [length] — Subrange of a binary value (std/binary; legacy alias: slice-bytes).") }
+    if name == "slice-bytes" { return .Some("slice-bytes <binary> <offset> [length] — Legacy alias of bytes-slice: subrange of a binary value (std/binary).") }
+    if name == "bytes-concat" { return .Some("bytes-concat <binary...> — Concatenate two or more binary values (std/binary; legacy alias: concat-bytes).") }
+    if name == "concat-bytes" { return .Some("concat-bytes <binary...> — Legacy alias of bytes-concat: concatenate two or more binary values (std/binary).") }
     if name == "assert-ok" { return .Some("assert-ok <condition> [message] — Fail unless <condition> is true (std/assert; unambiguous alias of ok).") }
     if name == "assert-true" { return .Some("assert-true <condition> [message] — Fail unless <condition> is true (std/assert).") }
     if name == "assert-false" { return .Some("assert-false <condition> [message] — Fail unless <condition> is false (std/assert).") }

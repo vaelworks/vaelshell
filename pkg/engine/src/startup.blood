@@ -37,6 +37,7 @@ pub struct DirRcLayer {
     pub saved_vars: Map<str, Option<Slot>>,
     pub saved_funcs: Map<str, Option<FnDef>>,
     pub saved_aliases: Map<str, Option<str>>,
+    pub saved_fn_aliases: Map<str, Option<str>>,
     pub saved_completers: Map<str, Option<Value>>,
     pub saved_docopt_completers: Map<str, Option<Value>>,
 }
@@ -911,7 +912,13 @@ priv fn dir_rc_stmt_fp(stmt: Stmt) -> str {
         .FallthroughStmt { .. } => "fallthrough;",
         .BlockStmt { body, .. } => "{${dir_rc_stmts_fp(body)}}",
         .DeferStmt { body, .. } => "defer{${dir_rc_stmts_fp(body)}}",
-        .ImportStmt { path, version, names, .. } => "import ${path}@${version}(${std.text.join(names.clone(), ",")});",
+        .ImportStmt { path, version, names, bindings, .. } => {
+            let binding_parts: Vec<str> = []
+            for b in bindings {
+                binding_parts.push(if b.alias == b.name { b.name.clone() } else { "${b.name} as ${b.alias}" })
+            }
+            "import ${path}@${version}(${std.text.join(names.clone(), ",")})[${std.text.join(binding_parts.clone(), ",")}];"
+        },
         .ModuleManifest { manifest, .. } => "module(${dir_rc_expr_fp(manifest)});",
         .SourceStmt { path, .. } => "source(${dir_rc_expr_fp(path)});",
         .ExprStmt { expr, .. } => "${dir_rc_expr_fp(expr)};",
@@ -947,7 +954,8 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
 
     // Unload layers that no longer apply, innermost first (LIFO rollback).
     while ev.active_dir_rcs.len() > common {
-        let empty_layer = DirRcLayer { dir: "", file: "", saved_env: Map.new(), saved_vars: Map.new(), saved_funcs: Map.new(), saved_aliases: Map.new(), saved_completers: Map.new(), saved_docopt_completers: Map.new() }
+        let empty_layer = DirRcLayer { dir: "", file: "", saved_env: Map.new(), saved_vars: Map.new(), saved_funcs: Map.new(), saved_aliases: Map.new(),
+                saved_fn_aliases: Map.new(), saved_completers: Map.new(), saved_docopt_completers: Map.new() }
         let layer = ev.active_dir_rcs.pop() catch { NotFound { .. } => empty_layer }
         for k in layer.saved_env.keys_view() {
             match layer.saved_env.lookup(k.clone()) {
@@ -978,6 +986,13 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
             match layer.saved_aliases.lookup(k.clone()) {
                 .Some(.Some(old)) => { ev.aliases.insert(k.clone(), old.clone()) },
                 .Some(.None) => { let _ = ev.aliases.remove(k.clone()) },
+                .None => (),
+            }
+        }
+        for k in layer.saved_fn_aliases.keys_view() {
+            match layer.saved_fn_aliases.lookup(k.clone()) {
+                .Some(.Some(old)) => { ev.fn_aliases.insert(k.clone(), old.clone()) },
+                .Some(.None) => { let _ = ev.fn_aliases.remove(k.clone()) },
                 .None => (),
             }
         }
@@ -1013,6 +1028,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
                 saved_vars: Map.new(),
                 saved_funcs: Map.new(),
                 saved_aliases: Map.new(),
+                saved_fn_aliases: Map.new(),
                 saved_completers: Map.new(),
                 saved_docopt_completers: Map.new(),
             })
@@ -1023,6 +1039,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
         let before_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
         let before_funcs = ev.funcs.clone()
         let before_aliases = ev.aliases.clone()
+        let before_fn_aliases = ev.fn_aliases.clone()
         let before_completers = ev.completers.clone()
         let before_docopt_completers = ev.docopt_completers.clone()
 
@@ -1032,6 +1049,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
         let after_vars = if ev.scopes.len() > 0u64 { ev.scopes[0u64].clone() } else { Map.new() }
         let after_funcs = ev.funcs.clone()
         let after_aliases = ev.aliases.clone()
+        let after_fn_aliases = ev.fn_aliases.clone()
         let after_completers = ev.completers.clone()
         let after_docopt_completers = ev.docopt_completers.clone()
 
@@ -1119,6 +1137,27 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
             }
         }
 
+        let saved_fn_aliases: Map<str, Option<str>> = Map.new()
+        for k in after_fn_aliases.keys_view() {
+            let before_v: Option<str> = before_fn_aliases.lookup(k.clone())
+            let changed = match (before_v.clone(), after_fn_aliases.lookup(k.clone())) {
+                (.Some(b), .Some(a)) => b != a,
+                (.None, .Some(_)) => true,
+                _ => false,
+            }
+            if changed {
+                saved_fn_aliases.insert(k.clone(), before_v)
+            }
+        }
+        for k in before_fn_aliases.keys_view() {
+            if after_fn_aliases.lookup(k.clone()) is .None {
+                match before_fn_aliases.lookup(k.clone()) {
+                    .Some(old) => { saved_fn_aliases.insert(k.clone(), .Some(old.clone())) },
+                    .None => (),
+                }
+            }
+        }
+
         let saved_completers: Map<str, Option<Value>> = Map.new()
         for k in after_completers.keys_view() {
             let before_v: Option<Value> = before_completers.lookup(k.clone())
@@ -1168,6 +1207,7 @@ pub fn Evaluator.sync_dir_rcs(mut ev: Evaluator) needs { std.sys.Clock, std.sys.
             saved_vars: saved_vars,
             saved_funcs: saved_funcs,
             saved_aliases: saved_aliases,
+            saved_fn_aliases: saved_fn_aliases,
             saved_completers: saved_completers,
             saved_docopt_completers: saved_docopt_completers,
         })
