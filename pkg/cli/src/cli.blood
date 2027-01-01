@@ -78,7 +78,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh - [args...]                                             Read script from stdin and run it non-interactively (e.g. curl <url> | vsh -)\n  vsh -s [-- args...]                                         Same as 'vsh -' (bash-style -s): read script from stdin, args become $$args\n  vsh run <file.vsh|.vash> [args...]\n  vsh check <file.vsh|.vash> [--json]\n  vsh inspect <file.vsh|.vash> [--json]                    Zero-execution static inspection (never runs the file)\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh test [paths...] [--filter <glob>] [--json] [--clean]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh|.vash> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n  --error-format=json      Print machine-readable JSON diagnostics to stderr (also '--error-format json')\n  --readonly-fs            Sandbox: block filesystem writes, output redirections, and pkg mutations\n  --allow-dir <dir>        Sandbox: restrict file reads/writes/source to <dir> (repeatable)\n  --allow-module <pattern> Embedder policy: only import modules matching <pattern> (exact or glob like std/*; repeatable)\n  --deny-module <pattern>  Embedder policy: never import modules matching <pattern> (wins over --allow-module; repeatable)\n  --no-exec                Sandbox: block external OS command execution\n  --no-unprotect           Sandbox: disable unprotect(...) ('sandbox: unprotect is disabled'); with-secrets -- <cmd> and secret-env-allow spawns still decrypt for allowlisted commands\n  --dry-run                Sandbox: log external commands and writes to stderr without performing them\n  --timeout <duration>     Default external command timeout (e.g. 500ms, 5s, 2m)\n  (env) VSH_CLEAN=1        Equivalent to --clean (skips startup profiles/rc/dir-rc)\n\nMachine-readable output (for agents/tooling):\n  vsh check <file> --json        {\"ok\":bool,\"file\":\"...\",\"errors\":[{\"kind\",\"line\",\"col\",\"message\"}]} (exit 0/2)\n  vsh inspect <file> [--json]    Declared functions/typedefs/imports (tokenize+parse only; never executes)\n  vsh test --json [paths...]     {\"passed\",\"failed\",\"skipped\",\"total\",\"files\":[...]} (exit 0 if failed==0 else 1)\n  --error-format=json            {\"kind\":\"lex|parse|check|runtime\",\"code\",\"line\",\"col\",\"message\",\"trace\"} on stderr\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
+            write_out("VaelShell (vsh) 0.1.0\n\nUsage:\n  vsh                                                         Start interactive REPL\n  vsh -c <source> [--no-runtime-types] [--posix-fallbacks] [-- args...]\n  vsh - [args...]                                             Read script from stdin and run it non-interactively (e.g. curl <url> | vsh -)\n  vsh -s [-- args...]                                         Same as 'vsh -' (bash-style -s): read script from stdin, args become $$args\n  vsh run <file.vsh|.vash> [args...]\n  vsh check <file.vsh|.vash> [--json]\n  vsh inspect <file.vsh|.vash> [--json]                    Zero-execution static inspection (never runs the file)\n  vsh complete <line> [--cursor <n>] [--json] [--clean|--no-rc|--no-profile]\n  vsh protect [options] [value]                            Encrypt a value (stdin by default) into a base64 VSHP envelope\n  vsh unprotect [options] [value]                          Decrypt a VSHP envelope (stdin by default) back to its exact bytes\n  vsh test [paths...] [--filter <glob>] [--json] [--clean]\n  vsh trust [path] | trust list | untrust [path]        Manage trusted directory .vshrc files\n  vsh lsp                                                     Start Language Server (stdio)\n  vsh pkg add <gh:owner/repo@version> [--path <subpath>] [--name <alias>]\n  vsh pkg list | update [name] | remove <name> | sync [dir]\n  vsh <file.vsh|.vash> [args...]\n\nStartup flags (REPL, and scripts when explicitly requested):\n  -l, --login              Login shell: source profile files (and logout on exit)\n  --rc <file>              Source <file> as the interactive rc instead of vshrc lookup\n  --no-rc, --norc          Do not source any rc file\n  --no-profile, --noprofile  Do not source profile/logout files\n  --clean                  Shorthand for --no-rc --no-profile\n  --noninteractive, --non-interactive  Never prompt; untrusted directory .vshrc files are skipped\n  --allow-dir-rc           Load directory .vshrc files without trust for this run\n  --error-format=json      Print machine-readable JSON diagnostics to stderr (also '--error-format json')\n  --readonly-fs            Sandbox: block filesystem writes, output redirections, and pkg mutations\n  --allow-dir <dir>        Sandbox: restrict file reads/writes/source to <dir> (repeatable)\n  --allow-module <pattern> Embedder policy: only import modules matching <pattern> (exact or glob like std/*; repeatable)\n  --deny-module <pattern>  Embedder policy: never import modules matching <pattern> (wins over --allow-module; repeatable)\n  --no-exec                Sandbox: block external OS command execution\n  --no-unprotect           Sandbox: disable unprotect(...) ('sandbox: unprotect is disabled'); with-secrets -- <cmd> and secret-env-allow spawns still decrypt for allowlisted commands\n  --dry-run                Sandbox: log external commands and writes to stderr without performing them\n  --timeout <duration>     Default external command timeout (e.g. 500ms, 5s, 2m)\n  (env) VSH_CLEAN=1        Equivalent to --clean (skips startup profiles/rc/dir-rc)\n\nMachine-readable output (for agents/tooling):\n  vsh check <file> --json        {\"ok\":bool,\"file\":\"...\",\"errors\":[{\"kind\",\"line\",\"col\",\"message\"}]} (exit 0/2)\n  vsh inspect <file> [--json]    Declared functions/typedefs/imports (tokenize+parse only; never executes)\n  vsh test --json [paths...]     {\"passed\",\"failed\",\"skipped\",\"total\",\"files\":[...]} (exit 0 if failed==0 else 1)\n  --error-format=json            {\"kind\":\"lex|parse|check|runtime\",\"code\",\"line\",\"col\",\"message\",\"trace\"} on stderr\n\nScripts (vsh <file>, vsh -c) stay clean by default: no profile or global vshrc is\nloaded unless --login or --rc <file> is passed explicitly. Directory .vshrc files\nload only when trusted (see 'vsh trust'), or with --allow-dir-rc, unless\n--no-rc, --no-profile, or --clean is used; system/user config files always load.\n")
             return 0u8
         }
         if a == "--version" || a == "-V" {
@@ -265,6 +265,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             let rest: Vec<str> = []
             for idx2 in (i + 1u64)..args.len() { rest.push(args[idx2].clone()) }
             return run_test_cli(opts, rest)
+        }
+        if a == "protect" && mode.is_empty() {
+            let rest: Vec<str> = []
+            for idx2 in (i + 1u64)..args.len() { rest.push(args[idx2].clone()) }
+            return run_protect_cli(opts, rest)
+        }
+        if a == "unprotect" && mode.is_empty() {
+            let rest: Vec<str> = []
+            for idx2 in (i + 1u64)..args.len() { rest.push(args[idx2].clone()) }
+            return run_unprotect_cli(opts, rest)
         }
         if a == "inspect" && mode.is_empty() {
             mode = "inspect"
@@ -517,6 +527,711 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         return out.code.to_u8()
     }
     1u8
+}
+
+/// Reads all of stdin until EOF as raw bytes (binary-safe).
+priv fn cli_read_stdin_bytes() -> Vec<u8> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(buf)
+}
+
+/// Writes raw `bytes` to stdout.
+priv fn cli_write_stdout_bytes(bytes: Vec<u8>) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(bytes.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Returns `bytes` with a single trailing `\r\n` or `\n` removed.
+priv fn cli_trim_one_trailing_newline(bytes: Vec<u8>) -> Vec<u8> {
+    let end0 = bytes.len()
+    let end = if end0 > 0u64 && bytes[end0 - 1u64] == 10u8 {
+        let cut = if end0 > 1u64 && bytes[end0 - 2u64] == 13u8 { end0 - 2u64 } else { end0 - 1u64 }
+        cut
+    } else {
+        end0
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < end {
+        out.push(bytes[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Reads `path` as raw bytes, or `.None` when unreadable.
+priv fn cli_read_file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+    got
+}
+
+/// Reads `path` as UTF-8 text, or `.None` when unreadable or malformed.
+priv fn cli_read_file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes_opt = cli_read_file_bytes(path.clone())
+    match bytes_opt {
+        .Some(bytes) => {
+            let decoded: Option<str> = try { Option.Some(std.text.from_utf8(bytes.clone())?) } catch { std.Malformed { .. } => Option.None }
+            decoded
+        },
+        .None => .None,
+    }
+}
+
+/// Writes `data` to `path` atomically (sibling temp file + rename).
+/// Returns `false` when the write failed.
+priv fn cli_write_atomic(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let parent: str = try { std.path.parent(path.clone())? } catch { NotFound { .. } => "".clone() }
+    if !parent.is_empty() {
+        let _mk: Option<()> = try { std.sys.Fs.make_dir_all(parent.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let tmp = "${path}.tmp-vael"
+    let wrote: Option<()> = try { std.sys.Fs.write(tmp.clone(), data.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let ok = false
+    if wrote.is_some() {
+        let renamed: Option<()> = try { std.sys.Fs.rename(tmp.clone(), path.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        if renamed.is_some() {
+            ok = true
+        } else {
+            let direct: Option<()> = try { std.sys.Fs.write(path.clone(), data.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            ok = direct.is_some()
+            let _rm: Option<()> = try { std.sys.Fs.remove(tmp.clone())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        }
+    }
+    ok
+}
+
+/// Resolves the `--key`/`--key-env` pair into protect key material.
+/// Returns `(material, exit_code)`; on a non-zero exit the diagnostic
+/// has already been printed to stderr.
+priv fn cli_resolve_key(key_text: Option<str>, key_env: Option<str>, sub: str) -> (Option<vaelshell.engine.Value>, u8) needs { std.sys.Env, std.sys.Stdio } {
+    if key_text.is_some() && key_env.is_some() {
+        write_err("vsh ${sub}: --key and --key-env are mutually exclusive\n")
+        return (.None, 2u8)
+    }
+    if key_env is .Some(var_name) {
+        match std.sys.Env.var(var_name.clone()) {
+            .Some(v) => return (.Some(vaelshell.engine.Value.Str(v.clone())), 0u8),
+            .None => {
+                write_err("vsh ${sub}: environment variable '${var_name}' is not set\n")
+                return (.None, 1u8)
+            },
+        }
+    }
+    match key_text.clone() {
+        .Some(k) => (.Some(vaelshell.engine.Value.Str(k.clone())), 0u8),
+        .None => (.None, 0u8),
+    }
+}
+
+/// Handles `vsh protect [options] [value]`: encrypts a positional value,
+/// `--input-file` contents, an `--input-env` variable, stdin (default),
+/// or every `# vsh:secret` entry of a `--encrypt-env` dotenv file into
+/// a VSHP envelope (base64 text, `vsh:enc:v1:`-prefixed with `--prefix`,
+/// or raw binary with `--binary`).
+priv fn run_protect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, vaelshell.engine.WinEnvBroadcast } {
+    let opts = opts_in.clone()
+    let readonly_fs = opts.readonly_fs
+    let dry_run = opts.dry_run
+    let positional = ""
+    let has_positional = false
+    let input_file = ""
+    let input_env = ""
+    let encrypt_env = ""
+    let out_file = ""
+    let prefix_flag = false
+    let binary_flag = false
+    let raw_flag = false
+    let key_text: Option<str> = .None
+    let key_env: Option<str> = .None
+    let after_dashdash = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if !after_dashdash && (a == "--help" || a == "-h") {
+            write_out("Usage: vsh protect [options] [value]\n\nEncrypt a value into a self-contained VSHP envelope (AES-256-GCM, keyed by --key/--key-env or the per-user master key) and print it as base64, ready to paste into a `# vsh:encrypted secret` dotenv entry or an `export encrypted secret` line.\n\nOptions:\n  (stdin)                 Default input when no positional value or --input-* flag is given\n                          (trims a single trailing \\r\\n or \\n unless --raw is passed)\n  -i, --input-file <path> Read exact raw bytes from <path>\n  -e, --input-env <var>   Read value from OS environment variable <var> (fails if unset)\n      --encrypt-env <path> Encrypt all `# vsh:secret` entries in dotenv file <path>\n                          in-place (or to -o/--out-file), rewriting `# vsh:secret` to\n                          `# vsh:encrypted secret` and leaving other lines untouched\n  -o, --out-file <path>   Write output to <path> instead of stdout (atomic, 0600 best-effort)\n      --prefix            Prefix base64 output with `vsh:enc:v1:`\n      --binary            Write raw binary VSHP bytes instead of base64 text\n      --raw               Do not trim trailing newline when reading from stdin\n      --key <base64>      Optional custom base64 key (PBKDF2/HKDF-SHA256)\n      --key-env <var>     Read custom base64 key from OS environment variable <var>\n      --dry-run           Log planned file write without modifying disk\n      --readonly-fs       Refuse file writes\n  -h, --help              Print help\n")
+            return 0u8
+        }
+        if after_dashdash {
+            if has_positional {
+                write_err("vsh protect: unexpected extra argument '${a}'\n")
+                return 2u8
+            }
+            positional = a.clone()
+            has_positional = true
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_dashdash = true
+            i += 1u64
+            continue
+        }
+        if a == "--readonly-fs" || a == "--read-only-fs" {
+            readonly_fs = true
+            i += 1u64
+            continue
+        }
+        if a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+            continue
+        }
+        if a == "--prefix" {
+            prefix_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "--binary" {
+            binary_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "--raw" {
+            raw_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "-i" || a == "--input-file" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh protect: --input-file requires a path\n")
+                return 2u8
+            }
+            input_file = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--input-file=") {
+            input_file = a[13u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-i=") {
+            input_file = a[3u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "-e" || a == "--input-env" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh protect: --input-env requires a variable name\n")
+                return 2u8
+            }
+            input_env = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--input-env=") {
+            input_env = a[12u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-e=") {
+            input_env = a[3u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--encrypt-env" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh protect: --encrypt-env requires a path\n")
+                return 2u8
+            }
+            encrypt_env = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--encrypt-env=") {
+            encrypt_env = a[14u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "-o" || a == "--out-file" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh protect: --out-file requires a path\n")
+                return 2u8
+            }
+            out_file = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--out-file=") {
+            out_file = a[11u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-o=") {
+            out_file = a[3u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--key" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh protect: --key requires a value\n")
+                return 2u8
+            }
+            key_text = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--key=") {
+            key_text = .Some(a[6u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--key-env" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh protect: --key-env requires a variable name\n")
+                return 2u8
+            }
+            key_env = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--key-env=") {
+            key_env = .Some(a[10u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") && a != "-" {
+            write_err("vsh protect: unknown option '${a}'\n")
+            return 2u8
+        }
+        if has_positional {
+            write_err("vsh protect: unexpected extra argument '${a}'\n")
+            return 2u8
+        }
+        positional = a.clone()
+        has_positional = true
+        i += 1u64
+    }
+
+    let mode_count = (if has_positional { 1u64 } else { 0u64 }) + (if input_file.is_empty() { 0u64 } else { 1u64 }) + (if input_env.is_empty() { 0u64 } else { 1u64 }) + (if encrypt_env.is_empty() { 0u64 } else { 1u64 })
+    if mode_count > 1u64 {
+        write_err("vsh protect: only one input mode may be given (positional value, --input-file, --input-env, or --encrypt-env)\n")
+        return 2u8
+    }
+    if !encrypt_env.is_empty() && (prefix_flag || binary_flag || raw_flag) {
+        write_err("vsh protect: --prefix, --binary, and --raw cannot be combined with --encrypt-env\n")
+        return 2u8
+    }
+    let planned_write = !encrypt_env.is_empty() || !out_file.is_empty()
+    if readonly_fs && planned_write {
+        write_err("sandbox: filesystem is read-only\n")
+        return 1u8
+    }
+    let (key_opt, key_code) = cli_resolve_key(key_text.clone(), key_env.clone(), "protect".clone())
+    if key_code != 0u8 {
+        return key_code
+    }
+    let ev = vaelshell.engine.Evaluator.new(opts.clone())
+
+    if !encrypt_env.is_empty() {
+        let dest = if out_file.is_empty() { encrypt_env.clone() } else { out_file.clone() }
+        let text_opt = cli_read_file_text(encrypt_env.clone())
+        if text_opt is .None {
+            write_err("vsh protect: cannot read '${encrypt_env}'\n")
+            return 1u8
+        }
+        let text = text_opt ?? ""
+        let run_err = ""
+        let result_opt: Option<(str, u64)> = try {
+            Option.Some(vaelshell.engine.encrypt_dotenv_secrets(ev.clone(), text.clone(), key_opt.clone())?)
+        } catch {
+            vaelshell.engine.VshError.RuntimeError { message, .. } => {
+                run_err = message.clone()
+                Option.None
+            },
+            _ => {
+                run_err = "failed to encrypt dotenv secrets".clone()
+                Option.None
+            },
+        }
+        if result_opt is .None {
+            write_err("vsh protect: ${run_err}\n")
+            return 1u8
+        }
+        let (new_text, changed) = result_opt ?? ("".clone(), 0u64)
+        if dry_run {
+            write_err("[dry-run] protect --encrypt-env ${encrypt_env} -> ${dest} (${changed} secret(s))\n")
+            return 0u8
+        }
+        if !cli_write_atomic(dest.clone(), std.bytes.of_str(new_text.clone())) {
+            write_err("vsh protect: cannot write '${dest}'\n")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    let plaintext: Vec<u8> = []
+    if has_positional {
+        plaintext = std.bytes.of_str(positional.clone())
+    } else if !input_file.is_empty() {
+        match cli_read_file_bytes(input_file.clone()) {
+            .Some(b) => { plaintext = b.clone() },
+            .None => {
+                write_err("vsh protect: cannot read '${input_file}'\n")
+                return 1u8
+            },
+        }
+    } else if !input_env.is_empty() {
+        match std.sys.Env.var(input_env.clone()) {
+            .Some(v) => { plaintext = std.bytes.of_str(v.clone()) },
+            .None => {
+                write_err("vsh protect: environment variable '${input_env}' is not set\n")
+                return 1u8
+            },
+        }
+    } else {
+        let stdin_bytes = cli_read_stdin_bytes()
+        plaintext = if raw_flag { stdin_bytes.clone() } else { cli_trim_one_trailing_newline(stdin_bytes.clone()) }
+    }
+
+    let run_err2 = ""
+    let blob_opt: Option<Vec<u8>> = try {
+        Option.Some(ev.protect_to_blob(plaintext.clone(), key_opt.clone())?)
+    } catch {
+        vaelshell.engine.VshError.RuntimeError { message, .. } => {
+            run_err2 = message.clone()
+            Option.None
+        },
+        _ => {
+            run_err2 = "protect failed".clone()
+            Option.None
+        },
+    }
+    if blob_opt is .None {
+        write_err("vsh protect: ${run_err2}\n")
+        return 1u8
+    }
+    let blob = blob_opt ?? []
+    let out_bytes: Vec<u8> = if binary_flag {
+        blob.clone()
+    } else {
+        let b64 = vaelshell.engine.base64_encode(blob.clone())
+        if prefix_flag {
+            std.bytes.of_str("vsh:enc:v1:${b64}\n".clone())
+        } else {
+            std.bytes.of_str("${b64}\n".clone())
+        }
+    }
+    if !out_file.is_empty() {
+        if dry_run {
+            write_err("[dry-run] protect -> ${out_file}\n")
+            return 0u8
+        }
+        if !cli_write_atomic(out_file.clone(), out_bytes.clone()) {
+            write_err("vsh protect: cannot write '${out_file}'\n")
+            return 1u8
+        }
+        return 0u8
+    }
+    cli_write_stdout_bytes(out_bytes.clone())
+    0u8
+}
+
+/// Handles `vsh unprotect [options] [value]`: decrypts a positional
+/// protected value, `--input-file` contents, an `--input-env` variable,
+/// or stdin (raw binary `VSHP`, `vsh:enc:v1:<base64>`, `vshp1:<base64>`,
+/// or bare base64), or every `# vsh:encrypted secret` entry of a
+/// `--decrypt-env` dotenv file, writing the exact plaintext bytes.
+priv fn run_unprotect_cli(opts_in: vaelshell.engine.RunOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, neotales.os.Sys, neotales.linux.libsecret.SecretStore, neotales.os.keyring.Keyring, neotales.win.reg.RegStore, neotales.win.acl.Acl, neotales.win.scheduler.TaskScheduler, neotales.win.accounts.AccountStore, neotales.win.service.ServiceManager, neotales.win.cred.WinCredStore, neotales.darwin.keychain.KeychainStore, neotales.linux.mounts.Mounts, neotales.darwin.launchd.Launchd, crypto.Crypto, http.Client, std.sys.Net, std.sys.Dns, vaelshell.engine.WinEnvBroadcast } {
+    let opts = opts_in.clone()
+    let readonly_fs = opts.readonly_fs
+    let dry_run = opts.dry_run
+    let no_unprotect = !opts.allow_unprotect
+    let positional = ""
+    let has_positional = false
+    let input_file = ""
+    let input_env = ""
+    let decrypt_env = ""
+    let out_file = ""
+    let key_text: Option<str> = .None
+    let key_env: Option<str> = .None
+    let after_dashdash = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if !after_dashdash && (a == "--help" || a == "-h") {
+            write_out("Usage: vsh unprotect [options] [value]\n\nDecrypt a VSHP envelope (raw binary, `vsh:enc:v1:<base64>`, `vshp1:<base64>`, or bare base64) back to its exact bytes.\n\nOptions:\n  (stdin)                 Default input when no positional value or --input-* flag is given\n  -i, --input-file <path> Read protected data (base64, vsh:enc:v1:, or raw binary VSHP) from <path>\n  -e, --input-env <var>   Read protected value from OS environment variable <var>\n      --decrypt-env <path> Decrypt all `# vsh:encrypted secret` entries in dotenv file <path>\n                          in-place (or to -o/--out-file), rewriting `# vsh:encrypted secret`\n                          back to `# vsh:secret`\n  -o, --out-file <path>   Write decrypted output to <path> instead of stdout\n      --key <base64>      Optional custom base64 key\n      --key-env <var>     Read custom base64 key from OS environment variable <var>\n      --no-unprotect      Refuse decryption (exit 1, sandbox: unprotect is disabled)\n      --dry-run           Log planned file write without modifying disk\n      --readonly-fs       Refuse file writes\n  -h, --help              Print help\n")
+            return 0u8
+        }
+        if after_dashdash {
+            if has_positional {
+                write_err("vsh unprotect: unexpected extra argument '${a}'\n")
+                return 2u8
+            }
+            positional = a.clone()
+            has_positional = true
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_dashdash = true
+            i += 1u64
+            continue
+        }
+        if a == "--no-unprotect" {
+            no_unprotect = true
+            i += 1u64
+            continue
+        }
+        if a == "--readonly-fs" || a == "--read-only-fs" {
+            readonly_fs = true
+            i += 1u64
+            continue
+        }
+        if a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+            continue
+        }
+        if a == "-i" || a == "--input-file" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh unprotect: --input-file requires a path\n")
+                return 2u8
+            }
+            input_file = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--input-file=") {
+            input_file = a[13u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-i=") {
+            input_file = a[3u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "-e" || a == "--input-env" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh unprotect: --input-env requires a variable name\n")
+                return 2u8
+            }
+            input_env = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--input-env=") {
+            input_env = a[12u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-e=") {
+            input_env = a[3u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--decrypt-env" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh unprotect: --decrypt-env requires a path\n")
+                return 2u8
+            }
+            decrypt_env = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--decrypt-env=") {
+            decrypt_env = a[14u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "-o" || a == "--out-file" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh unprotect: --out-file requires a path\n")
+                return 2u8
+            }
+            out_file = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--out-file=") {
+            out_file = a[11u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-o=") {
+            out_file = a[3u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--key" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh unprotect: --key requires a value\n")
+                return 2u8
+            }
+            key_text = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--key=") {
+            key_text = .Some(a[6u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--key-env" {
+            if i + 1u64 >= args.len() {
+                write_err("vsh unprotect: --key-env requires a variable name\n")
+                return 2u8
+            }
+            key_env = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--key-env=") {
+            key_env = .Some(a[10u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") && a != "-" {
+            write_err("vsh unprotect: unknown option '${a}'\n")
+            return 2u8
+        }
+        if has_positional {
+            write_err("vsh unprotect: unexpected extra argument '${a}'\n")
+            return 2u8
+        }
+        positional = a.clone()
+        has_positional = true
+        i += 1u64
+    }
+
+    let mode_count = (if has_positional { 1u64 } else { 0u64 }) + (if input_file.is_empty() { 0u64 } else { 1u64 }) + (if input_env.is_empty() { 0u64 } else { 1u64 }) + (if decrypt_env.is_empty() { 0u64 } else { 1u64 })
+    if mode_count > 1u64 {
+        write_err("vsh unprotect: only one input mode may be given (positional value, --input-file, --input-env, or --decrypt-env)\n")
+        return 2u8
+    }
+    if no_unprotect {
+        write_err("sandbox: unprotect is disabled\n")
+        return 1u8
+    }
+    let planned_write = !decrypt_env.is_empty() || !out_file.is_empty()
+    if readonly_fs && planned_write {
+        write_err("sandbox: filesystem is read-only\n")
+        return 1u8
+    }
+    let (key_opt, key_code) = cli_resolve_key(key_text.clone(), key_env.clone(), "unprotect".clone())
+    if key_code != 0u8 {
+        return key_code
+    }
+    let ev = vaelshell.engine.Evaluator.new(opts.clone())
+
+    if !decrypt_env.is_empty() {
+        let dest = if out_file.is_empty() { decrypt_env.clone() } else { out_file.clone() }
+        let text_opt = cli_read_file_text(decrypt_env.clone())
+        if text_opt is .None {
+            write_err("vsh unprotect: cannot read '${decrypt_env}'\n")
+            return 1u8
+        }
+        let text = text_opt ?? ""
+        let run_err = ""
+        let result_opt: Option<(str, u64)> = try {
+            Option.Some(vaelshell.engine.decrypt_dotenv_secrets(ev.clone(), text.clone(), key_opt.clone())?)
+        } catch {
+            vaelshell.engine.VshError.RuntimeError { message, .. } => {
+                run_err = message.clone()
+                Option.None
+            },
+            _ => {
+                run_err = "failed to decrypt dotenv secrets".clone()
+                Option.None
+            },
+        }
+        if result_opt is .None {
+            write_err("vsh unprotect: ${run_err}\n")
+            return 1u8
+        }
+        let (new_text, changed) = result_opt ?? ("".clone(), 0u64)
+        if dry_run {
+            write_err("[dry-run] unprotect --decrypt-env ${decrypt_env} -> ${dest} (${changed} secret(s))\n")
+            return 0u8
+        }
+        if !cli_write_atomic(dest.clone(), std.bytes.of_str(new_text.clone())) {
+            write_err("vsh unprotect: cannot write '${dest}'\n")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    let protected: Vec<u8> = []
+    if has_positional {
+        protected = std.bytes.of_str(positional.clone())
+    } else if !input_file.is_empty() {
+        match cli_read_file_bytes(input_file.clone()) {
+            .Some(b) => { protected = b.clone() },
+            .None => {
+                write_err("vsh unprotect: cannot read '${input_file}'\n")
+                return 1u8
+            },
+        }
+    } else if !input_env.is_empty() {
+        match std.sys.Env.var(input_env.clone()) {
+            .Some(v) => { protected = std.bytes.of_str(v.clone()) },
+            .None => {
+                write_err("vsh unprotect: environment variable '${input_env}' is not set\n")
+                return 1u8
+            },
+        }
+    } else {
+        protected = cli_read_stdin_bytes()
+    }
+
+    let blob: Vec<u8> = []
+    if vaelshell.engine.is_vshp_bytes(protected.clone()) {
+        blob = protected.clone()
+    } else {
+        let text = std.text.from_utf8_lossy(protected.clone()).trim()
+        let encoded = if text.starts_with(vaelshell.engine.SECRET_ENV_PREFIX) {
+            text[vaelshell.engine.SECRET_ENV_PREFIX.len()..text.len()].clone().trim()
+        } else if text.starts_with("vshp1:") {
+            text[6u64..text.len()].clone().trim()
+        } else {
+            text.clone()
+        }
+        match vaelshell.engine.base64_decode(encoded.clone()) {
+            .Some(b) => { blob = b.clone() },
+            .None => {
+                write_err("vsh unprotect: invalid protected value (expected base64 VSHP envelope)\n")
+                return 1u8
+            },
+        }
+    }
+
+    let run_err2 = ""
+    let plain_opt: Option<Vec<u8>> = try {
+        Option.Some(ev.unprotect_from_blob(blob.clone(), key_opt.clone())?)
+    } catch {
+        vaelshell.engine.VshError.RuntimeError { message, .. } => {
+            run_err2 = message.clone()
+            Option.None
+        },
+        _ => {
+            run_err2 = "unprotect failed".clone()
+            Option.None
+        },
+    }
+    if plain_opt is .None {
+        write_err("vsh unprotect: ${run_err2}\n")
+        return 1u8
+    }
+    let plain = plain_opt ?? []
+    if !out_file.is_empty() {
+        if dry_run {
+            write_err("[dry-run] unprotect -> ${out_file}\n")
+            return 0u8
+        }
+        if !cli_write_atomic(out_file.clone(), plain.clone()) {
+            write_err("vsh unprotect: cannot write '${out_file}'\n")
+            return 1u8
+        }
+        return 0u8
+    }
+    cli_write_stdout_bytes(plain.clone())
+    0u8
 }
 
 /// Handles `vsh trust [path]`, `vsh trust list`, and `vsh untrust [path]`:

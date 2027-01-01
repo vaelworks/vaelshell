@@ -608,6 +608,26 @@ MY3="vsh:enc:v1:<raw-base64-vshp>"
 
 `# vsh:secret` encrypts the plaintext value on load; `# vsh:encrypted secret` / `# vsh:encrypted-secret` validates and stores the already-encrypted envelope without re-encrypting (malformed values fail with `dotenv: invalid encrypted secret for '<KEY>' (expected base64 VSHP envelope)`). In `dotenv-parse` both directives yield masked `Value.Secret`s, and `dotenv-stringify` emits a secret wrapping `vsh:enc:v1:<base64>` back as `# vsh:encrypted secret` plus the raw base64, so encrypted `.env` files round-trip.
 
+**CLI subcommands: `vsh protect` / `vsh unprotect`.** The same engine is exposed as CLI subcommands for shell pipelines and scripts (see also §10):
+
+```sh
+echo "my-token" | vsh protect                       # base64 VSHP envelope + "\n" (one trailing stdin newline trimmed; --raw keeps it)
+vsh protect "my-token"                              # positional value
+vsh protect --input-file secret.txt -o secret.enc   # exact raw bytes in, atomic 0600-best-effort file out
+MY_TOKEN=... vsh protect --input-env MY_TOKEN       # value from an OS environment variable (fails when unset)
+vsh protect --prefix "my-token"                     # "vsh:enc:v1:<base64>"
+vsh protect --binary --input-file secret.bin        # raw VSHP bytes instead of base64 text
+vsh protect --key "$VSH_KEY_B64" "my-token"         # custom base64 key (PBKDF2/HKDF-SHA256); --key-env <var> reads it from the OS env
+vsh unprotect secret.enc                            # auto-detects raw VSHP, vsh:enc:v1:<base64>, vshp1:<base64>, or bare <base64>
+vsh protect --encrypt-env .env                      # encrypt every `# vsh:secret` entry in-place
+vsh unprotect --decrypt-env .env                    # and back to `# vsh:secret` + plaintext
+```
+
+- **Inputs are mutually exclusive**: a positional value, `-i/--input-file`, `-e/--input-env`, and `--encrypt-env`/`--decrypt-env` may not be combined (usage error, exit 2). With no input flag, `protect` reads stdin (trimming a single trailing `\r\n` or `\n` unless `--raw`) and `unprotect` reads stdin byte-exactly (so raw `--binary` output pipes straight through). `--input-file` reads exact raw bytes.
+- **`vsh protect` output** is the base64 VSHP envelope plus `\n` on stdout (or in `-o/--out-file`, written atomically via a sibling temp file + rename) — ready to paste into a `# vsh:encrypted secret` entry or an `export encrypted secret` line. `--prefix` emits `vsh:enc:v1:<base64>`; `--binary` emits the raw envelope bytes with no trailing newline.
+- **`--encrypt-env <path>`** (returned by the pure transformer `encrypt_dotenv_secrets` in `pkg/engine/src/secret_env.blood`) parses the file with `neotales.dotenv.Document.parse` and walks `doc.nodes()`, preserving every unrelated line, blank line, and comment verbatim from the original source (via node spans), including quote style and `export` prefixes on untouched entries. For every `# vsh:secret` comment followed by an assignment, the directive is rewritten to `# vsh:encrypted secret` (indentation and any trailing comment text preserved) and the assignment becomes `[export ]KEY="<base64-VSHP>"`, encrypted with `--key`/`--key-env` or the per-user master key. Plain entries and existing `# vsh:encrypted secret` entries are left completely untouched, so re-running `--encrypt-env` is idempotent (0 changes). Output goes to `-o/--out-file` when given, otherwise atomically in-place. **`vsh unprotect --decrypt-env <path>`** is the exact reverse (`decrypt_dotenv_secrets`): each `# vsh:encrypted secret` becomes `# vsh:secret` again and its value is decrypted back to the double-quoted plaintext.
+- **Sandbox flags** work as usual: `--readonly-fs` refuses any planned file write (`sandbox: filesystem is read-only`, exit 1); `--dry-run` logs the planned write to stderr without touching disk — for dotenv files exactly `[dry-run] protect --encrypt-env <path> -> <dest> (<N> secret(s))` (and the `unprotect --decrypt-env` mirror), for `-o` writes `[dry-run] protect -> <path>` / `[dry-run] unprotect -> <path>`; `--no-unprotect` (on `vsh unprotect`, or before the subcommand) refuses decryption with `sandbox: unprotect is disabled` (exit 1). Global startup flags may precede the subcommand (`vsh --clean protect ...`, `vsh --no-unprotect unprotect ...`).
+
 Default protection outside `with-secrets`:
 
 - Reading `$env.NAME` (and `${env.NAME}` / `$[env.NAME]` interpolation) or `env-get NAME` for an encrypted value returns a masked `Value.Secret` wrapping the ciphertext — it prints as `*******` and `unprotect($env.NAME)` decrypts it directly to plaintext (unless `--no-unprotect` is set). `env-list` masks encrypted values as the literal string `"*******"`, so dumping `$env`/`env-list` never prints ciphertext or plaintext.
@@ -853,6 +873,7 @@ Tooling and AI agents should prefer these structured surfaces over scraping huma
 - **`vsh check <file> [--json]`**: `check_source_all(src) -> Vec<VshError>` (and `check_program_all`) collect **all** static errors instead of stopping at the first. With `--json` the command prints `{"ok":true|false,"file":"...","errors":[{"kind":"...","line":...,"col":...,"message":"..."}]}` to stdout and exits `0` when ok, else `2`. Without `--json`, all collected errors are printed (honoring `--error-format`).
 - **`vsh test --json [--clean] [paths...] [--filter <glob>]`**: prints `{"passed":N,"failed":N,"skipped":N,"total":N,"files":[{"file":"...","passed":N,"failed":N,"skipped":N,"results":[{"name":"...","status":"...","error":"..."}]}]}` to stdout and exits `0` iff `failed == 0`, else `1`. File-level failures (unreadable file, lex/parse/check/runtime error while loading) appear as a synthetic failed result named after the file.
 - **`vsh inspect <file> [--json]`**: zero-execution static inspection (`inspect_source`): the file is tokenized and parsed **only — never evaluated**, so top-level side effects (writes, commands, output) cannot happen. It extracts declared functions (`name`, `signature`, `params` with types/aliases/`@help`/`@example`/`@in`/`@index`, `return_type`, `@help`, `@example`), `typedef`s (`name`, `fields`), and imports (`path`, `version`, `names`). Default output is a human-readable summary; `--json` prints the structured record (plus `file`).
+- **`vsh protect` / `vsh unprotect`**: CLI access to the §8.2 VSHP envelope engine — positional value, stdin (default), `--input-file`, `--input-env`, `--out-file`/`-o`, `--prefix`, `--binary`, `--raw` (protect stdin), `--key`/`--key-env`, and `--encrypt-env <path>` / `--decrypt-env <path>` for rewriting `# vsh:secret` ⇄ `# vsh:encrypted secret` dotenv entries in place (or to `-o`). Input modes are mutually exclusive; `--readonly-fs`, `--dry-run`, and `--no-unprotect` are honored (see §8.2 "CLI subcommands").
 - **Sandbox flags** (CLI flags and `RunOptions` fields, safe defaults off): `--readonly-fs` fails writes with `sandbox: filesystem is read-only`; `--allow-dir <dir>` (repeatable) fails out-of-tree reads/writes/`source` with `sandbox: path '<p>' is outside allowed directories`; `--no-exec` fails external spawning with `sandbox: external command execution is disabled` (in-process builtins and POSIX fallbacks are unaffected); `--dry-run` logs `[dry-run] <cmd> <args>` / write operations to stderr and returns success without executing or writing; `--timeout <duration>` sets the default external-command timeout. `VSH_CLEAN=1` is equivalent to `--clean`. The `timeout(duration, block)` builtin runs a block under a temporary external-command timeout.
 - **Builtin parameter schemas**: `get-function <name>` and `list-functions --as-records` return real structured `params` (name/type/aliases/`is_in`/`index`/`has_default`/help) for core builtins (`builtin_introspect_record` / `builtin_param_schemas` in `pkg/engine/src/help.blood`), instead of empty lists.
 - **`std/assert` aliases**: `assert-ok` / `assert-true` / `assert-false` join `ok`/`fail` in `std/assert` (`std_module_functions("assert")`), so scripts can use assertion `assert-ok(cond)` unambiguously alongside result-constructing `ok(value)`/`fail(err)`; the aliases require `import std/assert` like the other `assert-*` functions.
@@ -865,6 +886,8 @@ vsh --no-exec -c 'ls' --error-format=json        # {"kind":"runtime",...,"messag
 vsh --readonly-fs --dry-run --timeout 5s run app.vsh
 VSH_CLEAN=1 vsh -c 'println "$APP_ENV"'          # no profile/rc/dir-rc loaded
 printf 'println "hi $($args[0])"\n' | vsh --clean - hello    # stdin script; $args = ["hello"]
+echo "my-token" | vsh protect | vsh unprotect               # prints my-token (VSHP envelope round-trip)
+vsh protect --encrypt-env .env && vsh unprotect --decrypt-env .env  # rewrite # vsh:secret entries ⇄ encrypted
 printf 'println "hi $($args[0])"\n' | vsh --clean -s -- world
 curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh - vscode neovim vim
 curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelshell/dev/editors/install.vsh | vsh -s -- --dry-run vscode
@@ -915,7 +938,7 @@ vsh --login script.vsh # script that explicitly opts into profile loading
   - `value` — runtime values (`string`, `long`, `double`, `bool`, `binary`, `duration`, `datetime`, `semver`, `secret`, `list`, `slice`, `record`, `result`, `error`, `fn`, `null`, `undefined`).
   - `eval` — interpreter, scope/closures, `try`/`catch`/`result`, path traversal `$.`, command & option-flag dispatch.
   - `builtins` — core builtins, `std/*` modules, optional `vaelshell.posix` fallbacks (Windows-default).
-  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh -`/`vsh -s` stdin scripts, `vsh check [--json]`, `vsh inspect [--json]`, `vsh test --json`, `vsh complete`, `vsh pkg`, `--no-runtime-types`, `--posix-fallbacks`, `--error-format=json`, and the `--readonly-fs`/`--allow-dir`/`--no-exec`/`--dry-run`/`--timeout` sandbox flags backed by `RunOptions`).
+  - `cli` — `vsh` entrypoint (`vsh` REPL, `vsh run`, `vsh -c`, `vsh -`/`vsh -s` stdin scripts, `vsh check [--json]`, `vsh inspect [--json]`, `vsh test --json`, `vsh complete`, `vsh pkg`, `vsh protect`, `vsh unprotect`, `--no-runtime-types`, `--posix-fallbacks`, `--error-format=json`, and the `--readonly-fs`/`--allow-dir`/`--no-exec`/`--dry-run`/`--timeout` sandbox flags backed by `RunOptions`).
 
 ---
 

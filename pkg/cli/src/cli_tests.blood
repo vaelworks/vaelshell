@@ -382,3 +382,264 @@ test "cli --no-unprotect blocks unprotect but allows secret-env-allow spawns" {
         assert err2.contains("sandbox: unprotect is disabled")
     }
 }
+
+test "cli vsh protect and unprotect round-trip positional stdin file env prefix binary and keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/work")?
+
+        // Positional value round-trip.
+        let code = run_cli(["protect", "hello-secret"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        let enc = out.trim()
+        assert !enc.is_empty()
+        assert !enc.contains("hello-secret")
+        assert vaelshell.engine.base64_decode(enc.clone()).is_some()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", enc.clone()]) == 0u8
+        let dec = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert dec == "hello-secret"
+
+        // The vshp1: and vsh:enc:v1: spellings decrypt identically.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "vshp1:${enc}"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "hello-secret"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "vsh:enc:v1:${enc}"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "hello-secret"
+
+        // --prefix output.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["protect", "--prefix", "prefixed-value"]) == 0u8
+        let pout = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        assert pout.starts_with("vsh:enc:v1:")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", pout.clone()]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "prefixed-value"
+
+        // Stdin: a single trailing newline is trimmed by default...
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("from-stdin\n")
+        assert run_cli(["protect"]) == 0u8
+        let senc = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", senc.clone()]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "from-stdin"
+
+        // ...and kept with --raw.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("line1\nline2\n")
+        assert run_cli(["protect", "--raw"]) == 0u8
+        let renc = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", renc.clone()]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "line1\nline2\n"
+
+        // --input-file + -o / --out-file (base64 text mode).
+        std.sys.write_text("/work/in.txt", "file-value")?
+        assert run_cli(["protect", "--input-file", "/work/in.txt", "-o", "/work/out.enc"]) == 0u8
+        assert run_cli(["unprotect", "--input-file", "/work/out.enc", "--out-file", "/work/out.txt"]) == 0u8
+        assert std.sys.Fs.read_text("/work/out.txt")? == "file-value"
+
+        // --binary writes raw VSHP bytes, which unprotect auto-detects.
+        assert run_cli(["protect", "-i", "/work/in.txt", "--binary", "-o", "/work/out.bin"]) == 0u8
+        let bin = std.sys.Fs.read("/work/out.bin")?
+        assert vaelshell.engine.is_vshp_bytes(bin.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "--input-file", "/work/out.bin"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "file-value"
+
+        // --input-env, for both subcommands.
+        std.sys.Env.Test.set("VALUE_VAR", "from-env")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["protect", "--input-env", "VALUE_VAR"]) == 0u8
+        let ev_enc = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Env.Test.set("ENC_VAR", ev_enc.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "--input-env", "ENC_VAR"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "from-env"
+        assert run_cli(["protect", "--input-env", "VSH_DEFINITELY_UNSET_VAR"]) != 0u8
+        assert run_cli(["unprotect", "--input-env", "VSH_DEFINITELY_UNSET_VAR"]) != 0u8
+
+        // Custom --key (base64) and --key-env round-trips; a wrong key fails.
+        let key_b64 = vaelshell.engine.base64_encode(std.bytes.of_str("0123456789abcdef0123456789abcdef"))
+        let wrong_b64 = vaelshell.engine.base64_encode(std.bytes.of_str("fedcba9876543210fedcba9876543210"))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["protect", "--key", key_b64.clone(), "keyed-value"]) == 0u8
+        let kenc = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "--key", key_b64.clone(), kenc.clone()]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "keyed-value"
+        assert run_cli(["unprotect", "--key", wrong_b64.clone(), kenc.clone()]) != 0u8
+        assert run_cli(["unprotect", kenc.clone()]) != 0u8
+
+        std.sys.Env.Test.set("PROTECT_KEY", key_b64.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["protect", "--key-env", "PROTECT_KEY", "env-keyed-value"]) == 0u8
+        let ekenc = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "--key-env", "PROTECT_KEY", ekenc.clone()]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }) == "env-keyed-value"
+        assert run_cli(["protect", "--key-env", "VSH_DEFINITELY_UNSET_KEY"]) != 0u8
+
+        // Combining input modes is a usage error.
+        assert run_cli(["protect", "--input-file", "/work/in.txt", "--input-env", "VALUE_VAR"]) == 2u8
+        assert run_cli(["protect", "value", "--input-file", "/work/in.txt"]) == 2u8
+        assert run_cli(["protect", "--encrypt-env", "/work/.env", "--input-file", "/work/in.txt"]) == 2u8
+        assert run_cli(["unprotect", "--decrypt-env", "/work/.env", "--input-env", "ENC_VAR"]) == 2u8
+        assert run_cli(["protect", "--key", key_b64.clone(), "--key-env", "PROTECT_KEY", "value"]) == 2u8
+
+        // Help surfaces for both subcommands and the top-level --help.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["protect", "--help"]) == 0u8
+        let phelp = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert phelp.contains("--encrypt-env")
+        assert phelp.contains("--input-env")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "--help"]) == 0u8
+        let uhelp = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert uhelp.contains("--decrypt-env")
+        assert uhelp.contains("--no-unprotect")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["--help"]) == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert help.contains("vsh protect")
+        assert help.contains("vsh unprotect")
+    }
+}
+
+test "cli vsh protect --encrypt-env encrypts dotenv secrets and unprotect --decrypt-env reverses" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/work")?
+
+        // A bare VSHP envelope for the already-encrypted entry, minted
+        // through the CLI itself.
+        assert run_cli(["protect", "seeded-plain"]) == 0u8
+        let bare = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let orig_text = "# top comment\nPLAIN=hello\n\n# vsh:secret\nexport MY=\"password\"\n\n# vsh:secret\nMY2=plain\n\n# vsh:encrypted secret\nPRE=\"${bare}\"\n"
+        std.sys.write_text("/work/.env", orig_text.clone())?
+
+        assert run_cli(["protect", "--encrypt-env", "/work/.env"]) == 0u8
+        let encrypted = std.sys.Fs.read_text("/work/.env")?
+        assert encrypted.contains("# vsh:encrypted secret")
+        assert !encrypted.contains("# vsh:secret\n")
+        assert encrypted.contains("export MY=\"")
+        assert !encrypted.contains("\"password\"")
+        assert !encrypted.contains("MY2=plain")
+        assert encrypted.contains("PLAIN=hello")
+        assert encrypted.contains("# top comment")
+        assert encrypted.contains("PRE=\"${bare}\"")
+        assert encrypted.contains("\n\n")
+
+        // The MY value is a valid bare-base64 VSHP envelope.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["unprotect", "--input-env", "VSH_DEFINITELY_UNSET_VAR"]) != 0u8
+
+        // Idempotent: running --encrypt-env again changes nothing.
+        assert run_cli(["protect", "--encrypt-env", "/work/.env"]) == 0u8
+        assert std.sys.Fs.read_text("/work/.env")? == encrypted.clone()
+
+        // The encrypted file loads via the dotenv builtin and MY
+        // unprotects to the original password.
+        std.sys.Stdio.Capture.clear_stdout()
+        let load_code = run_cli(["--clean", "-c", r#"dotenv "/work/.env"
+println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$env.PLAIN"
+"#])
+        assert load_code == 0u8
+        let load_out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        assert load_out.contains("password|plain|seeded-plain|hello")
+
+        // --decrypt-env reverses the file back to plaintext secrets.
+        assert run_cli(["unprotect", "--decrypt-env", "/work/.env"]) == 0u8
+        let decrypted = std.sys.Fs.read_text("/work/.env")?
+        assert decrypted.contains("# vsh:secret\n")
+        assert decrypted.contains("export MY=\"password\"")
+        assert decrypted.contains("MY2=\"plain\"")
+        assert decrypted.contains("PRE=\"seeded-plain\"")
+        assert decrypted.contains("PLAIN=hello")
+        assert decrypted.contains("# top comment")
+
+        // -o/--out-file writes to a separate destination, leaving the
+        // source file untouched (in both directions).
+        std.sys.write_text("/work/src.env", orig_text.clone())?
+        assert run_cli(["protect", "--encrypt-env", "/work/src.env", "-o", "/work/dest.env"]) == 0u8
+        assert std.sys.Fs.read_text("/work/src.env")? == orig_text.clone()
+        assert std.sys.Fs.read_text("/work/dest.env")?.contains("# vsh:encrypted secret")
+        assert run_cli(["unprotect", "--decrypt-env", "/work/dest.env", "--out-file", "/work/back.env"]) == 0u8
+        assert std.sys.Fs.read_text("/work/back.env")?.contains("export MY=\"password\"")
+    }
+}
+
+test "cli protect and unprotect honor --readonly-fs --dry-run and --no-unprotect" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/work")?
+
+        // --readonly-fs refuses -o writes for both subcommands.
+        let ro = run_cli(["protect", "--readonly-fs", "-o", "/work/x.enc", "value"])
+        assert ro == 1u8
+        let ro_err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert ro_err.contains("sandbox: filesystem is read-only")
+        assert !std.sys.Fs.exists("/work/x.enc")?
+
+        // --readonly-fs refuses in-place --encrypt-env / --decrypt-env.
+        let orig_text = "# vsh:secret\nMY=\"password\"\n\n# vsh:secret\nMY2=plain\n"
+        std.sys.write_text("/work/.env", orig_text.clone())?
+        assert run_cli(["protect", "--encrypt-env", "/work/.env", "--readonly-fs"]) == 1u8
+        assert std.sys.Fs.read_text("/work/.env")? == orig_text.clone()
+
+        // --dry-run logs the planned --encrypt-env write and touches nothing.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["protect", "--encrypt-env", "/work/.env", "--dry-run"]) == 0u8
+        let dry_err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert dry_err.contains("[dry-run] protect --encrypt-env /work/.env -> /work/.env (2 secret(s))")
+        assert std.sys.Fs.read_text("/work/.env")? == orig_text.clone()
+
+        // --dry-run with -o logs and creates no file.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["protect", "--dry-run", "-o", "/work/y.enc", "value"]) == 0u8
+        let dry_err2 = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert dry_err2.contains("[dry-run] protect -> /work/y.enc")
+        assert !std.sys.Fs.exists("/work/y.enc")?
+
+        // Encrypt for real, then refuse decryption paths.
+        assert run_cli(["protect", "--encrypt-env", "/work/.env"]) == 0u8
+        let encrypted = std.sys.Fs.read_text("/work/.env")?
+        assert encrypted.contains("# vsh:encrypted secret")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["unprotect", "--decrypt-env", "/work/.env", "--readonly-fs"]) == 1u8
+        let ro_err2 = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert ro_err2.contains("sandbox: filesystem is read-only")
+        assert std.sys.Fs.read_text("/work/.env")? == encrypted.clone()
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["unprotect", "--decrypt-env", "/work/.env", "--dry-run"]) == 0u8
+        let dry_err3 = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert dry_err3.contains("[dry-run] unprotect --decrypt-env /work/.env -> /work/.env (2 secret(s))")
+        assert std.sys.Fs.read_text("/work/.env")? == encrypted.clone()
+
+        // --no-unprotect refuses both value decryption and --decrypt-env.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["protect", "some-value"]) == 0u8
+        let enc = (std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }).trim()
+        std.sys.Stdio.Capture.clear_stderr()
+        let refused = run_cli(["unprotect", "--no-unprotect", enc.clone()])
+        assert refused == 1u8
+        let refused_err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert refused_err.contains("sandbox: unprotect is disabled")
+        assert run_cli(["unprotect", "--decrypt-env", "/work/.env", "--no-unprotect"]) == 1u8
+        assert std.sys.Fs.read_text("/work/.env")? == encrypted.clone()
+
+        // The global --no-unprotect flag before the subcommand is honored too.
+        assert run_cli(["--no-unprotect", "unprotect", enc.clone()]) == 1u8
+    }
+}

@@ -6256,3 +6256,84 @@ println "unreachable"
     }
 }
 
+
+test "encrypt_dotenv_secrets and decrypt_dotenv_secrets rewrite directives, preserve unrelated lines, idempotent" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
+        let ev = Evaluator.new(test_opts())
+        let stored = ev.secret_env_store_value(Value.Str("seeded-plain"), .None)?
+        let bare = stored[SECRET_ENV_PREFIX.len()..stored.len()].clone()
+
+        // Raw VSHP blob round-trip helpers used by the CLI subcommands.
+        let blob = ev.protect_to_blob(std.bytes.of_str("blob-value"), .None)?
+        assert is_vshp_bytes(blob.clone())
+        assert ev.unprotect_from_blob(blob.clone(), .None)? == std.bytes.of_str("blob-value")
+
+        let text = "# top comment\nPLAIN=hello\n\n# vsh:secret\nexport MY=\"password\"\n\n# vsh:secret trailing note\nMY2=plain\n\n# vsh:encrypted secret\nPRE=\"${bare}\"\n"
+        let (encrypted, changed) = encrypt_dotenv_secrets(ev.clone(), text.clone(), .None)?
+        assert changed == 2u64
+        assert encrypted.contains("# vsh:encrypted secret\n")
+        assert encrypted.contains("# vsh:encrypted secret trailing note")
+        assert encrypted.contains("export MY=\"")
+        assert !encrypted.contains("\"password\"")
+        assert !encrypted.contains("MY2=plain")
+        assert encrypted.contains("PLAIN=hello")
+        assert encrypted.contains("# top comment")
+        assert encrypted.contains("PRE=\"${bare}\"")
+        assert encrypted.contains("\n\n")
+
+        // The encrypted file loads through the dotenv builtin and
+        // unprotects back to the original plaintexts.
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/enc.env", encrypted.clone())?
+        let out = eval_source(r#"
+dotenv /work/enc.env
+println "$(unprotect($env.MY))|$(unprotect($env.MY2))|$(unprotect($env.PRE))|$env.PLAIN"
+"#, test_opts())?
+        assert out.stdout == "password|plain|seeded-plain|hello\n"
+
+        // Idempotent: a second pass changes nothing at all.
+        let (encrypted2, changed2) = encrypt_dotenv_secrets(ev.clone(), encrypted.clone(), .None)?
+        assert changed2 == 0u64
+        assert encrypted2 == encrypted.clone()
+
+        // Decrypting reverses every encrypted entry (including the
+        // pre-existing one) back to `# vsh:secret` + plaintext.
+        let (decrypted, dchanged) = decrypt_dotenv_secrets(ev.clone(), encrypted.clone(), .None)?
+        assert dchanged == 3u64
+        assert decrypted.contains("# vsh:secret\n")
+        assert decrypted.contains("# vsh:secret trailing note")
+        assert decrypted.contains("export MY=\"password\"")
+        assert decrypted.contains("MY2=\"plain\"")
+        assert decrypted.contains("PRE=\"seeded-plain\"")
+        assert decrypted.contains("PLAIN=hello")
+        assert decrypted.contains("# top comment")
+
+        // A custom key round-trips through both transformers, and a
+        // wrong key fails cleanly.
+        let key_opt: Option<Value> = .Some(Value.Str("correct horse"))
+        let key_text = "# vsh:secret\nMY=\"password\"\n\n# vsh:secret\nMY2=plain\n"
+        let (key_enc, key_changed) = encrypt_dotenv_secrets(ev.clone(), key_text.clone(), key_opt.clone())?
+        assert key_changed == 2u64
+        let (key_dec, _) = decrypt_dotenv_secrets(ev.clone(), key_enc.clone(), key_opt.clone())?
+        assert key_dec.contains("MY=\"password\"")
+        let wrong_fails = try {
+            decrypt_dotenv_secrets(ev.clone(), key_enc.clone(), .Some(Value.Str("wrong horse")))?
+            false
+        } catch {
+            VshError.RuntimeError { .. } => true,
+            _ => false,
+        }
+        assert wrong_fails
+
+        // A malformed encrypted-secret value fails with the dotenv
+        // loader's message.
+        let bad_msg = try {
+            decrypt_dotenv_secrets(ev.clone(), "# vsh:encrypted secret\nBAD=\"not-a-vshp-blob\"\n", .None)?
+            ""
+        } catch {
+            VshError.RuntimeError { message, .. } => message.clone(),
+            _ => "",
+        }
+        assert bad_msg.contains("dotenv: invalid encrypted secret for 'BAD' (expected base64 VSHP envelope)")
+    }
+}

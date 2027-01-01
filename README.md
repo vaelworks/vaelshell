@@ -99,6 +99,17 @@ let blob = protect(to-bytes("raw"), --key "k", --chunk-size 64)              // 
 let raw = unprotect($blob, --key "k")                                         // binary "raw"
 ```
 
+The same engine is available from the command line as `vsh protect` / `vsh unprotect` (positional value, stdin by default, `--input-file`/`-i`, `--input-env`/`-e`, `--out-file`/`-o`, `--prefix` for the `vsh:enc:v1:` form, `--binary` for raw VSHP bytes, `--raw` to keep the stdin trailing newline, and `--key`/`--key-env` for a custom base64 key):
+
+```sh
+echo "my-token" | vsh protect | vsh unprotect        # prints my-token
+MY_TOKEN=... vsh protect --input-env MY_TOKEN        # value from an OS environment variable
+vsh protect --encrypt-env .env                       # encrypt every `# vsh:secret` entry in-place
+vsh unprotect --decrypt-env .env                     # ...and back to `# vsh:secret` + plaintext
+```
+
+`--encrypt-env` rewrites `# vsh:secret` to `# vsh:encrypted secret` and encrypts the following assignment in place (or to `-o`), leaving plain entries, comments, and already-encrypted entries untouched (idempotent); the resulting file loads cleanly through `dotenv <file>` with `unprotect($env.MY)` recovering the plaintext. `--readonly-fs`, `--dry-run`, and `--no-unprotect` are honored.
+
 Encrypted environment variables build on `protect`: `env-set-secret NAME VALUE` (`std/env`, also `export secret NAME = "value"`) stores `vsh:enc:v1:<base64-VSHP>` instead of plaintext. Already-encrypted envelopes load without re-encrypting via `export encrypted secret NAME = <base64-VSHP>` (raw base64, `vshp1:...`, or `vsh:enc:v1:...`; validated against the VSHP header, malformed values fail clearly) and via the `.env` comment directives `# vsh:secret` (encrypt the next plaintext assignment on load) and `# vsh:encrypted secret` (validate and store the next already-encrypted assignment) honored by both the `dotenv <file>` builtin and `dotenv-parse`; `dotenv-stringify` writes encrypted values back in the directive form so `.env` files round-trip. Reads mask to `*******` (`$env.NAME`, `env-get`, and `env-list`), child processes never receive encrypted variables by default, and `unprotect($env.NAME)` decrypts on demand. `with-secrets NAME... { ... }` / `with-secrets NAME... -- <command>` decrypts only for that block/command — authorized children get the plaintext while all shell and captured-child output is scrubbed to `*******` — and `secret-env-allow <cmd> <VAR>...` grants a named command (by basename) that access permanently. `--no-unprotect` disables script-level `unprotect` entirely while still letting allowlisted spawns work, so an agent can run `gh pr list` with its token without ever being able to read the token. This guards against accidental/agent leakage via `env`, `printenv`, `echo`, logs, and transcripts; it is not a kernel enclave (authorized children necessarily see the plaintext), so pair it with `--allow-dir`/`--readonly-fs` and OS-keychain master keys. See `docs/spec.md` §8.2:
 
 ## Workspace layout
@@ -107,7 +118,7 @@ Encrypted environment variables build on `protect`: `env-set-secret NAME VALUE` 
 - **`pkg/engine` (`vaelshell.engine`)**: Embeddable VaelShell lexer, parser, static checker, interpreter, formats (JSON/YAML/TOML/INI/CSV/TSV/SemVer), and `module.vshm` / `vsh pkg` loader.
 - **`pkg/repl` (`vaelshell.repl`)**: Reusable interactive REPL built on `vaelshell.engine`.
 - **`pkg/lsp` (`vaelshell.lsp`)**: Language Server Protocol (LSP) JSON-RPC 2.0 server (`vsh lsp`) providing diagnostics, completion, hover, and document symbols.
-- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh inspect`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`).
+- **`cmd/vsh` (`vaelshell.cli`)**: Thin `vsh` CLI executable (`vsh` REPL, `vsh -c`, `vsh run`, `vsh check`, `vsh inspect`, `vsh complete`, `vsh test`, `vsh lsp`, `vsh pkg`, `vsh protect`, `vsh unprotect`).
 - **`modules/`**: Standalone Docopt-based completion packs (`completions-posix`, `completions-git`, `completions-docker`, `completions-k8s`, `completions-bat`, `completions-zoxide`), each a `module.vshm` package exporting `register-<name>-completions()`. See [`modules/README.md`](modules/README.md).
 - **`editors/`**: Editor integrations for VaelShell under `editors/` (all fourteen, plus the cross-platform installers below):
   - **`editors/vscode`** (git submodule → [`vaelworks/vaelshell-vscode-plugin`](https://github.com/vaelworks/vaelshell-vscode-plugin)): VS Code, Cursor, Windsurf, and VSCodium language & LSP extension and reusable TextMate grammar (`syntaxes/vaelshell.tmLanguage.json`), with setup guides for Neovim, Helix, and Zed. Also the bundle reused directly by JetBrains TextMate Bundles and Visual Studio (below). VS Code Marketplace publishing uses OIDC trusted publishing (`vsce publish --oidc`, no PAT); Open VSX publishing is disabled until namespace/initial-release setup is complete.
