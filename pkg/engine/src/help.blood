@@ -88,6 +88,18 @@ pub fn all_std_modules() -> Vec<str> {
     ]
 }
 
+/// Returns the names of the process environment variables currently set
+/// (keys only; values are discarded immediately and never returned).
+/// Used by the LSP server for `$env.*` completion/hover without ever
+/// exposing secret values.
+pub fn environment_var_names() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for p in neotales.os.env.vars_lossy() {
+        out.push(p.0.clone())
+    }
+    out
+}
+
 /// Returns the canonical list of top-level OS module keys (`win/*`,
 /// `linux/*`, `darwin/*`, plus the uniform `std/keychain` facade).
 /// `win/registry` is an alias of `std/winreg`; both names work.

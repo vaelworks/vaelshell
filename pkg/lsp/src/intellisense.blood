@@ -1,0 +1,1515 @@
+namespace vaelshell.lsp
+
+// IntelliSense extras for `vsh lsp`: `$env.*` / `$host.*` completions and
+// hover (environment values are NEVER read into completions — names only),
+// `$PATH` executable completions, imported stdlib/OS/local module symbols,
+// local variable/parameter completions, context-aware completion filtering,
+// Go to Definition, and Signature Help. The core JSON-RPC dispatch lives in
+// `lsp.blood`; everything feature-shaped lives here so `lsp.blood` stays a
+// thin protocol shell.
+
+/// One function brought into scope by an `import` in the open document:
+/// the label to complete, the original name (for hover of aliases), a
+/// detail string, and documentation.
+priv struct ImportedFn {
+    pub label: str,
+    pub orig: str,
+    pub detail: str,
+    pub doc: str,
+}
+
+/// Sets the cached environment variable **names** used for `$env.*`
+/// completions/hover (values are never stored). Deterministic test hook.
+pub fn LspServer.set_env_var_names(mut srv: LspServer, names: Vec<str>) {
+    srv.env_var_names = dedup_sorted_names(names, 512u64)
+}
+
+/// Sets the cached `$PATH` executable names used in command position.
+/// Deterministic test hook.
+pub fn LspServer.set_path_executables(mut srv: LspServer, exes: Vec<str>) {
+    srv.path_executables = dedup_sorted_names(exes, 1024u64)
+}
+
+/// Registers a local-module source under `key` (a filesystem path or a
+/// `file://` URI) so relative `import "./..."` statements in open documents
+/// resolve against it without touching disk (used by tests and by
+/// `load_local_imports`).
+pub fn LspServer.register_local_module(mut srv: LspServer, key: str, src: str) {
+    srv.local_modules.insert(key.clone(), src.clone())
+}
+
+/// Loads environment variable names (never values, capped at 512,
+/// sorted/deduped) and `$PATH` executables (capped at 1024) into the
+/// server caches. Env names written in currently-open documents
+/// (`export FOO = ...`, `export secret BAR = ...`, `$env.BAZ = ...`) are
+/// merged in as well; completions also merge doc names at request time.
+pub fn LspServer.load_environment(mut srv: LspServer) needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = vaelshell.engine.environment_var_names()
+    for (_, src) in srv.docs.entries() {
+        for n in doc_env_names(src.clone()) {
+            if !names.contains(n.clone()) {
+                names.push(n.clone())
+            }
+        }
+    }
+    srv.env_var_names = dedup_sorted_names(names, 512u64)
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    srv.path_executables = scan_path_executables(path_env)
+}
+
+/// Loads relative-import target files referenced by open documents from
+/// disk into `local_modules` (files over 256 KiB are skipped). Called by
+/// the stdio loop before each message so `handle_message` stays pure and
+/// testable against `srv.docs` / the cache alone.
+pub fn LspServer.load_local_imports(mut srv: LspServer) needs { std.sys.Fs } {
+    let doc_entries: Vec<(str, str)> = []
+    for (uri, src) in srv.docs.entries() {
+        doc_entries.push((uri.clone(), src.clone()))
+    }
+    for (uri, src) in doc_entries {
+        for stmt in parse_best_effort(src.clone()) {
+            match stmt {
+                .ImportStmt { path, .. } => {
+                    if path.starts_with("./") || path.starts_with("../") {
+                        let resolved = resolve_relative_import_path(uri.clone(), path.clone())
+                        if !srv.local_modules.contains(resolved.clone()) {
+                            match load_bounded_text_file(resolved.clone()) {
+                                .Some(text) => {
+                                    srv.local_modules.insert(resolved.clone(), text.clone())
+                                    srv.local_modules.insert("file://${resolved}", text.clone())
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+/// Maximum size of a local module file loaded for IntelliSense (256 KiB).
+pub const MAX_LOCAL_MODULE_BYTES: u64 = 262144u64
+
+/// Reads a text file from disk for local-import resolution, returning
+/// `None` when it is missing/unreadable or over [[MAX_LOCAL_MODULE_BYTES]].
+pub fn load_bounded_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path.clone()) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.len() > MAX_LOCAL_MODULE_BYTES {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Splits a `PATH` value into directories: on `;` when the value looks
+/// Windows-style (contains `;` plus a drive-letter path such as `C:\` or
+/// `C:/`), otherwise on `:`.
+pub fn split_path_env(path_env: str) -> Vec<str> {
+    let sep = if looks_windows_path_list(path_env) { ";" } else { ":" }
+    let out: Vec<str> = []
+    for part in path_env.split(sep) {
+        let dir = part.trim()
+        if !dir.is_empty() {
+            out.push(dir)
+        }
+    }
+    out
+}
+
+priv fn looks_windows_path_list(s: str) -> bool {
+    if !s.contains(";") {
+        return false
+    }
+    // A drive-letter path (`C:\...` or `C:/...`) marks a Windows PATH list,
+    // where `:` is part of each entry and must not split.
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        let is_letter = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        if is_letter && i + 2u64 < n && s.byte(i + 1u64) == 58u8 && (s.byte(i + 2u64) == 92u8 || s.byte(i + 2u64) == 47u8) {
+            return true
+        }
+    }
+    false
+}
+
+/// Scans every directory on `path_env` for executable names (hidden
+/// dotfiles and `.`/`..` skipped, missing/unreadable dirs ignored,
+/// deduplicated, capped at 1024 entries).
+pub fn scan_path_executables(path_env: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in split_path_env(path_env) {
+        if out.len() >= 1024u64 {
+            break
+        }
+        let entries = std.sys.Fs.list(dir.clone()) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for ent in entries {
+            let name = ent.name.clone()
+            if name.is_empty() || name == "." || name == ".." || name.starts_with(".") {
+                continue
+            }
+            if !out.contains(name.clone()) {
+                out.push(name.clone())
+                if out.len() >= 1024u64 {
+                    break
+                }
+            }
+        }
+    }
+    dedup_sorted_names(out, 1024u64)
+}
+
+/// Sorts `names`, deduplicates them, and keeps at most `cap` entries.
+pub fn dedup_sorted_names(names: Vec<str>, cap: u64) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for n in names {
+        if !n.is_empty() {
+            sorted.push(n.clone())
+        }
+    }
+    sorted.sort()
+    let out: Vec<str> = []
+    for n in sorted {
+        if out.len() >= cap {
+            break
+        }
+        let last: Option<str> = if out.is_empty() { .None } else { .Some(out[out.len() - 1u64].clone()) }
+        let is_dup = match last {
+            .Some(prev) => prev == n,
+            .None => false,
+        }
+        if !is_dup {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// The typed spec for the reserved `$host` global, mirroring the runtime
+/// fields built by the engine (`eval.blood`): OS, ARCH, OS_FAMILY,
+/// EXE_SUFFIX, PATH_SEP, NAME, prompt, rprompt, transient_prompt,
+/// CONFIG_DIR, STATE_DIR, HISTORY_FILE, IS_LOGIN, IS_INTERACTIVE, and the
+/// nested `version.{SEMVER, MAJOR, MINOR, PATCH}` record.
+pub fn builtin_host_global_spec() -> HostGlobal {
+    let version_fields: Vec<HostGlobal> = [
+        HostGlobal { name: "SEMVER", type_name: "str", doc: "Engine semantic version (e.g. \"0.1.0\")", fields: [] },
+        HostGlobal { name: "MAJOR", type_name: "long", doc: "Engine major version", fields: [] },
+        HostGlobal { name: "MINOR", type_name: "long", doc: "Engine minor version", fields: [] },
+        HostGlobal { name: "PATCH", type_name: "long", doc: "Engine patch version", fields: [] },
+    ]
+    let fields: Vec<HostGlobal> = [
+        HostGlobal { name: "OS", type_name: "str", doc: "Normalized operating system: \"linux\", \"windows\", or \"macos\"", fields: [] },
+        HostGlobal { name: "ARCH", type_name: "str", doc: "CPU architecture (e.g. \"x86_64\", \"aarch64\")", fields: [] },
+        HostGlobal { name: "OS_FAMILY", type_name: "str", doc: "\"unix\" or \"windows\"", fields: [] },
+        HostGlobal { name: "EXE_SUFFIX", type_name: "str", doc: "\".exe\" on Windows, \"\" on Unix", fields: [] },
+        HostGlobal { name: "PATH_SEP", type_name: "str", doc: "Path separator: \"\\\\\" on Windows, \"/\" on Unix", fields: [] },
+        HostGlobal { name: "NAME", type_name: "str", doc: "Host program name (e.g. \"vsh\")", fields: [] },
+        HostGlobal { name: "prompt", type_name: "str", doc: "Prompt format string", fields: [] },
+        HostGlobal { name: "rprompt", type_name: "str", doc: "Right-aligned prompt string (raw TTY mode)", fields: [] },
+        HostGlobal { name: "transient_prompt", type_name: "str", doc: "Transient prompt shown for submitted lines (raw TTY mode)", fields: [] },
+        HostGlobal { name: "CONFIG_DIR", type_name: "str", doc: "VaelShell config directory", fields: [] },
+        HostGlobal { name: "STATE_DIR", type_name: "str", doc: "VaelShell state directory", fields: [] },
+        HostGlobal { name: "HISTORY_FILE", type_name: "str", doc: "Persistent history file path", fields: [] },
+        HostGlobal { name: "IS_LOGIN", type_name: "bool", doc: "Whether this session is a login shell", fields: [] },
+        HostGlobal { name: "IS_INTERACTIVE", type_name: "bool", doc: "Whether this session is interactive", fields: [] },
+        HostGlobal { name: "version", type_name: "record", doc: "VaelShell engine version", fields: version_fields },
+    ]
+    HostGlobal {
+        name: "host",
+        type_name: "record",
+        doc: "Reserved host record for this VaelShell session (read-only except prompt fields)",
+        fields: fields,
+    }
+}
+
+// --- Document scans: env names written in the doc, local vars/params ---
+
+/// Best-effort parse for IntelliSense scans: a document being typed is
+/// often unparseable (a trailing `$env.`, an unclosed call, ...), which
+/// would otherwise discard every declaration above the cursor. On parse
+/// failure, retry with the last line dropped (up to 8 times).
+priv fn parse_best_effort(src: str) -> Vec<vaelshell.engine.Stmt> {
+    if src.is_empty() {
+        return []
+    }
+    let first: Option<Vec<vaelshell.engine.Stmt>> = try {
+        Option.Some(vaelshell.engine.parse_program(src)?)
+    } catch {
+        vaelshell.engine.VshError.LexError { .. } => Option.None,
+        vaelshell.engine.VshError.ParseError { .. } => Option.None,
+        vaelshell.engine.VshError.CheckError { .. } => Option.None,
+        vaelshell.engine.VshError.RuntimeError { .. } => Option.None,
+        vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+    }
+    match first {
+        .Some(stmts) => return stmts,
+        .None => (),
+    }
+    let text: str = src.clone()
+    let tries: u64 = 0u64
+    while tries < 8u64 {
+        let last_nl: Option<u64> = .None
+        for i in 0..text.len() {
+            if text.byte(i) == 10u8 {
+                last_nl = .Some(i)
+            }
+        }
+        match last_nl {
+            .Some(idx) => {
+                text = text[0u64..idx].clone()
+            },
+            .None => break,
+        }
+        tries += 1u64
+        let attempt: Option<Vec<vaelshell.engine.Stmt>> = try {
+            Option.Some(vaelshell.engine.parse_program(text.clone())?)
+        } catch {
+            vaelshell.engine.VshError.LexError { .. } => Option.None,
+            vaelshell.engine.VshError.ParseError { .. } => Option.None,
+            vaelshell.engine.VshError.CheckError { .. } => Option.None,
+            vaelshell.engine.VshError.RuntimeError { .. } => Option.None,
+            vaelshell.engine.VshError.ExitSignal { .. } => Option.None,
+        }
+        match attempt {
+            .Some(stmts) => return stmts,
+            .None => (),
+        }
+    }
+    []
+}
+
+/// First `@help`/`@desc` text of a function, or "".
+priv fn fn_help_text(attrs: Vec<vaelshell.engine.FnAttr>) -> str {
+    for a in attrs {
+        match a {
+            .Help(h) => return h.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+/// Environment variable **names** written in a document: `export NAME`,
+/// `export secret NAME`, and `$env.NAME = ...` assignments. Values are
+/// never read here — only the names flow into completions.
+pub fn doc_env_names(doc_src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let stmts = parse_best_effort(doc_src)
+    collect_doc_env_names(stmts, mut out)
+    dedup_sorted_names(out, 512u64)
+}
+
+priv fn collect_doc_env_names(stmts: Vec<vaelshell.engine.Stmt>, mut out: Vec<str>) {
+    for stmt in stmts {
+        match stmt {
+            .ExportStmt { name, .. } => {
+                if !out.contains(name.clone()) {
+                    out.push(name.clone())
+                }
+            },
+            .Assign { target, .. } => {
+                match target {
+                    .EnvField(n) => {
+                        if !out.contains(n.clone()) {
+                            out.push(n.clone())
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .ExportDecl { decl, .. } => collect_doc_env_names([decl.get()], mut out),
+            .FnDecl { body, .. } => collect_doc_env_names(body.clone(), mut out),
+            .IfStmt { then_body, else_ifs, else_body, .. } => {
+                collect_doc_env_names(then_body.clone(), mut out)
+                for (_, b) in else_ifs.clone() {
+                    collect_doc_env_names(b.clone(), mut out)
+                }
+                if else_body is .Some(b) {
+                    collect_doc_env_names(b.clone(), mut out)
+                }
+            },
+            .SwitchStmt { arms, default_body, .. } => {
+                for arm in arms.clone() {
+                    collect_doc_env_names(arm.body.clone(), mut out)
+                }
+                if default_body is .Some(b) {
+                    collect_doc_env_names(b.clone(), mut out)
+                }
+            },
+            .ForStmt { body, .. } => collect_doc_env_names(body.clone(), mut out),
+            .WhileStmt { body, .. } => collect_doc_env_names(body.clone(), mut out),
+            .TryCatchStmt { try_body, catch_body, .. } => {
+                collect_doc_env_names(try_body.clone(), mut out)
+                collect_doc_env_names(catch_body.clone(), mut out)
+            },
+            .BlockStmt { body, .. } => collect_doc_env_names(body.clone(), mut out),
+            .DeferStmt { body, .. } => collect_doc_env_names(body.clone(), mut out),
+            _ => (),
+        }
+    }
+}
+
+/// Local bindings in a document as `(name, detail)` pairs: `let`/`var`/
+/// `const` declarations and destructured fields ("local variable"),
+/// function parameters and catch variables ("parameter"), and `for` loop
+/// variables ("local variable").
+pub fn doc_local_vars(doc_src: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let stmts = parse_best_effort(doc_src)
+    collect_local_vars(stmts, mut out)
+    out
+}
+
+priv fn push_local_var(mut out: Vec<(str, str)>, name: str, detail: str) {
+    if name.is_empty() {
+        return
+    }
+    for (existing, _) in out.clone() {
+        if existing == name {
+            return
+        }
+    }
+    out.push((name.clone(), detail.clone()))
+}
+
+priv fn collect_local_vars(stmts: Vec<vaelshell.engine.Stmt>, mut out: Vec<(str, str)>) {
+    for stmt in stmts {
+        match stmt {
+            .VarDecl { name, .. } => push_local_var(mut out, name.clone(), "local variable"),
+            .DestructureDecl { fields, .. } => {
+                for f in fields.clone() {
+                    push_local_var(mut out, f.clone(), "local variable")
+                }
+            },
+            .FnDecl { params, body, .. } => {
+                for p in params.clone() {
+                    push_local_var(mut out, p.name.clone(), "parameter")
+                }
+                collect_local_vars(body.clone(), mut out)
+            },
+            .ForStmt { index_var, item_var, body, .. } => {
+                if index_var is .Some(iv) {
+                    push_local_var(mut out, iv.clone(), "local variable")
+                }
+                push_local_var(mut out, item_var.clone(), "local variable")
+                collect_local_vars(body.clone(), mut out)
+            },
+            .TryCatchStmt { try_body, catch_var, catch_body, .. } => {
+                collect_local_vars(try_body.clone(), mut out)
+                if catch_var is .Some(cv) {
+                    push_local_var(mut out, cv.clone(), "parameter")
+                }
+                collect_local_vars(catch_body.clone(), mut out)
+            },
+            .ExportDecl { decl, .. } => collect_local_vars([decl.get()], mut out),
+            .IfStmt { then_body, else_ifs, else_body, .. } => {
+                collect_local_vars(then_body.clone(), mut out)
+                for (_, b) in else_ifs.clone() {
+                    collect_local_vars(b.clone(), mut out)
+                }
+                if else_body is .Some(b) {
+                    collect_local_vars(b.clone(), mut out)
+                }
+            },
+            .SwitchStmt { arms, default_body, .. } => {
+                for arm in arms.clone() {
+                    collect_local_vars(arm.body.clone(), mut out)
+                }
+                if default_body is .Some(b) {
+                    collect_local_vars(b.clone(), mut out)
+                }
+            },
+            .WhileStmt { body, .. } => collect_local_vars(body.clone(), mut out),
+            .BlockStmt { body, .. } => collect_local_vars(body.clone(), mut out),
+            .DeferStmt { body, .. } => collect_local_vars(body.clone(), mut out),
+            _ => (),
+        }
+    }
+}
+
+// --- Imported module symbols ---
+
+/// Functions a document brings into scope via `import`: stdlib (`std/*`),
+/// OS (`win/*`, `linux/*`, `darwin/*`), and relative local modules.
+/// Selective `{ name as alias }` imports surface only the alias.
+pub fn imported_fns_for_doc(doc_src: str, doc_uri: str, docs: Map<str, str>, local_modules: Map<str, str>) -> Vec<ImportedFn> {
+    let out: Vec<ImportedFn> = []
+    let stmts = parse_best_effort(doc_src)
+    for stmt in stmts {
+        match stmt {
+            .ImportStmt { path, names, bindings, .. } => {
+                collect_imported_fns(path.clone(), names.clone(), bindings.clone(), doc_uri.clone(), docs.clone(), local_modules.clone(), mut out)
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn push_imported_fn(mut out: Vec<ImportedFn>, label: str, orig: str, detail: str, doc: str) {
+    if label.is_empty() {
+        return
+    }
+    for existing in out.clone() {
+        if existing.label == label {
+            return
+        }
+    }
+    out.push(ImportedFn { label: label.clone(), orig: orig.clone(), detail: detail.clone(), doc: doc.clone() })
+}
+
+priv fn collect_imported_fns(path: str, names: Vec<str>, bindings: Vec<vaelshell.engine.ImportBinding>, doc_uri: str, docs: Map<str, str>, local_modules: Map<str, str>, mut out: Vec<ImportedFn>) {
+    if path.starts_with("std/") {
+        let mod_name = path[4u64..path.len()].clone()
+        push_named_module_fns(vaelshell.engine.std_module_functions(mod_name.clone()), names, bindings, "std/${mod_name} function", mut out)
+        return
+    }
+    if path.starts_with("win/") || path.starts_with("linux/") || path.starts_with("darwin/") {
+        push_named_module_fns(vaelshell.engine.os_module_functions(path.clone()), names, bindings, "${path} function", mut out)
+        return
+    }
+    if path.starts_with("./") || path.starts_with("../") {
+        match lookup_local_module(doc_uri.clone(), path.clone(), docs, local_modules) {
+            .Some((_, src)) => {
+                let mstmts = parse_silently(src)
+                for mstmt in mstmts {
+                    collect_local_module_fns(mstmt, mut out)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn push_named_module_fns(all: Vec<str>, names: Vec<str>, bindings: Vec<vaelshell.engine.ImportBinding>, detail: str, mut out: Vec<ImportedFn>) {
+    if !bindings.is_empty() {
+        for b in bindings {
+            push_imported_fn(mut out, b.alias.clone(), b.name.clone(), detail.clone(), vaelshell.engine.format_builtin_help(b.name.clone()) ?? "")
+        }
+        return
+    }
+    if !names.is_empty() {
+        for n in names {
+            push_imported_fn(mut out, n.clone(), n.clone(), detail.clone(), vaelshell.engine.format_builtin_help(n.clone()) ?? "")
+        }
+        return
+    }
+    for f in all {
+        push_imported_fn(mut out, f.clone(), f.clone(), detail.clone(), vaelshell.engine.format_builtin_help(f.clone()) ?? "")
+    }
+}
+
+priv fn collect_local_module_fns(stmt: vaelshell.engine.Stmt, mut out: Vec<ImportedFn>) {
+    match stmt {
+        .FnDecl { name, attrs, params, return_type, body, .. } => {
+            let uf = vaelshell.engine.FnDef {
+                name: name.clone(),
+                attrs: attrs.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+                module_id: "",
+            }
+            let sig = vaelshell.engine.format_fn_signature(name.clone(), uf)
+            push_imported_fn(mut out, name.clone(), name.clone(), sig, fn_help_text(attrs.clone()))
+        },
+        .ExportDecl { decl, .. } => collect_local_module_fns(decl.get(), mut out),
+        _ => (),
+    }
+}
+
+/// Resolves a relative import against the importing document's directory
+/// (normalizing `.`/`..`/duplicate separators) to a filesystem path.
+pub fn resolve_relative_import_path(doc_uri: str, rel: str) -> str {
+    let doc_path = uri_to_fs_path(doc_uri)
+    let joined = join_path(parent_dir_of(doc_path), rel)
+    normalize_fs_path(joined)
+}
+
+priv fn normalize_fs_path(path: str) -> str {
+    let norm = normalize_slashes(path)
+    let absolute = norm.starts_with("/")
+    let segs: Vec<str> = []
+    for seg in norm.split("/") {
+        if seg == ".." {
+            if !segs.is_empty() {
+                let kept: Vec<str> = []
+                for kept_seg in segs.clone() {
+                    if kept.len() + 1u64 < segs.len() {
+                        kept.push(kept_seg.clone())
+                    }
+                }
+                segs = kept
+            }
+        } else if seg == "." || seg.is_empty() {
+            continue
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    let joined = std.text.join(segs, "/")
+    if absolute { "/${joined}" } else { joined }
+}
+
+/// Finds the source of a relative-imported local module from the
+/// in-memory caches only (`local_modules` first, then sibling open docs),
+/// trying the resolved path and `.vsh`/`.vash` suffixes. Returns
+/// `(uri, source)` where `uri` is the open document's URI when found
+/// there, else a `file://` URI for the resolved path.
+pub fn lookup_local_module(doc_uri: str, rel_path: str, docs: Map<str, str>, local_modules: Map<str, str>) -> Option<(str, str)> {
+    let resolved = resolve_relative_import_path(doc_uri.clone(), rel_path.clone())
+    let candidates: Vec<str> = [resolved.clone(), "${resolved}.vsh", "${resolved}.vash"]
+    for cand in candidates.clone() {
+        if local_modules.lookup(cand.clone()) is .Some(src) {
+            return .Some(("file://${cand}", src.clone()))
+        }
+        if local_modules.lookup("file://${cand}") is .Some(src) {
+            return .Some(("file://${cand}", src.clone()))
+        }
+    }
+    for (key, src) in docs.entries() {
+        let key_path = uri_to_fs_path(key.clone())
+        for cand in candidates.clone() {
+            if key_path == cand {
+                return .Some((key.clone(), src.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// `(uri, source)` for every relative-imported local module of a document.
+pub fn local_import_sources(doc_src: str, doc_uri: str, docs: Map<str, str>, local_modules: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let stmts = parse_best_effort(doc_src)
+    for stmt in stmts {
+        match stmt {
+            .ImportStmt { path, .. } => {
+                if path.starts_with("./") || path.starts_with("../") {
+                    match lookup_local_module(doc_uri.clone(), path.clone(), docs.clone(), local_modules.clone()) {
+                        .Some(found) => {
+                            let already = {
+                                let seen: Vec<str> = []
+                                for (u, _) in out.clone() {
+                                    seen.push(u.clone())
+                                }
+                                seen.contains(found.0.clone())
+                            }
+                            if !already {
+                                out.push(found.clone())
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+// --- Completion context detection ---
+
+/// Text of the cursor line up to (excluding) the cursor column.
+priv fn line_prefix_at(doc_src: str, line: i64, character: i64) -> str {
+    let text_line = line_at(doc_src, line)
+    if character < 0i64 {
+        return ""
+    }
+    let pos = character.to_u64()
+    if pos >= text_line.len() {
+        return text_line.clone()
+    }
+    text_line[0u64..pos].clone()
+}
+
+/// Returns `(partial, true)` when the cursor sits inside an unclosed
+/// `import "..."` / `from "..."` string on its line; `partial` is the
+/// in-string text typed so far.
+priv fn import_string_partial(prefix: str) -> (str, bool) {
+    let quote: u8 = 0u8
+    let quote_start: u64 = 0u64
+    let n = prefix.len()
+    for i in 0..n {
+        let b = prefix.byte(i)
+        if quote == 0u8 {
+            if b == 34u8 || b == 39u8 {
+                quote = b
+                quote_start = i
+            }
+        } else if b == quote {
+            quote = 0u8
+        }
+    }
+    if quote == 0u8 {
+        return ("", false)
+    }
+    let before = prefix[0u64..quote_start].clone()
+    if contains_word(before.clone(), "import") || contains_word(before, "from") {
+        (prefix[(quote_start + 1u64)..n].clone(), true)
+    } else {
+        ("", false)
+    }
+}
+
+priv fn contains_word(text: str, word: str) -> bool {
+    let idx: u64 = 0u64
+    let n = text.len()
+    while idx + word.len() <= n {
+        if text[idx..(idx + word.len())].clone() == word {
+            let before_ok = idx == 0u64 || !(is_word_byte_except_hyphen(text.byte(idx - 1u64)) || text.byte(idx - 1u64) == 45u8)
+            let after_idx = idx + word.len()
+            let after_ok = after_idx >= n || !is_word_byte_except_hyphen(text.byte(after_idx))
+            if before_ok && after_ok {
+                return true
+            }
+        }
+        idx += 1u64
+    }
+    false
+}
+
+priv fn is_word_byte_except_hyphen(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+/// The whitespace-delimited token ending at the cursor ("" at line start
+/// or right after whitespace).
+priv fn current_token(prefix: str) -> str {
+    let n = prefix.len()
+    let start = n
+    while start > 0u64 {
+        let b = prefix.byte(start - 1u64)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        start -= 1u64
+    }
+    prefix[start..n].clone()
+}
+
+/// Strips leading `$` sigils from a completion token/label for prefix
+/// matching (`$ho` matches the `$$host` label).
+priv fn strip_dollars(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 36u8 {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+/// First word (command name) on a line, skipping leading whitespace.
+priv fn first_word_of_line(prefix: str) -> str {
+    let n = prefix.len()
+    let i: u64 = 0u64
+    while i < n && (prefix.byte(i) == 32u8 || prefix.byte(i) == 9u8) {
+        i += 1u64
+    }
+    let start = i
+    while i < n && is_word_byte(prefix.byte(i)) {
+        i += 1u64
+    }
+    if start >= n || i == start {
+        ""
+    } else {
+        prefix[start..i].clone()
+    }
+}
+
+/// Case-insensitive `starts_with` for completion prefix filtering.
+priv fn ci_starts_with(text: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    ascii_lower(text.clone()).starts_with(ascii_lower(prefix.clone()))
+}
+
+/// The `$`-only completion set: reserved globals, active host-pack
+/// globals, and local variables/parameters, filtered by the typed
+/// partial (sigils ignored). Host-pack globals that have a typed spec
+/// carry type/doc detail like the general set.
+priv fn dollar_completion_items(doc_src: str, uri: str, packs: Vec<HostPack>, partial: str) -> Vec<vaelshell.engine.Value> {
+    let items: Vec<vaelshell.engine.Value> = []
+    let want = strip_dollars(partial.clone())
+    let reserved = [
+        "$$env", "$$host", "$$globals", "$$args",
+        "$$PWD", "$$CWD", "$$LAST_EXIT_CODE", "$$SCRIPT_DIR", "$$SCRIPT_FILE", "$$IS_INTERACTIVE",
+    ]
+    for g in reserved {
+        if ci_starts_with(strip_dollars(g.clone()), want.clone()) {
+            items.push(make_completion_item(g.clone(), 6i64, "reserved global"))
+        }
+    }
+    let active_packs = matching_host_packs(packs, uri.clone())
+    for pack in active_packs {
+        for g in pack.globals {
+            let label = "$$${g}"
+            if ci_starts_with(strip_dollars(label.clone()), want.clone()) {
+                let spec = find_global_spec(pack.global_specs.clone(), g.clone())
+                let (detail, doc) = match spec {
+                    .Some(s) => {
+                        let d = if s.type_name.is_empty() { "host global (${pack.app})" } else { "${s.type_name} — host global (${pack.app})" }
+                        (d, s.doc.clone())
+                    },
+                    .None => ("host global (${pack.app})", ""),
+                }
+                items.push(make_completion_item_full(label, 6i64, detail, doc))
+            }
+        }
+    }
+    for (name, detail) in doc_local_vars(doc_src) {
+        let label = "$$${name}"
+        if ci_starts_with(strip_dollars(label.clone()), want.clone()) {
+            items.push(make_completion_item(label, 6i64, detail))
+        }
+    }
+    items
+}
+
+/// Attribute-only completions for an `@` prefix token.
+priv fn attribute_completion_items(token: str) -> Vec<vaelshell.engine.Value> {
+    let items: Vec<vaelshell.engine.Value> = []
+    let attrs = ["@help", "@example", "@alias", "@index", "@in", "@desc", "@tab"]
+    for a in attrs {
+        if ci_starts_with(a.clone(), token.clone()) {
+            items.push(make_completion_item(a.clone(), 14i64, "attribute"))
+        }
+    }
+    items
+}
+
+/// Flag completions (`--name` / `-a`, kind 10 Property) for a builtin
+/// command from `builtin_param_schemas`, filtered by the typed token.
+/// Returns `None` when `cmd` has no known parameter schemas.
+priv fn flag_completion_items(cmd: str, token: str) -> Option<Vec<vaelshell.engine.Value>> {
+    let schemas = vaelshell.engine.builtin_param_schemas(cmd.clone())
+    if schemas.is_empty() {
+        return .None
+    }
+    let items: Vec<vaelshell.engine.Value> = []
+    for schema in schemas {
+        let pname = rec_str(schema.clone(), "name")
+        let ptype = rec_str(schema.clone(), "type")
+        let phelp = rec_str(schema.clone(), "help")
+        let has_default = match rec_get(schema.clone(), "has_default") {
+            .Some(.Bool(b)) => b,
+            _ => false,
+        }
+        if pname.is_empty() || !has_default {
+            continue
+        }
+        let detail = if ptype.is_empty() { phelp.clone() } else { "${ptype} — ${phelp}" }
+        let long_label = "--${pname}"
+        if ci_starts_with(long_label.clone(), token.clone()) {
+            items.push(make_completion_item_full(long_label, 10i64, detail.clone(), phelp.clone()))
+        }
+        if rec_get(schema.clone(), "aliases") is .Some(.List(aliases)) {
+            for al in aliases {
+                match al {
+                    .Str(a) => {
+                        let short_label = "-${a}"
+                        if ci_starts_with(short_label.clone(), token.clone()) {
+                            items.push(make_completion_item_full(short_label, 10i64, detail.clone(), phelp.clone()))
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    .Some(items)
+}
+
+/// `$env.` completions: env var names only (process names merged with
+/// doc-written names), never values.
+priv fn env_completion_items(doc_src: str, srv_names: Vec<str>, partial: str) -> Vec<vaelshell.engine.Value> {
+    let names: Vec<str> = []
+    for n in srv_names {
+        names.push(n.clone())
+    }
+    for n in doc_env_names(doc_src.clone()) {
+        if !names.contains(n.clone()) {
+            names.push(n.clone())
+        }
+    }
+    let items: Vec<vaelshell.engine.Value> = []
+    for name in dedup_sorted_names(names, 512u64) {
+        if ci_starts_with(name.clone(), partial.clone()) {
+            items.push(make_completion_item_full(name.clone(), 6i64, "environment variable", "environment variable (value hidden)"))
+        }
+    }
+    items
+}
+
+/// Field completions for a resolved global node (host or host-pack),
+/// filtered by `partial`. When completing a root global's fields, the
+/// root type is appended to each field's documentation.
+priv fn dotted_field_items(node: HostGlobal, partial: str) -> Vec<vaelshell.engine.Value> {
+    let items: Vec<vaelshell.engine.Value> = []
+    for field in node.fields.clone() {
+        if ci_starts_with(field.name.clone(), partial.clone()) {
+            let doc = if field.doc.is_empty() {
+                node.type_name.clone()
+            } else if node.type_name.is_empty() {
+                field.doc.clone()
+            } else {
+                "${field.doc} (${node.type_name})"
+            }
+            items.push(make_completion_item_full(field.name.clone(), 5i64, field.type_name.clone(), doc))
+        }
+    }
+    items
+}
+
+/// Context-aware completion: import-string, dotted-global, `@`, flag,
+/// and `$` contexts emit only their matching items; general/command
+/// position emits keywords, builtins, imported functions, current-file
+/// and host-pack functions/globals, local variables, and `$PATH`
+/// executables.
+pub fn build_completion_items_v2(doc_src: str, line: i64, character: i64, uri: str, packs: Vec<HostPack>, env_names: Vec<str>, path_executables: Vec<str>, docs: Map<str, str>, local_modules: Map<str, str>) -> Vec<vaelshell.engine.Value> {
+    let prefix = line_prefix_at(doc_src.clone(), line, character)
+
+    // Inside `import "..."` / `from "..."`: module paths only.
+    let (import_partial, in_import) = import_string_partial(prefix.clone())
+    if in_import {
+        let items: Vec<vaelshell.engine.Value> = []
+        for mod_name in vaelshell.engine.all_std_modules() {
+            let label = "std/${mod_name}"
+            if ci_starts_with(label.clone(), import_partial.clone()) {
+                items.push(make_completion_item(label, 9i64, "standard module"))
+            }
+        }
+        for mod_key in vaelshell.engine.all_os_modules() {
+            if ci_starts_with(mod_key.clone(), import_partial.clone()) {
+                items.push(make_completion_item(mod_key.clone(), 9i64, "OS module"))
+            }
+        }
+        let active_packs = matching_host_packs(packs.clone(), uri.clone())
+        for pack in active_packs {
+            for mod_name in pack.virtual_modules.keys_view() {
+                if ci_starts_with(mod_name.clone(), import_partial.clone()) {
+                    items.push(make_completion_item(mod_name.clone(), 9i64, "host module (${pack.app})"))
+                }
+            }
+            for mod_name in pack.virtual_module_fns.keys_view() {
+                let known = pack.virtual_modules.contains(mod_name.clone())
+                if !known && ci_starts_with(mod_name.clone(), import_partial.clone()) {
+                    items.push(make_completion_item(mod_name.clone(), 9i64, "host module (${pack.app})"))
+                }
+            }
+        }
+        return items
+    }
+
+    // Dotted global chains: matching fields/env keys only.
+    let (chain, partial, is_dotted) = dotted_chain_prefix(doc_src.clone(), line, character)
+    if is_dotted && !chain.is_empty() {
+        if chain[0u64] == "env" && chain.len() == 1u64 {
+            return env_completion_items(doc_src.clone(), env_names.clone(), partial.clone())
+        }
+        if chain[0u64] == "host" {
+            match resolve_global_chain([builtin_host_global_spec()], chain.clone()) {
+                .Some(node) => return dotted_field_items(node.clone(), partial.clone()),
+                .None => return [],
+            }
+        }
+        let active_packs = matching_host_packs(packs.clone(), uri.clone())
+        for pack in active_packs {
+            match resolve_global_chain(pack.global_specs.clone(), chain.clone()) {
+                .Some(node) => return dotted_field_items(node.clone(), partial.clone()),
+                .None => (),
+            }
+        }
+        return []
+    }
+
+    let token = current_token(prefix.clone())
+
+    // `@` prefix: attributes only.
+    if token.starts_with("@") {
+        return attribute_completion_items(token.clone())
+    }
+
+    // Flag position after a known builtin: its `--flags` only.
+    if token.starts_with("-") {
+        let cmd = first_word_of_line(prefix.clone())
+        if !cmd.is_empty() {
+            match flag_completion_items(cmd.clone(), token.clone()) {
+                .Some(flags) => return flags,
+                .None => (),
+            }
+        }
+    }
+
+    // `$` prefix (non-dotted): reserved/host globals + local vars only.
+    if token.starts_with("$") || token.contains("$") {
+        let dollar_idx: u64 = {
+            let found_at: u64 = 0u64
+            for j in 0..token.len() {
+                if token.byte(j) == 36u8 {
+                    found_at = j
+                    break
+                }
+            }
+            found_at
+        }
+        let dollar_token = token[dollar_idx..token.len()].clone()
+        if !dollar_token.contains(".") {
+            return dollar_completion_items(doc_src.clone(), uri.clone(), packs.clone(), dollar_token.clone())
+        }
+    }
+
+    // General / command position.
+    let items: Vec<vaelshell.engine.Value> = build_completion_items(doc_src.clone(), line, character, uri.clone(), packs.clone())
+    for f in imported_fns_for_doc(doc_src.clone(), uri.clone(), docs.clone(), local_modules.clone()) {
+        items.push(make_completion_item_full(f.label.clone(), 3i64, f.detail.clone(), f.doc.clone()))
+    }
+    for (name, detail) in doc_local_vars(doc_src.clone()) {
+        items.push(make_completion_item("$$${name}", 6i64, detail))
+    }
+    for exe in path_executables.clone() {
+        items.push(make_completion_item(exe.clone(), 3i64, "executable on PATH"))
+    }
+    dedup_completion_items(items)
+}
+
+/// Drops duplicate labels (first occurrence wins) from a completion list.
+priv fn dedup_completion_items(items: Vec<vaelshell.engine.Value>) -> Vec<vaelshell.engine.Value> {
+    let out: Vec<vaelshell.engine.Value> = []
+    let seen: Vec<str> = []
+    for item in items {
+        let label = rec_str(item.clone(), "label")
+        if !seen.contains(label.clone()) {
+            seen.push(label.clone())
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+// --- Hover: `$env.*` / `$host.*` chains, imported aliases, local modules ---
+
+/// The `$global.chain` segments around the cursor plus the index of the
+/// segment under it (a cursor at a segment end belongs to that segment).
+priv fn chain_at_cursor(doc_src: str, line: i64, character: i64) -> (Vec<str>, u64) {
+    let text_line = line_at(doc_src, line)
+    if text_line.is_empty() || character < 0i64 {
+        return ([], 0u64)
+    }
+    let n = text_line.len()
+    let pos = character.to_u64()
+    if pos >= n {
+        pos = n - 1u64
+    }
+    if !is_chain_byte(text_line.byte(pos)) {
+        if pos > 0u64 && is_chain_byte(text_line.byte(pos - 1u64)) {
+            pos -= 1u64
+        } else {
+            return ([], 0u64)
+        }
+    }
+    let start = pos
+    while start > 0u64 && is_chain_byte(text_line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    let end = pos + 1u64
+    while end < n && is_chain_byte(text_line.byte(end)) {
+        end += 1u64
+    }
+    let dollar: u64 = 0u64
+    let found = false
+    for i in start..end {
+        if text_line.byte(i) == 36u8 {
+            dollar = i
+            found = true
+            break
+        }
+    }
+    if !found || dollar + 1u64 >= end {
+        return ([], 0u64)
+    }
+    start = dollar
+    let body = text_line[(start + 1u64)..end].clone()
+    let segments = body.split(".")
+    let cursor = character.to_u64()
+    let offset: u64 = start + 1u64
+    for i in 0..segments.len() {
+        let seg = segments[i].clone()
+        let seg_start = offset
+        let seg_end = seg_start + seg.len()
+        if seg.is_empty() {
+            return ([], 0u64)
+        }
+        if (cursor >= seg_start && cursor <= seg_end) || (i == 0u64 && cursor == start) {
+            return (segments.clone(), i)
+        }
+        offset += seg.len() + 1u64
+    }
+    ([], 0u64)
+}
+
+/// Markdown hover for a resolved global node (header, doc, field list).
+priv fn global_node_hover_markdown(path: str, node: HostGlobal) -> str {
+    let parts: Vec<str> = []
+    let header = "**$$${path}**"
+    let header = if !node.type_name.is_empty() { "${header} — `${node.type_name}`" } else { header }
+    parts.push(header)
+    if !node.doc.is_empty() {
+        parts.push(node.doc.clone())
+    }
+    if !node.fields.is_empty() {
+        let bullets: Vec<str> = []
+        for field in node.fields.clone() {
+            let bullet = "- `${field.name}`"
+            let bullet = if !field.type_name.is_empty() { "${bullet}: `${field.type_name}`" } else { bullet }
+            let bullet = if !field.doc.is_empty() { "${bullet} — ${field.doc}" } else { bullet }
+            bullets.push(bullet)
+        }
+        parts.push("**Fields:**\n${std.text.join(bullets, "\n")}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Hover for `$env` / `$env.NAME` (names only — values never shown) and
+/// `$host[.version[.FIELD]]` chains.
+priv fn env_host_hover_markdown(doc_src: str, line: i64, character: i64) -> Option<str> {
+    let (segments, hovered) = chain_at_cursor(doc_src.clone(), line, character)
+    if segments.is_empty() {
+        return .None
+    }
+    let chain: Vec<str> = []
+    for i in 0..=hovered {
+        chain.push(segments[i].clone())
+    }
+    if chain[0u64] == "env" {
+        let path = std.text.join(chain.clone(), ".")
+        if chain.len() == 1u64 {
+            return .Some("**$$${path}** — environment variables (values hidden)")
+        }
+        return .Some("**$$${path}** — environment variable (value hidden)")
+    }
+    if chain[0u64] == "host" {
+        match resolve_global_chain([builtin_host_global_spec()], chain.clone()) {
+            .Some(node) => {
+                let path = std.text.join(chain.clone(), ".")
+                return .Some(global_node_hover_markdown(path, node.clone()))
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Full hover: `$env`/`$host` chains, then the core builder (host-pack
+/// globals, current-file fns, pack stubs, builtins), then imported
+/// aliases and local-module functions.
+pub fn build_hover_result_v2(doc_src: str, line: i64, character: i64, uri: str, packs: Vec<HostPack>, docs: Map<str, str>, local_modules: Map<str, str>) -> vaelshell.engine.Value {
+    if env_host_hover_markdown(doc_src.clone(), line, character) is .Some(md) {
+        return make_markdown_hover(md)
+    }
+    let core = build_hover_result(doc_src.clone(), line, character, uri.clone(), packs.clone())
+    match core {
+        .Record(_) => return core,
+        _ => (),
+    }
+    let word = extract_word_at(doc_src.clone(), line, character)
+    if word.is_empty() {
+        return vaelshell.engine.Value.Null
+    }
+    for f in imported_fns_for_doc(doc_src.clone(), uri.clone(), docs.clone(), local_modules.clone()) {
+        if f.label == word {
+            let orig_doc = vaelshell.engine.format_builtin_help(f.orig.clone()) ?? f.doc.clone()
+            let sig_line = if f.detail.is_empty() { f.label.clone() } else { f.detail.clone() }
+            let parts: Vec<str> = ["```vsh\n${sig_line}\n```"]
+            if !orig_doc.is_empty() && orig_doc != sig_line {
+                parts.push(orig_doc)
+            }
+            return make_markdown_hover(std.text.join(parts, "\n\n"))
+        }
+    }
+    for (_, mod_src) in local_import_sources(doc_src.clone(), uri.clone(), docs.clone(), local_modules.clone()) {
+        let mstmts = parse_best_effort(mod_src.clone())
+        for mstmt in mstmts {
+            if find_fn_hover_markdown(mstmt, word.clone()) is .Some(md) {
+                return make_markdown_hover(md)
+            }
+        }
+    }
+    vaelshell.engine.Value.Null
+}
+
+// --- Go to Definition ---
+
+priv fn make_location(uri: str, line: u64, col: u64, name_len: u64) -> vaelshell.engine.Value {
+    let l0 = if line > 0u64 { (line - 1u64).to_i64() } else { 0i64 }
+    let c0 = if col > 0u64 { (col - 1u64).to_i64() } else { 0i64 }
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("uri", vaelshell.engine.Value.Str(uri.clone()))
+    m.insert("range", make_range(l0, c0, l0, c0 + name_len.to_i64()))
+    vaelshell.engine.Value.Record(m)
+}
+
+priv fn find_definition_in_stmts(stmts: Vec<vaelshell.engine.Stmt>, word: str, uri: str) -> Option<vaelshell.engine.Value> {
+    for stmt in stmts {
+        match find_definition_in_stmt(stmt, word.clone(), uri.clone()) {
+            .Some(loc) => return .Some(loc),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn find_definition_in_stmt(stmt: vaelshell.engine.Stmt, word: str, uri: str) -> Option<vaelshell.engine.Value> {
+    match stmt {
+        .FnDecl { name, body, line, col, .. } => {
+            if name == word {
+                return .Some(make_location(uri.clone(), line, col, name.len()))
+            }
+            find_definition_in_stmts(body.clone(), word, uri)
+        },
+        .VarDecl { name, line, col, .. } => {
+            if name == word {
+                .Some(make_location(uri.clone(), line, col, name.len()))
+            } else {
+                .None
+            }
+        },
+        .Typedef { name, line, col, .. } => {
+            if name == word {
+                .Some(make_location(uri.clone(), line, col, name.len()))
+            } else {
+                .None
+            }
+        },
+        .ExportDecl { decl, .. } => find_definition_in_stmt(decl.get(), word, uri),
+        .IfStmt { then_body, else_ifs, else_body, .. } => {
+            match find_definition_in_stmts(then_body.clone(), word.clone(), uri.clone()) {
+                .Some(loc) => .Some(loc),
+                .None => {
+                    let found: Option<vaelshell.engine.Value> = .None
+                    for (_, b) in else_ifs.clone() {
+                        if found.is_none() {
+                            found = find_definition_in_stmts(b.clone(), word.clone(), uri.clone())
+                        }
+                    }
+                    if found.is_some() {
+                        found
+                    } else if else_body is .Some(b) {
+                        find_definition_in_stmts(b.clone(), word, uri)
+                    } else {
+                        .None
+                    }
+                },
+            }
+        },
+        .SwitchStmt { arms, default_body, .. } => {
+            let found: Option<vaelshell.engine.Value> = .None
+            for arm in arms.clone() {
+                if found.is_none() {
+                    found = find_definition_in_stmts(arm.body.clone(), word.clone(), uri.clone())
+                }
+            }
+            if found.is_none() && default_body is .Some(b) {
+                found = find_definition_in_stmts(b.clone(), word.clone(), uri.clone())
+            }
+            found
+        },
+        .ForStmt { body, .. } => find_definition_in_stmts(body.clone(), word, uri),
+        .WhileStmt { body, .. } => find_definition_in_stmts(body.clone(), word, uri),
+        .TryCatchStmt { try_body, catch_body, .. } => {
+            match find_definition_in_stmts(try_body.clone(), word.clone(), uri.clone()) {
+                .Some(loc) => .Some(loc),
+                .None => find_definition_in_stmts(catch_body.clone(), word, uri),
+            }
+        },
+        .BlockStmt { body, .. } => find_definition_in_stmts(body.clone(), word, uri),
+        .DeferStmt { body, .. } => find_definition_in_stmts(body.clone(), word, uri),
+        _ => .None,
+    }
+}
+
+/// Go to Definition: the symbol under the cursor resolved against the
+/// current document's `fn`/`let`/`var`/`const`/`typedef` declarations
+/// (including `export` wrappers), then exported/top-level definitions in
+/// relative-imported local modules. `Null` when nothing matches.
+pub fn build_definition_result(doc_src: str, line: i64, character: i64, uri: str, docs: Map<str, str>, local_modules: Map<str, str>) -> vaelshell.engine.Value {
+    let word = extract_word_at(doc_src.clone(), line, character)
+    if word.is_empty() {
+        return vaelshell.engine.Value.Null
+    }
+    let stmts = parse_best_effort(doc_src.clone())
+    match find_definition_in_stmts(stmts, word.clone(), uri.clone()) {
+        .Some(loc) => return loc,
+        .None => (),
+    }
+    for (mod_uri, mod_src) in local_import_sources(doc_src.clone(), uri.clone(), docs.clone(), local_modules.clone()) {
+        // Only exported definitions cross a module boundary.
+        let mstmts = parse_best_effort(mod_src.clone())
+        for mstmt in mstmts {
+            let exported: Option<vaelshell.engine.Stmt> = match mstmt {
+                .ExportDecl { decl, .. } => .Some(decl.get()),
+                _ => .None,
+            }
+            match exported {
+                .Some(inner) => {
+                    match find_definition_in_stmt(inner, word.clone(), mod_uri.clone()) {
+                        .Some(loc) => return loc,
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    vaelshell.engine.Value.Null
+}
+
+// --- Signature Help ---
+
+/// Finds the user-function definition (`FnDef`) named `word` in a
+/// statement list, recursing into nested bodies.
+priv fn find_user_fn_def(stmts: Vec<vaelshell.engine.Stmt>, word: str) -> Option<vaelshell.engine.FnDef> {
+    for stmt in stmts {
+        match find_user_fn_def_in_stmt(stmt, word.clone()) {
+            .Some(uf) => return .Some(uf),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn find_user_fn_def_in_stmt(stmt: vaelshell.engine.Stmt, word: str) -> Option<vaelshell.engine.FnDef> {
+    match stmt {
+        .FnDecl { name, attrs, params, return_type, body, .. } => {
+            if name != word {
+                return .None
+            }
+            .Some(vaelshell.engine.FnDef {
+                name: name.clone(),
+                attrs: attrs.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+                module_id: "",
+            })
+        },
+        .ExportDecl { decl, .. } => find_user_fn_def_in_stmt(decl.get(), word),
+        .IfStmt { then_body, else_ifs, else_body, .. } => {
+            match find_user_fn_def(then_body.clone(), word.clone()) {
+                .Some(uf) => .Some(uf),
+                .None => {
+                    let found: Option<vaelshell.engine.FnDef> = .None
+                    for (_, b) in else_ifs.clone() {
+                        if found.is_none() {
+                            found = find_user_fn_def(b.clone(), word.clone())
+                        }
+                    }
+                    if found.is_some() {
+                        found
+                    } else if else_body is .Some(b) {
+                        find_user_fn_def(b.clone(), word)
+                    } else {
+                        .None
+                    }
+                },
+            }
+        },
+        .ForStmt { body, .. } => find_user_fn_def(body.clone(), word),
+        .WhileStmt { body, .. } => find_user_fn_def(body.clone(), word),
+        .TryCatchStmt { try_body, catch_body, .. } => {
+            match find_user_fn_def(try_body.clone(), word.clone()) {
+                .Some(uf) => .Some(uf),
+                .None => find_user_fn_def(catch_body.clone(), word),
+            }
+        },
+        .BlockStmt { body, .. } => find_user_fn_def(body.clone(), word),
+        .DeferStmt { body, .. } => find_user_fn_def(body.clone(), word),
+        _ => .None,
+    }
+}
+
+/// Scans backward from the cursor on its line for the enclosing unclosed
+/// `(`: returns `(callee_name, active_parameter)` where the parameter is
+/// the count of top-level commas since that `(` (0 right after it).
+/// Empty name when the cursor is not inside a call.
+pub fn enclosing_call_at(doc_src: str, line: i64, character: i64) -> (str, u64) {
+    let text_line = line_at(doc_src, line)
+    if text_line.is_empty() || character < 0i64 {
+        return ("", 0u64)
+    }
+    let pos = character.to_u64()
+    if pos > text_line.len() {
+        pos = text_line.len()
+    }
+    let depth: u64 = 0u64
+    let commas: u64 = 0u64
+    let open_idx: u64 = 0u64
+    let found = false
+    let i = pos
+    while i > 0u64 {
+        i -= 1u64
+        let b = text_line.byte(i)
+        if b == 41u8 {
+            depth += 1u64
+        } else if b == 40u8 {
+            if depth == 0u64 {
+                open_idx = i
+                found = true
+                break
+            }
+            depth -= 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            commas += 1u64
+        }
+    }
+    if !found {
+        return ("", 0u64)
+    }
+    let end = open_idx
+    while end > 0u64 && (text_line.byte(end - 1u64) == 32u8 || text_line.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && is_word_byte(text_line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start >= end {
+        return ("", commas)
+    }
+    (text_line[start..end].clone(), commas)
+}
+
+priv fn make_parameter_info(label: str) -> vaelshell.engine.Value {
+    let m: Map<str, vaelshell.engine.Value> = Map.new()
+    m.insert("label", vaelshell.engine.Value.Str(label.clone()))
+    vaelshell.engine.Value.Record(m)
+}
+
+priv fn make_signature_help(label: str, documentation: str, params: Vec<vaelshell.engine.Value>, active_parameter: u64) -> vaelshell.engine.Value {
+    let sig: Map<str, vaelshell.engine.Value> = Map.new()
+    sig.insert("label", vaelshell.engine.Value.Str(label.clone()))
+    if !documentation.is_empty() {
+        sig.insert("documentation", vaelshell.engine.Value.Str(documentation.clone()))
+    }
+    sig.insert("parameters", vaelshell.engine.Value.List(params.clone()))
+
+    let res: Map<str, vaelshell.engine.Value> = Map.new()
+    res.insert("signatures", vaelshell.engine.Value.List([vaelshell.engine.Value.Record(sig)]))
+    res.insert("activeSignature", vaelshell.engine.Value.Long(0i64))
+    res.insert("activeParameter", vaelshell.engine.Value.Long(active_parameter.to_i64()))
+    vaelshell.engine.Value.Record(res)
+}
+
+priv fn user_fn_signature_help(uf: vaelshell.engine.FnDef, active_parameter: u64) -> vaelshell.engine.Value {
+    let label = vaelshell.engine.format_fn_signature(uf.name.clone(), uf.clone())
+    let params: Vec<vaelshell.engine.Value> = []
+    for p in uf.params.clone() {
+        let plabel = match p.type_hint.clone() {
+            .Some(th) => "${p.name}: ${vaelshell.engine.TypeHint.display(th)}",
+            .None => p.name.clone(),
+        }
+        params.push(make_parameter_info(plabel))
+    }
+    let helps: Vec<str> = []
+    for a in uf.attrs.clone() {
+        match a {
+            .Help(h) => helps.push(h.clone()),
+            _ => (),
+        }
+    }
+    make_signature_help(label, std.text.join(helps, "\n\n"), params, active_parameter)
+}
+
+/// Parameter labels parsed out of a declarative signature string such as
+/// `"(cfg: record, name: str) -> record"` (best-effort).
+priv fn params_from_signature_text(sig: str) -> Vec<vaelshell.engine.Value> {
+    let params: Vec<vaelshell.engine.Value> = []
+    let open_opt: Option<u64> = .None
+    let close_opt: Option<u64> = .None
+    for i in 0..sig.len() {
+        let b = sig.byte(i)
+        if b == 40u8 && open_opt.is_none() {
+            open_opt = .Some(i)
+        } else if b == 41u8 && open_opt.is_some() {
+            close_opt = .Some(i)
+            break
+        }
+    }
+    match (open_opt, close_opt) {
+        (.Some(open), .Some(close)) => {
+            if close > open + 1u64 {
+                let inside = sig[(open + 1u64)..close].clone()
+                for part in inside.split(",") {
+                    let trimmed = part.trim()
+                    if !trimmed.is_empty() {
+                        params.push(make_parameter_info(trimmed.clone()))
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    params
+}
+
+priv fn builtin_signature_help(name: str, active_parameter: u64) -> Option<vaelshell.engine.Value> {
+    let schemas = vaelshell.engine.builtin_param_schemas(name.clone())
+    let help_text = vaelshell.engine.format_builtin_help(name.clone()) ?? ""
+    if schemas.is_empty() && help_text.is_empty() {
+        return .None
+    }
+    let params: Vec<vaelshell.engine.Value> = []
+    let label_parts: Vec<str> = []
+    for schema in schemas.clone() {
+        let pname = rec_str(schema.clone(), "name")
+        let ptype = rec_str(schema.clone(), "type")
+        let plabel = if ptype.is_empty() { pname.clone() } else { "${pname}: ${ptype}" }
+        params.push(make_parameter_info(plabel.clone()))
+        label_parts.push(plabel.clone())
+    }
+    let label = "${name}(${std.text.join(label_parts, ", ")})"
+    .Some(make_signature_help(label, help_text, params, active_parameter))
+}
+
+/// Signature Help for the call enclosing the cursor: current-file user
+/// functions first, then active host-pack stubs/declarative functions,
+/// then builtins. `Null` when not inside a known call.
+pub fn build_signature_help_result(doc_src: str, line: i64, character: i64, uri: str, packs: Vec<HostPack>) -> vaelshell.engine.Value {
+    let (name, active_parameter) = enclosing_call_at(doc_src.clone(), line, character)
+    if name.is_empty() {
+        return vaelshell.engine.Value.Null
+    }
+    let stmts = parse_best_effort(doc_src.clone())
+    match find_user_fn_def(stmts, name.clone()) {
+        .Some(uf) => return user_fn_signature_help(uf, active_parameter),
+        .None => (),
+    }
+    let active_packs = matching_host_packs(packs.clone(), uri.clone())
+    for pack in active_packs {
+        for (_, fns) in pack.virtual_module_fns.entries() {
+            for f in fns.clone() {
+                if f.name == name {
+                    let label = if f.signature.is_empty() { "${f.name}(...)" } else { "${f.name}${f.signature}" }
+                    return make_signature_help(label, f.doc.clone(), params_from_signature_text(f.signature.clone()), active_parameter)
+                }
+            }
+        }
+        for (_, stub_src) in pack.virtual_modules.entries() {
+            let stub_stmts = parse_best_effort(stub_src.clone())
+            match find_user_fn_def(stub_stmts, name.clone()) {
+                .Some(uf) => return user_fn_signature_help(uf, active_parameter),
+                .None => (),
+            }
+        }
+    }
+    match builtin_signature_help(name.clone(), active_parameter) {
+        .Some(v) => v,
+        .None => vaelshell.engine.Value.Null,
+    }
+}

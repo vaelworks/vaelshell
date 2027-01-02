@@ -396,6 +396,294 @@ test "declarative virtual_modules functions complete and hover without a stub fi
     assert hov_out[0u64].contains("Defines a Vaelget package manifest.")
 }
 
+priv fn test_open_doc_request(uri: str, doc: str) -> str {
+    let td: Map<str, vaelshell.engine.Value> = Map.new()
+    td.insert("uri", vaelshell.engine.Value.Str(uri.clone()))
+    td.insert("text", vaelshell.engine.Value.Str(doc.clone()))
+    let params: Map<str, vaelshell.engine.Value> = Map.new()
+    params.insert("textDocument", vaelshell.engine.Value.Record(td))
+    let req: Map<str, vaelshell.engine.Value> = Map.new()
+    req.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    req.insert("method", vaelshell.engine.Value.Str("textDocument/didOpen"))
+    req.insert("params", vaelshell.engine.Value.Record(params))
+    vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(req))
+}
+
+priv fn test_position_request(method: str, uri: str, line: i64, character: i64, id: i64) -> str {
+    let td: Map<str, vaelshell.engine.Value> = Map.new()
+    td.insert("uri", vaelshell.engine.Value.Str(uri.clone()))
+    let pos: Map<str, vaelshell.engine.Value> = Map.new()
+    pos.insert("line", vaelshell.engine.Value.Long(line))
+    pos.insert("character", vaelshell.engine.Value.Long(character))
+    let params: Map<str, vaelshell.engine.Value> = Map.new()
+    params.insert("textDocument", vaelshell.engine.Value.Record(td))
+    params.insert("position", vaelshell.engine.Value.Record(pos))
+    let req: Map<str, vaelshell.engine.Value> = Map.new()
+    req.insert("jsonrpc", vaelshell.engine.Value.Str("2.0"))
+    req.insert("id", vaelshell.engine.Value.Long(id))
+    req.insert("method", vaelshell.engine.Value.Str(method.clone()))
+    req.insert("params", vaelshell.engine.Value.Record(params))
+    vaelshell.engine.stringify_json_value(vaelshell.engine.Value.Record(req))
+}
+
+priv fn test_completion_at(mut srv: LspServer, uri: str, line: i64, character: i64) -> str {
+    let out = srv.handle_message(test_position_request("textDocument/completion", uri.clone(), line, character, 99i64))
+    assert out.len() == 1u64
+    out[0u64].clone()
+}
+
+priv fn test_hover_at(mut srv: LspServer, uri: str, line: i64, character: i64) -> str {
+    let out = srv.handle_message(test_position_request("textDocument/hover", uri.clone(), line, character, 98i64))
+    assert out.len() == 1u64
+    out[0u64].clone()
+}
+
+priv fn test_definition_at(mut srv: LspServer, uri: str, line: i64, character: i64) -> str {
+    let out = srv.handle_message(test_position_request("textDocument/definition", uri.clone(), line, character, 97i64))
+    assert out.len() == 1u64
+    out[0u64].clone()
+}
+
+priv fn test_signature_at(mut srv: LspServer, uri: str, line: i64, character: i64) -> str {
+    let out = srv.handle_message(test_position_request("textDocument/signatureHelp", uri.clone(), line, character, 96i64))
+    assert out.len() == 1u64
+    out[0u64].clone()
+}
+
+test "initialize advertises definition and signatureHelp providers" {
+    let srv = LspServer.new()
+    let out = srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+    assert out.len() == 1u64
+    assert out[0u64].contains("\"definitionProvider\":true")
+    assert out[0u64].contains("\"signatureHelpProvider\"")
+    assert out[0u64].contains("\"triggerCharacters\":[\"(\",\",\"]")
+}
+
+test "$$env. completion offers names only (no values), filters by partial, merges doc exports; $env hover is safe" {
+    let srv = LspServer.new()
+    srv.set_env_var_names(["PATH", "HOME", "EDITOR", "MY_SECRET_KEY"])
+    let doc = "export PAPER = \"personal\"\nexport MYTOKEN = \"supersecretvalue\"\nlet a = $$env.PA\nlet b = $$env.\nlet p = $$env.PATH\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///env.vsh", doc.clone()))
+
+    // $$env.PA -> PATH and PAPER (doc export), not HOME; values never leak.
+    let comp_pa = test_completion_at(mut srv, "file:///env.vsh", 2i64, 15i64)
+    assert comp_pa.contains("\"label\":\"PATH\"")
+    assert comp_pa.contains("\"label\":\"PAPER\"")
+    assert !comp_pa.contains("\"label\":\"HOME\"")
+    assert !comp_pa.contains("\"label\":\"typedef\"")
+    assert !comp_pa.contains("supersecretvalue")
+    assert !comp_pa.contains("\"label\":\"is-elevated\"")
+
+    // $$env. -> all names, still no values anywhere in the payload.
+    let comp_all = test_completion_at(mut srv, "file:///env.vsh", 3i64, 13i64)
+    assert comp_all.contains("\"label\":\"HOME\"")
+    assert comp_all.contains("\"label\":\"MY_SECRET_KEY\"")
+    assert comp_all.contains("\"label\":\"MYTOKEN\"")
+    assert comp_all.contains("\"detail\":\"environment variable\"")
+    assert comp_all.contains("\"kind\":6")
+    assert !comp_all.contains("supersecretvalue")
+    assert !comp_all.contains("personal")
+
+    // Hover on $$env.PATH and on bare $env: names only, values hidden.
+    let hov_path = test_hover_at(mut srv, "file:///env.vsh", 4i64, 14i64)
+    assert hov_path.contains("env.PATH")
+    assert hov_path.contains("environment variable (value hidden)")
+    assert !hov_path.contains("supersecretvalue")
+    assert !hov_path.contains("/usr/")
+    let hov_env = test_hover_at(mut srv, "file:///env.vsh", 4i64, 10i64)
+    assert hov_env.contains("environment variables (values hidden)")
+}
+
+test "$$host. and $$host.version. completions and hover cover all runtime fields" {
+    let srv = LspServer.new()
+    let doc = "let a = $$host.\nlet b = $$host.version.\nlet c = $$host.OS\nlet d = $$host.version.SEMVER\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///host.vsh", doc.clone()))
+
+    let comp_host = test_completion_at(mut srv, "file:///host.vsh", 0i64, 14i64)
+    assert comp_host.contains("\"label\":\"OS\"")
+    assert comp_host.contains("\"label\":\"ARCH\"")
+    assert comp_host.contains("\"label\":\"CONFIG_DIR\"")
+    assert comp_host.contains("\"label\":\"IS_INTERACTIVE\"")
+    assert comp_host.contains("\"label\":\"version\"")
+    assert comp_host.contains("\"kind\":5")
+    assert !comp_host.contains("\"label\":\"typedef\"")
+    assert !comp_host.contains("\"label\":\"SEMVER\"")
+
+    let comp_ver = test_completion_at(mut srv, "file:///host.vsh", 1i64, 22i64)
+    assert comp_ver.contains("\"label\":\"SEMVER\"")
+    assert comp_ver.contains("\"label\":\"MAJOR\"")
+    assert comp_ver.contains("\"label\":\"PATCH\"")
+    assert !comp_ver.contains("\"label\":\"OS\"")
+
+    let hov_os = test_hover_at(mut srv, "file:///host.vsh", 2i64, 15i64)
+    assert hov_os.contains("Normalized operating system")
+    assert hov_os.contains("host.OS")
+    let hov_semver = test_hover_at(mut srv, "file:///host.vsh", 3i64, 24i64)
+    assert hov_semver.contains("host.version.SEMVER")
+    assert hov_semver.contains("semantic version")
+    let hov_host = test_hover_at(mut srv, "file:///host.vsh", 0i64, 10i64)
+    assert hov_host.contains("prompt")
+    assert hov_host.contains("version")
+}
+
+test "$PATH executables complete in command position only" {
+    let srv = LspServer.new()
+    srv.set_path_executables(["git", "cargo", "mytool"])
+    let doc = "my\nlet x = $$env.\nimport \"\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///path.vsh", doc.clone()))
+
+    let comp_cmd = test_completion_at(mut srv, "file:///path.vsh", 0i64, 0i64)
+    assert comp_cmd.contains("\"label\":\"git\"")
+    assert comp_cmd.contains("\"label\":\"mytool\"")
+    assert comp_cmd.contains("executable on PATH")
+
+    let comp_env = test_completion_at(mut srv, "file:///path.vsh", 1i64, 13i64)
+    assert !comp_env.contains("\"label\":\"git\"")
+
+    let comp_import = test_completion_at(mut srv, "file:///path.vsh", 2i64, 8i64)
+    assert !comp_import.contains("\"label\":\"git\"")
+    assert comp_import.contains("\"label\":\"std/json\"")
+}
+
+test "imported std/json, selective alias imports, and win/registry symbols complete" {
+    let srv = LspServer.new()
+    let doc = "import std/json\nimport win/registry\nmyfn\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///imp.vsh", doc.clone()))
+    let comp = test_completion_at(mut srv, "file:///imp.vsh", 2i64, 0i64)
+    assert comp.contains("\"label\":\"json-parse\"")
+    assert comp.contains("\"label\":\"json-emit\"")
+    assert comp.contains("\"label\":\"winreg-get\"")
+    assert comp.contains("std/json function")
+
+    // Selective import: only the alias is offered, not the whole module.
+    let srv2 = LspServer.new()
+    let doc2 = "import { json-parse as jp } from \"std/json\"\njp\n"
+    let _ = srv2.handle_message(test_open_doc_request("file:///imp2.vsh", doc2.clone()))
+    let comp2 = test_completion_at(mut srv2, "file:///imp2.vsh", 1i64, 0i64)
+    assert comp2.contains("\"label\":\"jp\"")
+    assert !comp2.contains("\"label\":\"json-emit\"")
+    assert !comp2.contains("\"label\":\"json-parse\"")
+
+    // Hover follows the alias back to the original builtin's help.
+    let hov = test_hover_at(mut srv2, "file:///imp2.vsh", 1i64, 1i64)
+    assert hov.contains("json-parse")
+}
+
+test "local let/var/const, parameters, and loop variables complete after $" {
+    let srv = LspServer.new()
+    let doc = "let myvar = 1\nvar other = 2\nconst MAXV = 3\nfn greet(name: string) string { $$name }\nfor item in [1, 2] { println $$item }\nlet local2 = $"
+    let _ = srv.handle_message(test_open_doc_request("file:///locals.vsh", doc.clone()))
+    let comp = test_completion_at(mut srv, "file:///locals.vsh", 5i64, 15i64)
+    assert comp.contains("\"label\":\"$$myvar\"")
+    assert comp.contains("\"label\":\"$$other\"")
+    assert comp.contains("\"label\":\"$$MAXV\"")
+    assert comp.contains("\"label\":\"$$name\"")
+    assert comp.contains("\"label\":\"$$item\"")
+    assert comp.contains("\"detail\":\"parameter\"")
+    assert comp.contains("\"detail\":\"local variable\"")
+    assert comp.contains("\"label\":\"$$env\"")
+    assert !comp.contains("\"label\":\"typedef\"")
+    assert !comp.contains("\"label\":\"is-elevated\"")
+}
+
+test "context-aware filtering for import strings, @, $, and builtin flags" {
+    // import "..." -> module paths only.
+    let srv = LspServer.new()
+    let _ = srv.handle_message(test_open_doc_request("file:///ctx1.vsh", "import \""))
+    let comp_import = test_completion_at(mut srv, "file:///ctx1.vsh", 0i64, 8i64)
+    assert comp_import.contains("\"label\":\"std/json\"")
+    assert comp_import.contains("\"label\":\"win/registry\"")
+    assert !comp_import.contains("\"label\":\"typedef\"")
+    assert !comp_import.contains("\"label\":\"is-elevated\"")
+
+    // @ -> attributes only.
+    let srv2 = LspServer.new()
+    let _ = srv2.handle_message(test_open_doc_request("file:///ctx2.vsh", "fn f() { 1 }\n@"))
+    let comp_attr = test_completion_at(mut srv2, "file:///ctx2.vsh", 1i64, 1i64)
+    assert comp_attr.contains("\"label\":\"@help\"")
+    assert comp_attr.contains("\"label\":\"@tab\"")
+    assert !comp_attr.contains("\"label\":\"typedef\"")
+    assert !comp_attr.contains("\"label\":\"is-elevated\"")
+
+    // builtin flag position: json-emit -- and partial --in, http-get -.
+    let srv3 = LspServer.new()
+    srv3.set_path_executables(["git"])
+    let doc3 = "json-emit --\njson-emit --in\nhttp-get -\n"
+    let _ = srv3.handle_message(test_open_doc_request("file:///ctx3.vsh", doc3.clone()))
+    let comp_flag = test_completion_at(mut srv3, "file:///ctx3.vsh", 0i64, 12i64)
+    assert comp_flag.contains("\"label\":\"--indent\"")
+    assert comp_flag.contains("\"kind\":10")
+    assert comp_flag.contains("long")
+    assert !comp_flag.contains("\"label\":\"--value\"")
+    assert !comp_flag.contains("\"label\":\"git\"")
+    assert !comp_flag.contains("\"label\":\"typedef\"")
+
+    let comp_flag_partial = test_completion_at(mut srv3, "file:///ctx3.vsh", 1i64, 14i64)
+    assert comp_flag_partial.contains("\"label\":\"--indent\"")
+    assert !comp_flag_partial.contains("\"label\":\"--value\"")
+
+    let comp_short = test_completion_at(mut srv3, "file:///ctx3.vsh", 2i64, 10i64)
+    assert comp_short.contains("\"label\":\"--timeout\"")
+    assert comp_short.contains("\"label\":\"-o\"")
+}
+
+test "relative local module imports complete, hover, and jump to definition" {
+    let srv = LspServer.new()
+    let _ = srv.handle_message(test_open_doc_request("file:///repo/lib/util.vsh", "export fn util-helper(x: string) string { $$x }\nexport let util-value = 1\n"))
+    let main_doc = "import \"./lib/util\"\nutil-helper(\"x\")\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///repo/main.vsh", main_doc.clone()))
+
+    let comp = test_completion_at(mut srv, "file:///repo/main.vsh", 1i64, 0i64)
+    assert comp.contains("\"label\":\"util-helper\"")
+    assert comp.contains("fn util-helper(")
+
+    let hov = test_hover_at(mut srv, "file:///repo/main.vsh", 1i64, 3i64)
+    assert hov.contains("fn util-helper(")
+
+    let def = test_definition_at(mut srv, "file:///repo/main.vsh", 1i64, 3i64)
+    assert def.contains("file:///repo/lib/util.vsh")
+    assert def.contains("\"line\":0")
+}
+
+test "definition resolves local fn and let, unknown symbols return null" {
+    let srv = LspServer.new()
+    let doc = "@help(\"Greets.\")\nfn greet(name: string) string { $$name }\nlet greeting = greet(\"x\")\nprintln $$greeting\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///def.vsh", doc.clone()))
+
+    let def_fn = test_definition_at(mut srv, "file:///def.vsh", 2i64, 17i64)
+    assert def_fn.contains("file:///def.vsh")
+    assert def_fn.contains("\"line\":1")
+
+    let def_let = test_definition_at(mut srv, "file:///def.vsh", 3i64, 11i64)
+    assert def_let.contains("\"line\":2")
+
+    let def_unknown = test_definition_at(mut srv, "file:///def.vsh", 3i64, 2i64)
+    assert def_unknown.contains("\"result\":null")
+}
+
+test "signatureHelp for user fn and builtin tracks activeParameter" {
+    let srv = LspServer.new()
+    let doc = "fn greet(name: string, loud: bool = false) string { $$name }\ngreet(\ngreet(\"a\", \nwrite-file(\"a\", \nlet x = 1\n"
+    let _ = srv.handle_message(test_open_doc_request("file:///sig.vsh", doc.clone()))
+
+    let sig0 = test_signature_at(mut srv, "file:///sig.vsh", 1i64, 6i64)
+    assert sig0.contains("fn greet(")
+    assert sig0.contains("\"activeParameter\":0")
+    assert sig0.contains("\"label\":\"name: string\"")
+
+    let sig1 = test_signature_at(mut srv, "file:///sig.vsh", 2i64, 11i64)
+    assert sig1.contains("\"activeParameter\":1")
+    assert sig1.contains("\"label\":\"loud: bool\"")
+
+    let sigb = test_signature_at(mut srv, "file:///sig.vsh", 3i64, 16i64)
+    assert sigb.contains("write-file(")
+    assert sigb.contains("\"activeParameter\":1")
+    assert sigb.contains("content")
+
+    let signone = test_signature_at(mut srv, "file:///sig.vsh", 4i64, 4i64)
+    assert signone.contains("\"result\":null")
+}
+
 test "initialize falls back to workspaceFolders when rootUri/rootPath are absent" {
     let srv = LspServer.new()
     let out = srv.handle_message(r#"{"jsonrpc":"2.0","id":40,"method":"initialize","params":{"workspaceFolders":[{"uri":"file:///repo/ws","name":"ws"}]}}"#)

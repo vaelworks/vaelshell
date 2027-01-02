@@ -7,6 +7,16 @@ pub struct LspServer {
     pub workspace_root: Option<str>,
     pub shutdown_requested: bool,
     pub exited: bool,
+    /// Environment variable **names** only (never values) for `$env.*`
+    /// completions/hover; see `LspServer.load_environment`.
+    pub env_var_names: Vec<str>,
+    /// Cached executable names found on `$PATH` for command-position
+    /// completions.
+    pub path_executables: Vec<str>,
+    /// Local-module sources keyed by filesystem path or `file://` URI,
+    /// loaded from disk in stdio mode (or registered by tests) so
+    /// relative imports resolve without `handle_message` doing I/O.
+    pub local_modules: Map<str, str>,
 }
 
 /// Creates a fresh `LspServer` with no open documents.
@@ -17,6 +27,9 @@ pub fn LspServer.new() -> LspServer {
         workspace_root: .None,
         shutdown_requested: false,
         exited: false,
+        env_var_names: [],
+        path_executables: [],
+        local_modules: Map.new(),
     }
 }
 
@@ -157,7 +170,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
         let td = rec_get(params, "textDocument") ?? vaelshell.engine.Value.Null
         let uri = rec_str(td, "uri")
         let doc_src = srv.docs.lookup(uri.clone()) ?? ""
-        let items = build_completion_items(doc_src, line, ch, uri, srv.host_packs.clone())
+        let items = build_completion_items_v2(doc_src, line, ch, uri, srv.host_packs.clone(), srv.env_var_names.clone(), srv.path_executables.clone(), srv.docs.clone(), srv.local_modules.clone())
         return [make_response(id, vaelshell.engine.Value.List(items))]
     }
 
@@ -169,8 +182,32 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
         let line = rec_i64(pos.clone(), "line") ?? 0i64
         let ch = rec_i64(pos, "character") ?? 0i64
         let doc_src = srv.docs.lookup(uri.clone()) ?? ""
-        let hover_val = build_hover_result(doc_src, line, ch, uri, srv.host_packs.clone())
+        let hover_val = build_hover_result_v2(doc_src, line, ch, uri, srv.host_packs.clone(), srv.docs.clone(), srv.local_modules.clone())
         return [make_response(id, hover_val)]
+    }
+
+    if method == "textDocument/definition" {
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        let td = rec_get(params.clone(), "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        let pos = rec_get(params, "position") ?? vaelshell.engine.Value.Null
+        let line = rec_i64(pos.clone(), "line") ?? 0i64
+        let ch = rec_i64(pos, "character") ?? 0i64
+        let doc_src = srv.docs.lookup(uri.clone()) ?? ""
+        let def_val = build_definition_result(doc_src, line, ch, uri, srv.docs.clone(), srv.local_modules.clone())
+        return [make_response(id, def_val)]
+    }
+
+    if method == "textDocument/signatureHelp" {
+        let id = id_opt ?? vaelshell.engine.Value.Null
+        let td = rec_get(params.clone(), "textDocument") ?? vaelshell.engine.Value.Null
+        let uri = rec_str(td, "uri")
+        let pos = rec_get(params, "position") ?? vaelshell.engine.Value.Null
+        let line = rec_i64(pos.clone(), "line") ?? 0i64
+        let ch = rec_i64(pos, "character") ?? 0i64
+        let doc_src = srv.docs.lookup(uri.clone()) ?? ""
+        let sig_val = build_signature_help_result(doc_src, line, ch, uri, srv.host_packs.clone())
+        return [make_response(id, sig_val)]
     }
 
     if method == "textDocument/documentSymbol" {
@@ -194,6 +231,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, json_body: str) -> Vec<str> 
 pub fn run_lsp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let srv = LspServer.new()
     srv.load_host_packs()
+    srv.load_environment()
     let prev_ws: Option<str> = .None
     let pending: Vec<u8> = []
 
@@ -225,6 +263,7 @@ pub fn run_lsp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                         progressed = true
 
                         let body = std.text.from_utf8_lossy(body_bytes)
+                        srv.load_local_imports()
                         let responses = srv.handle_message(body)
                         if srv.workspace_root != prev_ws {
                             prev_ws = srv.workspace_root.clone()
@@ -429,10 +468,19 @@ priv fn build_initialize_result() -> vaelshell.engine.Value {
     let comp: Map<str, vaelshell.engine.Value> = Map.new()
     comp.insert("triggerCharacters", vaelshell.engine.Value.List(triggers))
 
+    let sig_triggers: Vec<vaelshell.engine.Value> = [
+        vaelshell.engine.Value.Str("("),
+        vaelshell.engine.Value.Str(","),
+    ]
+    let sig_provider: Map<str, vaelshell.engine.Value> = Map.new()
+    sig_provider.insert("triggerCharacters", vaelshell.engine.Value.List(sig_triggers))
+
     let caps: Map<str, vaelshell.engine.Value> = Map.new()
     caps.insert("textDocumentSync", vaelshell.engine.Value.Long(1i64))
     caps.insert("completionProvider", vaelshell.engine.Value.Record(comp))
     caps.insert("hoverProvider", vaelshell.engine.Value.Bool(true))
+    caps.insert("definitionProvider", vaelshell.engine.Value.Bool(true))
+    caps.insert("signatureHelpProvider", vaelshell.engine.Value.Record(sig_provider))
     caps.insert("documentSymbolProvider", vaelshell.engine.Value.Bool(true))
 
     let info: Map<str, vaelshell.engine.Value> = Map.new()
