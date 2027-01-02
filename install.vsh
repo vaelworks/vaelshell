@@ -280,6 +280,7 @@ fn run-self-test() {
   st-check("accepts ./-prefixed entry", is-safe-entry("./vsh-v0.1.0-linux-amd64-gnu/vsh"))
   # 3. Version string validation.
   st-check("valid version v0.1.0", valid-version("v0.1.0"))
+  st-check("valid prerelease v0.0.0-alpha.0", valid-version("v0.0.0-alpha.0"))
   st-check("valid prerelease v1.2.3-rc.1", valid-version("v1.2.3-rc.1"))
   st-check("rejects bare 0.1.0 (normalised before validation)", !valid-version("0.1.0"))
   st-check("rejects v1.2", !valid-version("v1.2"))

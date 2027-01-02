@@ -4,7 +4,7 @@
 /// spawns it — no Blood compiler is needed on the test runner.
 Package {
     name: "vaelshell.e2e"
-    version: "0.1.0"
+    version: "0.0.0-alpha.0"
     entry: "vaelshell.e2e.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     deps: [

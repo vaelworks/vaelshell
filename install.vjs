@@ -216,6 +216,7 @@ function runSelfTest() {
   check("accepts ./-prefixed entry", isSafeEntry("./vsh-v0.1.0-linux-amd64-gnu/vsh"));
   // 3. Version string validation.
   check("valid version v0.1.0", validVersion("v0.1.0"));
+  check("valid prerelease v0.0.0-alpha.0", validVersion("v0.0.0-alpha.0"));
   check("valid prerelease v1.2.3-rc.1", validVersion("v1.2.3-rc.1"));
   check("rejects bare 0.1.0 (normalised before validation)", !validVersion("0.1.0"));
   check("rejects v1.2", !validVersion("v1.2"));

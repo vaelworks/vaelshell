@@ -485,7 +485,7 @@ priv fn build_initialize_result() -> vaelshell.engine.Value {
 
     let info: Map<str, vaelshell.engine.Value> = Map.new()
     info.insert("name", vaelshell.engine.Value.Str("vaelshell-lsp"))
-    info.insert("version", vaelshell.engine.Value.Str("0.1.0"))
+    info.insert("version", vaelshell.engine.Value.Str("0.0.0-alpha.0"))
 
     let res: Map<str, vaelshell.engine.Value> = Map.new()
     res.insert("capabilities", vaelshell.engine.Value.Record(caps))

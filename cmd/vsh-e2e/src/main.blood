@@ -307,7 +307,7 @@ priv fn esc_path(p: str) -> str {
 priv fn check_version_help(bin: str) needs { std.sys.Process } fails { E2eError } {
     let ver = run_vsh(bin.clone(), ["--version"])?
     ensure(ver.code == 0, "--version exited ${ver.code}: ${ver.err.trim()}")?
-    ensure(ver.out.trim() == "vsh 0.1.0", "--version printed '${ver.out.trim()}', expected 'vsh 0.1.0'")?
+    ensure(ver.out.trim() == "vsh 0.0.0-alpha.0", "--version printed '${ver.out.trim()}', expected 'vsh 0.0.0-alpha.0'")?
     let help = run_vsh(bin.clone(), ["--help"])?
     ensure(help.code == 0, "--help exited ${help.code}")?
     ensure(help.out.contains("VaelShell (vsh)"), "--help missing banner")?
@@ -661,7 +661,7 @@ priv fn check_module_deps_semver(bin: str) needs { std.sys.Env, std.sys.Fs, std.
         write_setup_file(std.path.join(dir.clone(), "mod.vsh"), body.clone())
     }
     let app_dir = std.path.join(mods.clone(), "app")
-    let app_manifest = "export module {\n  name: \"app\",\n  version: \"1.0.0\",\n  dep: [\n    { type: \"git\", url: \"https://github.com/acme/helper\", version: \"^1.0.0\" },\n    { type: \"std\", name: \"std/json\", version: \"^0.1.0\" }\n  ],\n  files: [\"mod.vsh\"]\n}\n"
+    let app_manifest = "export module {\n  name: \"app\",\n  version: \"1.0.0\",\n  dep: [\n    { type: \"git\", url: \"https://github.com/acme/helper\", version: \"^1.0.0\" },\n    { type: \"std\", name: \"std/json\", version: \"^0.0.0-alpha.0\" }\n  ],\n  files: [\"mod.vsh\"]\n}\n"
     let app_body = "export fn app-summary() string {\n  let hv = helper-ver()\n  let j = '{\"ok\":true}' | parse-json\n  \"$$hv|$$j.ok\"\n}\n"
     write_setup_file(std.path.join(app_dir.clone(), "module.vshm"), app_manifest.clone())
     write_setup_file(std.path.join(app_dir.clone(), "mod.vsh"), app_body.clone())
@@ -679,7 +679,7 @@ priv fn check_module_deps_semver(bin: str) needs { std.sys.Env, std.sys.Fs, std.
     ensure(bad.code != 0, "import too_new unexpectedly succeeded: '${bad.out}'")?
     ensure(bad.err.contains("std/json"), "too_new error does not name std/json: '${bad.err}'")?
     ensure(bad.err.contains(">=9.0.0"), "too_new error does not name the >=9.0.0 requirement: '${bad.err}'")?
-    ensure(bad.err.contains("0.1.0"), "too_new error does not name the engine version 0.1.0 (version mismatch): '${bad.err}'")?
+    ensure(bad.err.contains("0.0.0-alpha.0"), "too_new error does not name the engine version 0.0.0-alpha.0 (version mismatch): '${bad.err}'")?
 }
 
 priv fn check_timeout_dryrun_completions(bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { E2eError } {

@@ -151,6 +151,7 @@ run_self_test() {
   st_check 'accepts ./-prefixed entry' _entry_safe './vsh-v0.1.0-linux-amd64-gnu/vsh'
   # 3. Version string validation.
   st_check 'valid version v0.1.0' _version_valid 'v0.1.0'
+  st_check 'valid prerelease v0.0.0-alpha.0' _version_valid 'v0.0.0-alpha.0'
   st_check 'valid prerelease v1.2.3-rc.1' _version_valid 'v1.2.3-rc.1'
   st_check 'rejects bare 0.1.0 (normalised before validation)' _version_invalid '0.1.0'
   st_check 'rejects v1.2' _version_invalid 'v1.2'

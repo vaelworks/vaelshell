@@ -1,6 +1,6 @@
 Package {
     name: "vaelshell.engine"
-    version: "0.1.0"
+    version: "0.0.0-alpha.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vaelshell.posix", caps: [.Clock, .Fs, .Process] }

@@ -143,13 +143,13 @@ test "cli vsh check --json reports multiple errors and exit codes" {
 test "cli vsh inspect prints declarations and --json without executing" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
         std.sys.Fs.make_dir_all("/work")?
-        std.sys.write_text("/work/prog.vsh", "import std/json@^0.1.0\ntypedef User { name: string }\nfn greet(@alias(\"n\") name: string = \"world\") string { \"hi $$name\" }\nwrite-file \"/work/pwned.txt\" \"x\"\nprintln \"ran\"\n")?
+        std.sys.write_text("/work/prog.vsh", "import std/json@^0.0.0-alpha.0\ntypedef User { name: string }\nfn greet(@alias(\"n\") name: string = \"world\") string { \"hi $$name\" }\nwrite-file \"/work/pwned.txt\" \"x\"\nprintln \"ran\"\n")?
         let code = run_cli(["inspect", "/work/prog.vsh"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
         assert out.contains("fn greet")
         assert out.contains("User")
-        assert out.contains("std/json@^0.1.0")
+        assert out.contains("std/json@^0.0.0-alpha.0")
         assert !out.contains("ran\n")
         assert !std.sys.Fs.exists("/work/pwned.txt")?
 

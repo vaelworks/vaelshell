@@ -327,6 +327,7 @@ Remote: irm https://vaelshell.com/install.ps1 | iex  (honours $env:VSH_VERSION e
         Check 'accepts ./-prefixed entry' (Test-SafeEntry './vsh-v0.1.0-linux-amd64-gnu/vsh')
         # 3. Version string validation.
         Check 'valid version v0.1.0' (Test-Version 'v0.1.0')
+        Check 'valid prerelease v0.0.0-alpha.0' (Test-Version 'v0.0.0-alpha.0')
         Check 'valid prerelease v1.2.3-rc.1' (Test-Version 'v1.2.3-rc.1')
         Check 'rejects bare 0.1.0 (normalised before validation)' (-not (Test-Version '0.1.0'))
         Check 'rejects v1.2' (-not (Test-Version 'v1.2'))

@@ -308,7 +308,7 @@ let user_in = prompt-string("")
 let h_len = history() | length
 println "$host.version.SEMVER|$host.version.MAJOR|$host.prompt|$(args[0])|$p_res|$idx_b|$j_b|$top2|$f1|$d1|$e1|$n1|$u1|$user_in"
 "#, opts)?
-        assert out.stdout == "0.1.0|0|$>|arg0|A+B|1|a-b-c|1,2|true|true|true|true|true|alice\n"
+        assert out.stdout == "0.0.0-alpha.0|0|$>|arg0|A+B|1|a-b-c|1,2|true|true|true|true|true|alice\n"
     }
 }
 
@@ -395,7 +395,7 @@ builtin:cd sub
 let p1 = builtin:pwd()
 println "$globals.counter|$(globals.args[0])|$globals.host.version.SEMVER|$s1|$p1"
 "#, opts)?
-        assert out.stdout == "15|x1|0.1.0|shadowed:sub|/work/sub\n"
+        assert out.stdout == "15|x1|0.0.0-alpha.0|shadowed:sub|/work/sub\n"
 
         // Overwriting globals.args or globals.host is rejected
         let bad_args = try {
@@ -1157,7 +1157,7 @@ println "MOD_YAML_NULL:$(is-null $mod_yaml)"
         assert out.stdout.contains("MODS_ALL:std/json,std/log\n")
         assert out.stdout.contains("MODS_GLOB:std/json\n")
         assert out.stdout.contains("MODS_RECS:2|std/json|std\n")
-        assert out.stdout.contains("MOD_JSON:std/json|0.1.0|std|true\n")
+        assert out.stdout.contains("MOD_JSON:std/json|0.0.0-alpha.0|std|true\n")
         assert out.stdout.contains("MOD_YAML_NULL:true\n")
     }
 }
@@ -1180,6 +1180,11 @@ test "semver-satisfies range matching" {
 
     assert semver_satisfies_range("0.0.3", "^0.0.3")?
     assert !semver_satisfies_range("0.0.4", "^0.0.3")?
+
+    // Prerelease caret: ^0.0.0-alpha.0 accepts the alpha itself (>=0.0.0-alpha.0, <0.0.1)
+    assert semver_satisfies_range("0.0.0-alpha.0", "^0.0.0-alpha.0")?
+    assert semver_satisfies_range("0.0.0-alpha.0", ">=0.0.0-alpha.0")?
+    assert !semver_satisfies_range("0.0.0-alpha.0", "^0.1.0")?
 
     // Tilde ranges (~1.2.3, ~1.2, ~1)
     assert semver_satisfies_range("1.2.3", "~1.2.3")?
@@ -1241,7 +1246,7 @@ test "module.vshm typed dependencies, SemVer range resolution, and std engine ve
   dep: [
     { type: "git", url: "https://github.com/acme/helper", version: "^1.0.0" },
     { type: "path", path: "../localdep", version: ">=0.5.0" },
-    { type: "std", name: "std/json", version: "^0.1.0" }
+    { type: "std", name: "std/json", version: "^0.0.0-alpha.0" }
   ],
   files: ["mod.vsh"]
 }
@@ -1266,7 +1271,7 @@ test "module.vshm typed dependencies, SemVer range resolution, and std engine ve
 "#)?
         std.sys.write_text("/mods/too_new/mod.vsh", "export let x := 1\n")?
 
-        // 1. import app resolves helper@1.4.2 (NOT 2.0.0 and NOT 1.1.0), loads localdep, and validates std/json ^0.1.0
+        // 1. import app resolves helper@1.4.2 (NOT 2.0.0 and NOT 1.1.0), loads localdep, and validates std/json ^0.0.0-alpha.0
         let app_out = eval_source(r#"
 export VSH_MODULES_DIR := "/mods"
 import app
@@ -1276,17 +1281,17 @@ println "$summary|$hm.version"
 "#, test_opts())?
         assert app_out.stdout == "1.4.2|local-0.5.0|true|1.4.2\n"
 
-        // 2. import too_new fails with RuntimeError because engine 0.1.0 does not satisfy >=2.0.0
+        // 2. import too_new fails with RuntimeError because engine 0.0.0-alpha.0 does not satisfy >=2.0.0
         let too_new_failed = try {
             let _ = eval_source("export VSH_MODULES_DIR := \"/mods\"\nimport too_new\n", test_opts())?
             false
         } catch {
-            VshError.RuntimeError { message, .. } => message.contains("0.1.0") && message.contains(">=2.0.0"),
+            VshError.RuntimeError { message, .. } => message.contains("0.0.0-alpha.0") && message.contains(">=2.0.0"),
             _ => false,
         }
         assert too_new_failed
 
-        // 3. Direct std engine version check: >=2.0.0 fails, ^0.1.0 succeeds
+        // 3. Direct std engine version check: >=2.0.0 fails, ^0.0.0-alpha.0 succeeds
         let std_bad_failed = try {
             let _ = eval_source("import std/json@>=2.0.0\n", test_opts())?
             false
@@ -1297,7 +1302,7 @@ println "$summary|$hm.version"
         assert std_bad_failed
 
         let std_ok = eval_source(r#"
-import std/json@^0.1.0
+import std/json@^0.0.0-alpha.0
 let r = '{"k":42}' | parse-json
 println "$r.k"
 "#, test_opts())?
@@ -3329,7 +3334,7 @@ test "error_json helpers produce structured machine-readable diagnostics" {
 
 test "inspect_source extracts declarations without executing side effects" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, neotales.os.Sys, neotales.linux.libsecret.SecretStore.Memory, neotales.os.keyring.Keyring.Memory, neotales.win.reg.RegStore.Memory, neotales.win.acl.Acl.Memory("S-1-5-18"), neotales.win.scheduler.TaskScheduler.Memory, neotales.win.accounts.AccountStore.Memory, neotales.win.service.ServiceManager.Memory, neotales.win.cred.WinCredStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.linux.mounts.Mounts.Memory([]), neotales.darwin.launchd.Launchd.Memory, crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()), vaelshell.engine.WinEnvBroadcast } {
-        let src = "import std/json@^0.1.0\ntypedef User { name: string age: long? }\n@help(\"Greets\")\n@example(\"greet --name ted\")\nfn greet(@help(\"who\") @alias(\"n\") @index(0) name: string = \"world\", @in input: string = \"\") string { \"hi\" }\nwrite-file \"/work/pwned.txt\" \"x\"\nprintln \"side-effect\"\n"
+        let src = "import std/json@^0.0.0-alpha.0\ntypedef User { name: string age: long? }\n@help(\"Greets\")\n@example(\"greet --name ted\")\nfn greet(@help(\"who\") @alias(\"n\") @index(0) name: string = \"world\", @in input: string = \"\") string { \"hi\" }\nwrite-file \"/work/pwned.txt\" \"x\"\nprintln \"side-effect\"\n"
         let rec = inspect_source(src)?
         match rec {
             .Record(m) => {
@@ -3370,7 +3375,7 @@ test "inspect_source extracts declarations without executing side effects" {
                         match imps[0u64].clone() {
                             .Record(im) => {
                                 assert rec_str(im, "path") == "std/json"
-                                assert rec_str(im, "version") == "^0.1.0"
+                                assert rec_str(im, "version") == "^0.0.0-alpha.0"
                             },
                             _ => assert false,
                         }

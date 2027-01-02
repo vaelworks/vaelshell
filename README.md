@@ -27,9 +27,9 @@ irm https://vaelshell.com/install.ps1 | iex
 The binary is installed into `VSH_INSTALL_DIR`, else `XDG_BIN_HOME`, else `~/.local/bin` (Linux/macOS) or `%LOCALAPPDATA%\Programs\bin` (Windows); shell profiles are never modified (a `PATH` hint is printed instead). Pin a release or preview the download with `--check` / `--self-test` (all offline):
 
 ```sh
-VSH_VERSION=v0.1.0 curl -fsSL https://vaelshell.com/install.sh | bash -s -- --check
+VSH_VERSION=v0.0.0-alpha.0 curl -fsSL https://vaelshell.com/install.sh | bash -s -- --check
 curl -fsSL https://vaelshell.com/install.sh | bash -s -- --self-test
-$env:VSH_VERSION = 'v0.1.0'; irm https://vaelshell.com/install.ps1 | iex   # PowerShell
+$env:VSH_VERSION = 'v0.0.0-alpha.0'; irm https://vaelshell.com/install.ps1 | iex   # PowerShell
 ```
 
 ## Quick taste

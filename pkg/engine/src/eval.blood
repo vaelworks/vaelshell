@@ -307,7 +307,7 @@ pub fn check_source(src: str) fails { VshError } {
 
 /// Returns the current VaelShell engine SemVer string (matching `$host.version.SEMVER`).
 pub fn engine_semver() -> str {
-    "0.1.0"
+    "0.0.0-alpha.0"
 }
 
 priv fn is_known_std_module(mod_name: str) -> bool {
@@ -445,7 +445,7 @@ priv fn build_host_record(host_name: str, prompt: str, rprompt: str, transient_p
     let ver: Map<str, Value> = Map.new()
     ver.insert("SEMVER", Value.Str(engine_semver()))
     ver.insert("MAJOR", Value.Long(0i64))
-    ver.insert("MINOR", Value.Long(1i64))
+    ver.insert("MINOR", Value.Long(0i64))
     ver.insert("PATCH", Value.Long(0i64))
     let m: Map<str, Value> = Map.new()
     m.insert("OS", Value.Str(os_name))
